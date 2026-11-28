@@ -2741,32 +2741,53 @@ async fn mcp_catalog_discovery_is_sorted_paginated_refreshed_and_capability_gate
     );
 }
 
-/// Static gateway advertising one resource, one template, and one prompt next to `docs/lookup`.
+/// Static gateway advertising one resource, one template, and one prompt next to `docs/lookup`;
+/// with `extras`, also the tools-only server `bare` and a 300,000-character `docs` resource.
 #[derive(Default)]
 struct CatalogMcp {
     reads: AtomicUsize,
     prompt_gets: AtomicUsize,
+    extras: bool,
 }
 
 #[async_trait]
 impl McpGateway for CatalogMcp {
     fn list_tools(&self) -> Vec<McpToolDescriptor> {
-        vec![McpToolDescriptor {
+        let mut tools = vec![McpToolDescriptor {
             server: "docs".to_string(),
             tool: "lookup".to_string(),
             description: "Lookup docs".to_string(),
             input_schema: json!({"type": "object"}),
-        }]
+        }];
+        if self.extras {
+            tools.push(McpToolDescriptor {
+                server: "bare".to_string(),
+                tool: "ping".to_string(),
+                description: "Ping".to_string(),
+                input_schema: json!({"type": "object"}),
+            });
+        }
+        tools
     }
 
     fn list_resources(&self) -> Vec<tekvra_tools::McpResourceDescriptor> {
-        vec![tekvra_tools::McpResourceDescriptor {
+        let mut resources = vec![tekvra_tools::McpResourceDescriptor {
             server: "docs".to_string(),
             uri: "file:///README.md".to_string(),
             name: "README".to_string(),
             description: Some("Project readme".to_string()),
             mime_type: Some("text/markdown".to_string()),
-        }]
+        }];
+        if self.extras {
+            resources.push(tekvra_tools::McpResourceDescriptor {
+                server: "docs".to_string(),
+                uri: "file:///big.bin".to_string(),
+                name: "Big".to_string(),
+                description: None,
+                mime_type: Some("text/plain".to_string()),
+            });
+        }
+        resources
     }
 
     fn list_resource_templates(&self) -> Vec<tekvra_tools::McpResourceTemplateDescriptor> {
@@ -2793,14 +2814,26 @@ impl McpGateway for CatalogMcp {
     }
 
     fn check_support(&self, server: &str, operation: &str) -> Result<(), tekvra_tools::ToolsError> {
-        if server != "docs" {
+        let capability = match operation {
+            "tools/call" => "tools",
+            "resources/read" => "resources",
+            "prompts/get" => "prompts",
+            _ => "unknown",
+        };
+        let connected = server == "docs" || (server == "bare" && self.extras);
+        let advertised = match (server, capability) {
+            ("docs", "tools" | "resources" | "prompts") => true,
+            ("bare", "tools") => self.extras,
+            _ => false,
+        };
+        if !connected {
             return Err(tekvra_tools::ToolsError::invalid(format!(
                 "MCP server `{server}` is not connected"
             )));
         }
-        if !matches!(operation, "tools/call" | "resources/read" | "prompts/get") {
+        if !advertised {
             return Err(tekvra_tools::ToolsError::invalid(format!(
-                "MCP server `{server}` does not advertise the `{operation}` capability"
+                "MCP server `{server}` does not advertise the `{capability}` capability (needed for `{operation}`)"
             )));
         }
         Ok(())
@@ -2812,8 +2845,13 @@ impl McpGateway for CatalogMcp {
         uri: &str,
     ) -> Result<Value, tekvra_tools::ToolsError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        let size = if uri == "file:///big.bin" {
+            300_000
+        } else {
+            5_000
+        };
         Ok(json!({ "contents": [
-            { "uri": uri, "mimeType": "text/markdown", "text": "x".repeat(5_000) }
+            { "uri": uri, "mimeType": "text/markdown", "text": "x".repeat(size) }
         ] }))
     }
 
@@ -2977,7 +3015,10 @@ except RuntimeError as e:
 
     // 2. Interactive approval: one prompt per read / get, each under its authorization name.
     let mut ctx = make_ctx(ws.clone(), state.clone(), PermissionMode::Build, Vec::new());
-    let catalog = Arc::new(CatalogMcp::default());
+    let catalog = Arc::new(CatalogMcp {
+        extras: true,
+        ..Default::default()
+    });
     ctx.mcp_gateway = Some(catalog.clone());
     let approving = Arc::new(ApprovingCallback {
         prompts: Mutex::new(Vec::new()),
@@ -3032,6 +3073,58 @@ except RuntimeError as e:
         prompts_before
     );
     assert_eq!(catalog.reads.load(Ordering::SeqCst), 2);
+
+    // 2c. `max_chars` above the cap is clamped to 256 KiB, not refused.
+    let out = reg
+        .execute(
+            &ctx,
+            "r1c",
+            "code",
+            &json!({ "code": "
+default = await mcp_read('docs', 'file:///big.bin')
+huge = await mcp_read('docs', 'file:///big.bin', 1000000000)
+print(len(default['contents'][0]['text']), default.get('truncated'))
+print(len(huge['contents'][0]['text']), huge.get('truncated'))
+" }),
+        )
+        .await
+        .expect("clamped reads");
+    let ToolOutput::CodeExecution { output, mcp_calls } = out else {
+        panic!("expected CodeExecution");
+    };
+    assert_eq!(output.trim(), "65536 True\n262144 True");
+    assert_eq!(mcp_calls, 2);
+    assert_eq!(approving.prompts.lock().expect("lock").len(), 2);
+    assert_eq!(catalog.reads.load(Ordering::SeqCst), 4);
+
+    // 2d. A server without the capability fails validation before any prompt or request.
+    let out = reg
+        .execute(
+            &ctx,
+            "r1d",
+            "code",
+            &json!({ "code": "
+try:
+    mcp_read_sync('bare', 'file:///x')
+    print('unexpected success')
+except RuntimeError as e:
+    print(e)
+" }),
+        )
+        .await
+        .expect("unsupported read");
+    let ToolOutput::CodeExecution { output, mcp_calls } = out else {
+        panic!("expected CodeExecution");
+    };
+    assert_eq!(mcp_calls, 0);
+    assert!(
+        output.trim().contains(
+            "`bare` does not advertise the `resources` capability (needed for `resources/read`)"
+        ),
+        "{output}"
+    );
+    assert_eq!(approving.prompts.lock().expect("lock").len(), 2);
+    assert_eq!(catalog.reads.load(Ordering::SeqCst), 4);
 
     // 3. Denying the prompt refuses the read before it reaches the gateway; a fresh context
     //    holds none of the grants above.
