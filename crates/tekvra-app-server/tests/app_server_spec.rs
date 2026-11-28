@@ -17,7 +17,7 @@ use tekvra_providers::{
 };
 use tekvra_storage::{StateIndex, WorkspaceSnapshotStore};
 use tekvra_tools::{
-    McpGateway, McpPromptArgument, McpPromptDescriptor, McpResourceDescriptor,
+    McpAuthStatus, McpGateway, McpPromptArgument, McpPromptDescriptor, McpResourceDescriptor,
     McpResourceTemplateDescriptor, McpServerHooks, McpToolDescriptor, ToolsError,
 };
 use tempfile::TempDir;
@@ -333,6 +333,8 @@ async fn stdio_schema_conformance_handshake_guard_fuzzy_search_and_config_warnin
     let mcp_data = results[&6]["data"].as_array().expect("mcp data array");
     assert_eq!(mcp_data.len(), 1);
     assert_eq!(mcp_data[0]["name"], "repo_docs");
+    // A gateway reporting no authentication state yields `unsupported`.
+    assert_eq!(mcp_data[0]["authStatus"], "unsupported");
     assert_eq!(
         mcp_data[0]["tools"]["search_symbols"]["name"],
         "search_symbols"
@@ -957,4 +959,118 @@ async fn mcp_progress_notification_reaches_clients_and_status_lists_empty_catalo
             .all(|rec| !format!("{rec:?}").contains("indexing")),
         "progress leaked into the rollout"
     );
+}
+
+/// One tool per server; [`McpGateway::auth_statuses`] reports `statuses` only, so servers
+/// absent from it (such as `stdio` servers) have no authentication state.
+struct AuthStatusGateway {
+    servers: Vec<String>,
+    statuses: Vec<(String, McpAuthStatus)>,
+}
+
+#[async_trait]
+impl McpGateway for AuthStatusGateway {
+    fn list_tools(&self) -> Vec<McpToolDescriptor> {
+        self.servers
+            .iter()
+            .map(|server| McpToolDescriptor {
+                server: server.clone(),
+                tool: "ping".to_string(),
+                description: "Ping".to_string(),
+                input_schema: json!({ "type": "object" }),
+            })
+            .collect()
+    }
+
+    async fn call_tool(
+        &self,
+        _server: &str,
+        _tool: &str,
+        _arguments: Value,
+    ) -> Result<Value, ToolsError> {
+        Ok(json!({ "content": [] }))
+    }
+
+    fn auth_statuses(&self) -> Vec<(String, McpAuthStatus)> {
+        self.statuses.clone()
+    }
+}
+
+/// `mcpServerStatus/list` carries `authStatus` for every server: the four wire values, and
+/// `unsupported` for a server the gateway reports no authentication state for.
+#[tokio::test]
+async fn mcp_status_list_reports_auth_status_wire_names() {
+    let tmp = TempDir::new().expect("tempdir");
+    let gateway: Arc<dyn McpGateway> = Arc::new(AuthStatusGateway {
+        servers: vec![
+            "bearer_srv".to_string(),
+            "locked".to_string(),
+            "oauth_srv".to_string(),
+            "plain".to_string(),
+        ],
+        statuses: vec![
+            ("bearer_srv".to_string(), McpAuthStatus::BearerToken),
+            ("locked".to_string(), McpAuthStatus::NotLoggedIn),
+            ("oauth_srv".to_string(), McpAuthStatus::OAuth),
+        ],
+    });
+    let (state, _ws) =
+        build_app_state_with(&tmp, Arc::new(ScriptedAppDriver::new(Vec::new())), gateway);
+
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let (srv_r, srv_w) = tokio::io::split(server_stream);
+    tokio::spawn(async move {
+        let _ = serve_read_write(srv_r, srv_w, state).await;
+    });
+    let (cli_r, mut cli_w) = tokio::io::split(client_stream);
+    let mut lines = BufReader::new(cli_r).lines();
+    macro_rules! send {
+        ($json:expr) => {
+            cli_w
+                .write_all(format!("{}\n", $json).as_bytes())
+                .await
+                .expect("send")
+        };
+    }
+    macro_rules! next {
+        () => {{
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .expect("frame timeout")
+                .expect("io")
+                .expect("frame");
+            serde_json::from_str::<Value>(&line).expect("json")
+        }};
+    }
+
+    send!(
+        json!({ "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "test", "version": "0" } } })
+    );
+    let _: Value = next!();
+    send!(json!({ "method": "initialized" }));
+    send!(json!({ "id": 2, "method": "mcpServerStatus/list", "params": {} }));
+    let reply: Value = next!();
+    assert_eq!(reply["id"], json!(2), "{reply}");
+    let data = reply["result"]["data"].as_array().expect("data array");
+    let names = data
+        .iter()
+        .map(|s| s["name"].as_str().unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["bearer_srv", "locked", "oauth_srv", "plain"]);
+    let status_of =
+        |name: &str| &data.iter().find(|s| s["name"] == name).expect(name)["authStatus"];
+    assert_eq!(status_of("bearer_srv"), "bearerToken");
+    assert_eq!(status_of("locked"), "notLoggedIn");
+    assert_eq!(status_of("oauth_srv"), "oAuth");
+    assert_eq!(status_of("plain"), "unsupported");
+
+    // Every entry stays within the Codex v2 shape when the generated schema is available.
+    let v2_path = PathBuf::from(
+        "/home/jx03/.gemini/antigravity-cli/brain/6a8ba37d-5090-44d1-ada1-e77361ed465e/scratch/codex-schema/codex_app_server_protocol.v2.schemas.json",
+    );
+    if v2_path.is_file() {
+        let v2_bundle: Value =
+            serde_json::from_str(&std::fs::read_to_string(v2_path).expect("read v2")).expect("v2");
+        validate_against_codex_def(&v2_bundle, "ListMcpServerStatusResponse", &reply["result"]);
+    }
 }

@@ -304,6 +304,7 @@ async fn sampling_and_elicitation_round_trip_through_session_hooks() {
         &bootstrap.workspace_root,
         &bootstrap.config.settings.agent,
         true, // experimental.mcp_sampling
+        None,
     )
     .await;
     assert_eq!(report.connected_servers, vec!["hook_srv"]);
@@ -476,6 +477,7 @@ async fn mcp_progress_events_reach_subscribers_without_entering_the_rollout() {
         &bootstrap.workspace_root,
         &bootstrap.config.settings.agent,
         false,
+        None,
     )
     .await;
     assert_eq!(report.connected_servers, vec!["hook_srv"]);

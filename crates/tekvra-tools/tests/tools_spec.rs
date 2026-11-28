@@ -789,7 +789,8 @@ for raw in sys.stdin:
     );
 
     let (gw, report) =
-        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false).await;
+        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false, None)
+            .await;
     assert_eq!(report.connected_servers, vec!["stdio_srv", "http_srv"]);
     assert_eq!(
         report.warnings.len(),
@@ -952,7 +953,8 @@ async fn streamable_http_sse_mcp_bearer_auth_and_list_changed_catalog_refresh() 
     );
 
     let (gw, report) =
-        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false).await;
+        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false, None)
+            .await;
     assert_eq!(report.connected_servers, vec!["sse_srv"]);
     assert_eq!(gw.list_tools().len(), 1);
 
@@ -1503,7 +1505,8 @@ async fn mcp_session_header_echo_delete_and_split_sse_streaming() {
     );
 
     let (gw, report) =
-        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false).await;
+        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false, None)
+            .await;
     assert_eq!(report.connected_servers, vec!["sess_srv"]);
     assert_eq!(gw.list_tools().len(), 1, "split SSE frame must still parse");
 
@@ -1674,7 +1677,8 @@ async fn mcp_server_initiated_requests_fallback_gating_and_unknown_methods() {
 
     // Scenario A: hooks attached, but the global sampling gate is OFF (`connect_all(..., false)`).
     let (gw, report) =
-        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false).await;
+        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false, None)
+            .await;
     assert_eq!(report.connected_servers, vec!["srv_init"]);
     gw.set_server_hooks(Arc::new(McpServerHooks {
         sampling: Some(Arc::clone(&sampling_hook) as Arc<dyn tekvra_tools::McpSamplingHook>),
@@ -1723,7 +1727,8 @@ async fn mcp_server_initiated_requests_fallback_gating_and_unknown_methods() {
     // Scenario B: global flag ON (`connect_all(..., true)`) + per-server `sampling: true`
     // → the hook runs and its result is POSTed back; elicitation without a handler declines.
     let (gw2, report2) =
-        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), true).await;
+        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), true, None)
+            .await;
     assert_eq!(report2.connected_servers, vec!["srv_init"]);
     gw2.set_server_hooks(Arc::new(McpServerHooks {
         sampling: Some(Arc::clone(&sampling_hook) as Arc<dyn tekvra_tools::McpSamplingHook>),
@@ -2274,7 +2279,8 @@ async fn mcp_http_idle_timeout_is_configurable_per_server() {
 
     // Override smaller than the stream's inter-chunk gap → idle timeout fires.
     let (gw, report) =
-        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false).await;
+        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false, None)
+            .await;
     eprintln!("WARNINGS {:?}", report.warnings);
     assert_eq!(report.connected_servers, vec!["slow_srv"]);
     let mut ctx = make_ctx(
@@ -2310,9 +2316,14 @@ async fn mcp_http_idle_timeout_is_configurable_per_server() {
             ..McpServerConfig::default()
         },
     );
-    let (gw2, _report) =
-        ConfiguredMcpGateway::connect_all(&servers_fast, &ws, &AgentSettings::default(), false)
-            .await;
+    let (gw2, _report) = ConfiguredMcpGateway::connect_all(
+        &servers_fast,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+    )
+    .await;
     let mut ctx2 = make_ctx(
         ws,
         tmp.path().join("state2"),
@@ -2571,7 +2582,8 @@ async fn mcp_catalog_discovery_is_sorted_paginated_refreshed_and_capability_gate
     let schema_before = build_tool_definitions_for_model(&codex_caps);
 
     let (gw, report) =
-        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false).await;
+        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false, None)
+            .await;
     let mut connected = report.connected_servers.clone();
     connected.sort();
     assert_eq!(connected, ["docs", "plain", "zeta"]);
@@ -3275,7 +3287,8 @@ for raw in sys.stdin:
     );
 
     let (gw, report) =
-        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false).await;
+        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false, None)
+            .await;
     let mut connected = report.connected_servers.clone();
     connected.sort();
     assert_eq!(connected, ["http_srv", "stdio_srv"]);
@@ -3411,4 +3424,1448 @@ fn mcp_status_text_lists_tools_then_catalogs_only_when_present() {
         format_mcp_status(&EmptyMcp),
         "MCP gateway connected (0 tools advertised)."
     );
+}
+
+// ---------------------------------------------------------------------------
+// MCP OAuth for remote (HTTP) servers: discovery, registration, PKCE login, token store,
+// transport refresh / retry, and authentication-status reporting.
+// ---------------------------------------------------------------------------
+
+use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
+
+use indexmap::IndexMap;
+use tekvra_config::{McpOAuthConfig, McpServerConfig};
+use tekvra_providers::{SecretToken, pkce_s256_challenge};
+use tekvra_tools::mcp_oauth::{
+    LoginOptions, McpAuthStatus, McpOAuthError, McpOAuthStore, RegisteredClient, StoredMcpOAuth,
+    discover_authorization_server, login,
+};
+use tekvra_tools::{ConfiguredMcpGateway, format_mcp_status};
+use url::form_urlencoded;
+
+/// Script knobs of [`spawn_mcp_oauth_stack`].
+#[derive(Default, Clone)]
+struct OAuthScript {
+    /// Challenge names the protected-resource metadata (RFC 9728 §5.1 fast path).
+    challenge_metadata: bool,
+    /// `scope` advertised by the `401` challenge.
+    challenge_scope: Option<String>,
+    /// Serve the MCP endpoint without checking `Authorization`.
+    anonymous: bool,
+    /// Access tokens accepted besides the ones the stack issued (Bearer-configured servers).
+    static_tokens: Vec<String>,
+    /// Access tokens that always get a `401` (mid-session refresh tests).
+    reject_tokens: HashSet<String>,
+    /// Every access token gets a `401`.
+    reject_all: bool,
+    /// `tools/call` answers `403` (no step-up, no refresh expected).
+    forbid_tool_calls: bool,
+    /// Token endpoint rejects `refresh_token` grants with `invalid_grant`.
+    reject_refresh: bool,
+    /// Omit `registration_endpoint` from the authorization-server metadata.
+    no_registration: bool,
+    /// Advertise only the `plain` PKCE method.
+    no_s256: bool,
+    /// Point `authorization_endpoint` at a plain-http non-loopback host.
+    insecure_authorize: bool,
+    /// Override the metadata issuer.
+    issuer: Option<String>,
+    /// Override the protected-resource `resource`.
+    resource: Option<String>,
+    /// `scopes_supported` of the protected resource (default `mcp:read mcp:write`).
+    scopes_supported: Option<Vec<String>>,
+    /// What `/as/authorize` does.
+    authorize: Authorize,
+    /// `tools/call sample` streams a `sampling/createMessage` request before its result.
+    sample_on_tools: bool,
+}
+
+/// Behaviour of the mock `/as/authorize` endpoint.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Authorize {
+    /// `302` to the loopback callback with a valid `code` and `state`.
+    #[default]
+    RedirectWithCode,
+    /// `302` with a wrong `state`.
+    WrongState,
+    /// `302` with `error=access_denied`.
+    AccessDenied,
+    /// `200` page without a redirect: the callback never arrives.
+    NoRedirect,
+}
+
+#[derive(Default)]
+struct OAuthStackState {
+    /// `(method, target)` of every request, in arrival order.
+    log: Vec<String>,
+    /// JSON-RPC method (or `(response)` for a server→client reply) and `Authorization` header
+    /// of every MCP endpoint request.
+    mcp_calls: Vec<(String, Option<String>)>,
+    /// Bodies of `/as/register` requests.
+    registrations: Vec<Value>,
+    /// Parsed form bodies of `/as/token` requests.
+    token_requests: Vec<BTreeMap<String, String>>,
+    /// Query of every `/as/authorize` request.
+    authorize_queries: Vec<BTreeMap<String, String>>,
+    /// `code_challenge` of the last `/as/authorize` request.
+    last_challenge: Option<String>,
+    /// Number of tokens issued so far.
+    issued: usize,
+}
+
+/// A scriptable OAuth-protected Streamable HTTP MCP server (`/mcp`) with its protected-resource
+/// metadata, authorization server (`/as/authorize`, `/as/token`, `/as/register`) on one
+/// loopback listener.
+struct OAuthStack {
+    /// MCP endpoint, `http://127.0.0.1:<port>/mcp`.
+    mcp_url: String,
+    /// Server origin.
+    base: String,
+    script: Arc<Mutex<OAuthScript>>,
+    state: Arc<Mutex<OAuthStackState>>,
+}
+
+impl OAuthStack {
+    fn log(&self) -> Vec<String> {
+        self.state.lock().expect("lock").log.clone()
+    }
+
+    fn count(&self, needle: &str) -> usize {
+        self.log().iter().filter(|l| l.contains(needle)).count()
+    }
+
+    fn mcp_calls(&self) -> Vec<(String, Option<String>)> {
+        self.state.lock().expect("lock").mcp_calls.clone()
+    }
+
+    fn registrations(&self) -> Vec<Value> {
+        self.state.lock().expect("lock").registrations.clone()
+    }
+
+    fn token_requests(&self) -> Vec<BTreeMap<String, String>> {
+        self.state.lock().expect("lock").token_requests.clone()
+    }
+
+    fn authorize_queries(&self) -> Vec<BTreeMap<String, String>> {
+        self.state.lock().expect("lock").authorize_queries.clone()
+    }
+}
+
+fn now_epoch_secs() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs(),
+    )
+    .unwrap_or(i64::MAX)
+}
+
+fn http_response(
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    body: &str,
+) -> Vec<u8> {
+    let mut head = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n");
+    for (key, value) in extra_headers {
+        head.push_str(&format!("{key}: {value}\r\n"));
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+    let mut out = head.into_bytes();
+    out.extend_from_slice(body.as_bytes());
+    out
+}
+
+/// Reads one HTTP request (headers plus the `Content-Length` body).
+async fn read_http_request(
+    stream: &mut tokio::net::TcpStream,
+) -> Option<(String, String, BTreeMap<String, String>, Vec<u8>)> {
+    let mut buf = Vec::new();
+    let mut chunk = vec![0_u8; 8192];
+    let body_start = loop {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..body_start]).to_string();
+    let mut lines = head.lines();
+    let mut request_line = lines.next()?.split_whitespace();
+    let method = request_line.next()?.to_string();
+    let target = request_line.next()?.to_string();
+    let headers: BTreeMap<String, String> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    let len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    while buf.len() < body_start + len {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body = buf[body_start..body_start + len].to_vec();
+    Some((method, target, headers, body))
+}
+
+/// Answers one MCP endpoint request: `401` unless the Bearer token is valid, else JSON-RPC.
+fn oauth_mcp_response(
+    script: &OAuthScript,
+    st: &mut OAuthStackState,
+    base: &str,
+    headers: &BTreeMap<String, String>,
+    body: &[u8],
+) -> Vec<u8> {
+    let presented = headers.get("authorization").cloned();
+    let msg: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let label = match msg.get("method").and_then(Value::as_str) {
+        Some(method) => method.to_string(),
+        None if msg.get("id").is_some() => "(response)".to_string(),
+        None => "(notification)".to_string(),
+    };
+    st.mcp_calls.push((label.clone(), presented.clone()));
+
+    let valid = script.anonymous
+        || presented
+            .as_deref()
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .is_some_and(|token| {
+                !script.reject_all
+                    && !script.reject_tokens.contains(token)
+                    && (script.static_tokens.iter().any(|t| t == token)
+                        || (token.starts_with("access-")
+                            && token
+                                .strip_prefix("access-")
+                                .and_then(|n| n.parse::<usize>().ok())
+                                .is_some_and(|n| n < st.issued)))
+            });
+    if !valid {
+        let mut challenge = String::from("Bearer");
+        if script.challenge_metadata {
+            challenge.push_str(&format!(
+                " resource_metadata=\"{base}/.well-known/oauth-protected-resource\""
+            ));
+        }
+        if let Some(scope) = &script.challenge_scope {
+            challenge.push_str(&format!(", scope=\"{scope}\""));
+        }
+        return http_response(
+            401,
+            "Unauthorized",
+            "application/json",
+            &[("WWW-Authenticate", challenge.as_str())],
+            "{\"error\":\"unauthorized\"}",
+        );
+    }
+    if msg.get("id").is_none() || label == "(response)" {
+        return http_response(202, "Accepted", "application/json", &[], "");
+    }
+    let id = msg["id"].clone();
+    let method = label.as_str();
+    if method == "tools/call" && script.forbid_tool_calls {
+        return http_response(
+            403,
+            "Forbidden",
+            "application/json",
+            &[],
+            "{\"error\":\"forbidden\"}",
+        );
+    }
+    if method == "tools/call" && script.sample_on_tools && msg["params"]["name"] == "sample" {
+        let events = format!(
+            "data: {}\r\n\r\ndata: {}\r\n\r\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": "srv_req_sampling_1",
+                "method": "sampling/createMessage",
+                "params": { "messages": [ { "role": "user", "content": { "type": "text", "text": "hi" } } ] }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "content": [ { "type": "text", "text": "sampled" } ] }
+            })
+        );
+        return format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
+            events.len()
+        )
+        .into_bytes();
+    }
+    let result = match method {
+        "initialize" => json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "oauth-mcp", "version": "1.0" }
+        }),
+        "tools/list" => json!({ "tools": [
+            { "name": "echo", "description": "Echoes text", "inputSchema": { "type": "object" } },
+            { "name": "sample", "description": "Samples", "inputSchema": { "type": "object" } }
+        ] }),
+        "tools/call" => json!({
+            "content": [ { "type": "text", "text": format!("echo:{}", msg["params"]["arguments"]["text"].as_str().unwrap_or("")) } ]
+        }),
+        "resources/list" => json!({ "resources": [] }),
+        "prompts/list" => json!({ "prompts": [] }),
+        _ => json!({}),
+    };
+    let body = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+    http_response(200, "OK", "application/json", &[], &body)
+}
+
+/// Spawns the mock stack with `script`.
+async fn spawn_mcp_oauth_stack(script: OAuthScript) -> OAuthStack {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind oauth stack");
+    let addr = listener.local_addr().expect("addr");
+    let base = format!("http://{addr}");
+    let script = Arc::new(Mutex::new(script));
+    let state = Arc::new(Mutex::new(OAuthStackState::default()));
+    let stack = OAuthStack {
+        mcp_url: format!("{base}/mcp"),
+        base: base.clone(),
+        script: Arc::clone(&script),
+        state: Arc::clone(&state),
+    };
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let script = Arc::clone(&script);
+            let state = Arc::clone(&state);
+            let base = base.clone();
+            tokio::spawn(async move {
+                let Some((method, target, headers, body)) = read_http_request(&mut stream).await
+                else {
+                    return;
+                };
+                let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+                let query: BTreeMap<String, String> = form_urlencoded::parse(query.as_bytes())
+                    .into_owned()
+                    .collect();
+                let response = {
+                    let script = script.lock().expect("lock script").clone();
+                    let mut st = state.lock().expect("lock state");
+                    st.log.push(format!("{method} {target}"));
+                    let issuer = format!("{base}/as");
+                    match (method.as_str(), path) {
+                        (_, "/.well-known/oauth-protected-resource/mcp")
+                        | (_, "/.well-known/openid-configuration/as")
+                        | (_, "/as/.well-known/openid-configuration") => http_response(
+                            404,
+                            "Not Found",
+                            "application/json",
+                            &[],
+                            "{\"error\":\"not_found\"}",
+                        ),
+                        ("GET", "/.well-known/oauth-protected-resource") => {
+                            let doc = json!({
+                                "resource": script.resource.clone().unwrap_or_else(|| format!("{base}/mcp")),
+                                "authorization_servers": [issuer],
+                                "scopes_supported": script.scopes_supported.clone().unwrap_or_else(|| vec!["mcp:read".to_string(), "mcp:write".to_string()]),
+                                "bearer_methods_supported": ["header"],
+                            });
+                            http_response(200, "OK", "application/json", &[], &doc.to_string())
+                        }
+                        ("GET", "/.well-known/oauth-authorization-server/as") => {
+                            let mut doc = json!({
+                                "issuer": script.issuer.clone().unwrap_or_else(|| issuer.clone()),
+                                "authorization_endpoint": if script.insecure_authorize {
+                                    "http://as.example.com/authorize".to_string()
+                                } else {
+                                    format!("{issuer}/authorize")
+                                },
+                                "token_endpoint": format!("{issuer}/token"),
+                                "response_types_supported": ["code"],
+                                "grant_types_supported": ["authorization_code", "refresh_token"],
+                                "code_challenge_methods_supported": if script.no_s256 {
+                                    json!(["plain"])
+                                } else {
+                                    json!(["S256", "plain"])
+                                },
+                            });
+                            if !script.no_registration {
+                                doc["registration_endpoint"] = json!(format!("{issuer}/register"));
+                            }
+                            http_response(200, "OK", "application/json", &[], &doc.to_string())
+                        }
+                        ("POST", "/as/register") => {
+                            st.registrations
+                                .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
+                            http_response(
+                                201,
+                                "Created",
+                                "application/json",
+                                &[],
+                                "{\"client_id\":\"dyn-client\",\"client_id_issued_at\":1,\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}",
+                            )
+                        }
+                        ("GET", "/as/authorize") => {
+                            st.authorize_queries.push(query.clone());
+                            st.last_challenge = query.get("code_challenge").cloned();
+                            let redirect = query.get("redirect_uri").cloned().unwrap_or_default();
+                            let state = query.get("state").cloned().unwrap_or_default();
+                            match script.authorize {
+                            Authorize::RedirectWithCode => http_response(
+                                302,
+                                "Found",
+                                "text/plain",
+                                &[("Location", format!("{redirect}?code=code-1&state={state}").as_str())],
+                                "",
+                            ),
+                            Authorize::WrongState => http_response(
+                                302,
+                                "Found",
+                                "text/plain",
+                                &[("Location", format!("{redirect}?code=code-1&state=wrong").as_str())],
+                                "",
+                            ),
+                            Authorize::AccessDenied => http_response(
+                                302,
+                                "Found",
+                                "text/plain",
+                                &[(
+                                    "Location",
+                                    format!("{redirect}?error=access_denied&error_description=User+denied&state={state}").as_str(),
+                                )],
+                                "",
+                            ),
+                            Authorize::NoRedirect => http_response(
+                                200,
+                                "OK",
+                                "text/html",
+                                &[],
+                                "<html>Sign in to continue</html>",
+                            ),
+                        }
+                        }
+                        ("POST", "/as/token") => {
+                            let form: BTreeMap<String, String> =
+                                form_urlencoded::parse(&body).into_owned().collect();
+                            st.token_requests.push(form.clone());
+                            let grant = form.get("grant_type").map(String::as_str).unwrap_or("");
+                            let rejected = (grant == "refresh_token" && script.reject_refresh)
+                                || (grant == "authorization_code"
+                                    && (!form.contains_key("code_verifier")
+                                        || !form.contains_key("resource")
+                                        || st.last_challenge.as_deref()
+                                            != Some(
+                                                pkce_s256_challenge(
+                                                    form.get("code_verifier")
+                                                        .map_or("", String::as_str),
+                                                )
+                                                .as_str(),
+                                            )));
+                            if rejected {
+                                http_response(
+                                    400,
+                                    "Bad Request",
+                                    "application/json",
+                                    &[],
+                                    "{\"error\":\"invalid_grant\",\"error_description\":\"rejected by the test authorization server\"}",
+                                )
+                            } else {
+                                let n = st.issued;
+                                st.issued += 1;
+                                let scope = st
+                                    .authorize_queries
+                                    .last()
+                                    .and_then(|q| q.get("scope"))
+                                    .cloned()
+                                    .unwrap_or_else(|| "mcp:read mcp:write".to_string());
+                                let doc = json!({
+                                    "access_token": format!("access-{n}"),
+                                    "token_type": "Bearer",
+                                    "expires_in": 3600,
+                                    "refresh_token": format!("refresh-{n}"),
+                                    "scope": scope,
+                                });
+                                http_response(200, "OK", "application/json", &[], &doc.to_string())
+                            }
+                        }
+                        ("POST", p) if p.starts_with("/mcp") => {
+                            oauth_mcp_response(&script, &mut st, &base, &headers, &body)
+                        }
+                        _ => http_response(
+                            404,
+                            "Not Found",
+                            "application/json",
+                            &[],
+                            "{\"error\":\"not_found\"}",
+                        ),
+                    }
+                };
+                let _ = stream.write_all(&response).await;
+            });
+        }
+    });
+    stack
+}
+
+fn cfg_for(stack: &OAuthStack) -> McpServerConfig {
+    McpServerConfig {
+        url: Some(stack.mcp_url.clone()),
+        enabled: true,
+        sampling: true,
+        ..McpServerConfig::default()
+    }
+}
+
+/// Drives the "browser": waits for the authorization URL, fetches it without following the
+/// redirect, then fetches the redirect target (the loopback callback). Returns the authorize
+/// query.
+async fn drive_browser(rx: tokio::sync::oneshot::Receiver<String>) -> BTreeMap<String, String> {
+    let url = rx.await.expect("authorization url");
+    let parsed = reqwest::Url::parse(&url).expect("authorize url parses");
+    let query: BTreeMap<String, String> =
+        form_urlencoded::parse(parsed.query().unwrap_or("").as_bytes())
+            .into_owned()
+            .collect();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .expect("browser client");
+    let resp = client.get(&url).send().await.expect("GET authorize");
+    assert_eq!(resp.status().as_u16(), 302, "authorize must redirect");
+    let location = resp
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .expect("location")
+        .to_string();
+    client.get(&location).send().await.expect("GET callback");
+    query
+}
+
+/// Runs [`login`] for `cfg` with a scripted browser; the browser task is aborted when login
+/// fails before producing a URL.
+async fn login_stack(
+    cfg: &McpServerConfig,
+    store: &McpOAuthStore,
+    timeout: Duration,
+    scopes: &[&str],
+) -> Result<StoredMcpOAuth, McpOAuthError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let browser = tokio::spawn(drive_browser(rx));
+    let result = login(
+        "docs",
+        cfg,
+        store,
+        LoginOptions {
+            scopes: (!scopes.is_empty()).then(|| scopes.iter().map(|s| s.to_string()).collect()),
+            timeout,
+            on_url: Some(Box::new(move |url| {
+                let _ = tx.send(url.to_string());
+            })),
+        },
+    )
+    .await;
+    if !browser.is_finished() {
+        browser.abort();
+    }
+    let _ = browser.await;
+    result
+}
+
+/// Discovery follows the challenge's `resource_metadata`, else the path-aware well-known URL
+/// before the root one; authorization-server metadata is tried RFC 8414 path-aware first; each
+/// refusal names its step without ever reaching `/as/authorize`.
+#[tokio::test]
+async fn mcp_oauth_discovery_follows_challenge_then_well_known_fallback_and_refuses_unsafe_servers()
+{
+    // 1. The challenge names the metadata: one direct hit, and `/.well-known/oauth-authorization-server/as`
+    //    is tried before the OIDC locations.
+    let stack = spawn_mcp_oauth_stack(OAuthScript {
+        challenge_metadata: true,
+        challenge_scope: Some("mcp:read mcp:write".to_string()),
+        ..OAuthScript::default()
+    })
+    .await;
+    let found = discover_authorization_server("docs", &stack.mcp_url)
+        .await
+        .expect("discover");
+    assert_eq!(found.resource, stack.mcp_url);
+    assert_eq!(found.issuer, format!("{}/as", stack.base));
+    assert_eq!(found.challenge_scope.as_deref(), Some("mcp:read mcp:write"));
+    assert_eq!(
+        found.meta.authorization_endpoint.as_deref(),
+        Some(format!("{}/as/authorize", stack.base).as_str())
+    );
+    assert_eq!(
+        found.meta.registration_endpoint.as_deref(),
+        Some(format!("{}/as/register", stack.base).as_str())
+    );
+    let log = stack.log();
+    assert!(
+        log[0].starts_with("POST /mcp"),
+        "the unauthenticated probe comes first: {log:?}"
+    );
+    assert_eq!(stack.mcp_calls()[0].1, None, "the probe carries no token");
+    assert_eq!(
+        log.iter()
+            .filter(|l| l.starts_with("GET /.well-known/oauth-protected-resource"))
+            .count(),
+        1,
+        "{log:?}"
+    );
+    assert!(
+        log.contains(&"GET /.well-known/oauth-authorization-server/as".to_string()),
+        "{log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|l| l.starts_with("GET /.well-known/openid-configuration")),
+        "{log:?}"
+    );
+    assert_eq!(stack.count("/as/authorize"), 0);
+
+    // 2. No `resource_metadata` in the challenge: the path-aware well-known URL (404 here) is
+    //    requested before the root one.
+    let stack = spawn_mcp_oauth_stack(OAuthScript {
+        challenge_scope: Some("mcp:read".to_string()),
+        ..OAuthScript::default()
+    })
+    .await;
+    discover_authorization_server("docs", &stack.mcp_url)
+        .await
+        .expect("discover through well-known");
+    let log = stack.log();
+    let path_aware = log
+        .iter()
+        .position(|l| l == "GET /.well-known/oauth-protected-resource/mcp")
+        .expect("path-aware request");
+    let root = log
+        .iter()
+        .position(|l| l == "GET /.well-known/oauth-protected-resource")
+        .expect("root request");
+    assert!(path_aware < root, "{log:?}");
+
+    // 3. One refusal per unsafe or mismatched server, each naming its step.
+    let no_s256 = spawn_mcp_oauth_stack(OAuthScript {
+        no_s256: true,
+        ..OAuthScript::default()
+    })
+    .await;
+    let err = discover_authorization_server("docs", &no_s256.mcp_url)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, McpOAuthError::PkceUnsupported { .. }),
+        "{err}"
+    );
+    assert!(err.to_string().contains("S256"), "{err}");
+
+    let insecure = spawn_mcp_oauth_stack(OAuthScript {
+        insecure_authorize: true,
+        ..OAuthScript::default()
+    })
+    .await;
+    let err = discover_authorization_server("docs", &insecure.mcp_url)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, McpOAuthError::InsecureEndpoint { .. }),
+        "{err}"
+    );
+
+    let mismatch = spawn_mcp_oauth_stack(OAuthScript {
+        issuer: Some("https://other.example.com/as".to_string()),
+        ..OAuthScript::default()
+    })
+    .await;
+    let err = discover_authorization_server("docs", &mismatch.mcp_url)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, McpOAuthError::IssuerMismatch { .. }), "{err}");
+
+    let other_resource = spawn_mcp_oauth_stack(OAuthScript {
+        resource: Some("https://elsewhere.example.com/mcp".to_string()),
+        ..OAuthScript::default()
+    })
+    .await;
+    let err = discover_authorization_server("docs", &other_resource.mcp_url)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, McpOAuthError::ResourceMismatch { .. }),
+        "{err}"
+    );
+
+    // A server that does not ask for authorization is not an OAuth server.
+    let anonymous = spawn_mcp_oauth_stack(OAuthScript {
+        anonymous: true,
+        ..OAuthScript::default()
+    })
+    .await;
+    let err = discover_authorization_server("docs", &anonymous.mcp_url)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, McpOAuthError::NotAuthenticated { status: 200, .. }),
+        "{err}"
+    );
+
+    // A `stdio` server and an unusable URL are refused before any request.
+    let stdio = McpServerConfig {
+        command: Some("python3".to_string()),
+        ..McpServerConfig::default()
+    };
+    let err = login(
+        "fs",
+        &stdio,
+        &McpOAuthStore::in_memory(),
+        LoginOptions::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, McpOAuthError::NotHttpServer { .. }), "{err}");
+    for stack in [&no_s256, &insecure, &mismatch, &other_resource, &anonymous] {
+        assert_eq!(stack.count("/as/authorize"), 0, "no authorization request");
+        assert_eq!(stack.count("/as/token"), 0, "no token request");
+    }
+}
+
+/// Registration precedence, the PKCE login round trip, scope selection, and the failures that
+/// store nothing.
+#[tokio::test]
+async fn mcp_oauth_login_registers_reuses_registration_prefers_configured_client_and_selects_scopes()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+    let store = McpOAuthStore::load(&state).expect("load store");
+    let stack = spawn_mcp_oauth_stack(OAuthScript::default()).await;
+    let cfg = cfg_for(&stack);
+    let login_timeout = Duration::from_secs(20);
+
+    // Dynamic registration, then the full PKCE login.
+    let entry = login_stack(&cfg, &store, login_timeout, &[])
+        .await
+        .expect("login");
+    let registration = stack.registrations().pop().expect("registration");
+    let redirect_uri = registration["redirect_uris"][0]
+        .as_str()
+        .expect("redirect")
+        .to_string();
+    assert!(
+        redirect_uri.starts_with("http://127.0.0.1:") && redirect_uri.ends_with("/auth/callback"),
+        "{redirect_uri}"
+    );
+    assert_eq!(registration["client_name"], "tekvra");
+    assert_eq!(
+        registration["grant_types"],
+        json!(["authorization_code", "refresh_token"])
+    );
+    assert_eq!(registration["response_types"], json!(["code"]));
+    assert_eq!(registration["token_endpoint_auth_method"], "none");
+    let authorize = stack.authorize_queries().pop().expect("authorize");
+    assert_eq!(authorize["resource"], stack.mcp_url);
+    assert_eq!(authorize["client_id"], "dyn-client");
+    assert_eq!(authorize["code_challenge_method"], "S256");
+    assert_eq!(
+        authorize["scope"], "mcp:read mcp:write",
+        "challenge scope (D7)"
+    );
+    assert_eq!(authorize["redirect_uri"], redirect_uri);
+    assert!(!authorize["state"].is_empty());
+    assert!(!authorize["code_challenge"].is_empty());
+    let token = stack.token_requests().pop().expect("token request");
+    assert_eq!(token["grant_type"], "authorization_code");
+    assert_eq!(token["code"], "code-1");
+    assert_eq!(token["redirect_uri"], redirect_uri);
+    assert_eq!(token["resource"], stack.mcp_url);
+    assert_eq!(token["client_id"], "dyn-client");
+    assert!(!token["code_verifier"].is_empty());
+    assert!(
+        !token.contains_key("client_secret"),
+        "public client: {token:?}"
+    );
+    // The mock refused to issue a token unless `S256(code_verifier) == code_challenge`.
+    assert_eq!(entry.resource, stack.mcp_url);
+    assert_eq!(entry.authorization_server, format!("{}/as", stack.base));
+    assert_eq!(entry.token_endpoint, format!("{}/as/token", stack.base));
+    assert_eq!(entry.client.client_id, "dyn-client");
+    assert_eq!(
+        entry.access_token.as_ref().map(SecretToken::expose),
+        Some("access-0")
+    );
+    assert_eq!(
+        entry.refresh_token.as_ref().map(SecretToken::expose),
+        Some("refresh-0")
+    );
+    assert!(entry.expires_at_epoch_secs.unwrap() > now_epoch_secs());
+    assert_eq!(entry.scope.as_deref(), Some("mcp:read mcp:write"));
+    assert_eq!(store.get("docs").as_ref(), Some(&entry));
+
+    // A second login reuses the stored registration: no second `/as/register`, fresh tokens.
+    let second = login_stack(&cfg, &store, login_timeout, &[])
+        .await
+        .expect("second login");
+    assert_eq!(stack.count("/as/register"), 1, "registration reused");
+    assert_eq!(
+        second.access_token.as_ref().map(SecretToken::expose),
+        Some("access-1")
+    );
+
+    // `--scopes` wins over the challenge.
+    login_stack(&cfg, &store, login_timeout, &["custom:all"])
+        .await
+        .expect("scoped login");
+    assert_eq!(
+        stack.authorize_queries().pop().unwrap()["scope"],
+        "custom:all"
+    );
+
+    // A pre-configured client skips registration and sends its secret on token requests.
+    let pre = spawn_mcp_oauth_stack(OAuthScript::default()).await;
+    let mut env = BTreeMap::new();
+    env.insert("PRE_SECRET".to_string(), "pre-secret".to_string());
+    let pre_cfg = McpServerConfig {
+        url: Some(pre.mcp_url.clone()),
+        enabled: true,
+        env,
+        oauth: Some(McpOAuthConfig {
+            client_id: Some("pre-client".to_string()),
+            client_secret_env_var: Some("PRE_SECRET".to_string()),
+        }),
+        ..McpServerConfig::default()
+    };
+    let pre_store = McpOAuthStore::in_memory();
+    login_stack(&pre_cfg, &pre_store, login_timeout, &[])
+        .await
+        .expect("pre-configured login");
+    assert!(pre.registrations().is_empty(), "no registration request");
+    assert_eq!(
+        pre.authorize_queries().pop().unwrap()["client_id"],
+        "pre-client"
+    );
+    assert_eq!(
+        pre.token_requests().pop().unwrap()["client_secret"],
+        "pre-secret"
+    );
+
+    // No challenge scope: the protected resource's `scopes_supported`, space-joined; with no
+    // scopes anywhere the authorize URL omits `scope`.
+    let prm_scopes = spawn_mcp_oauth_stack(OAuthScript {
+        challenge_metadata: true,
+        scopes_supported: Some(vec!["a".to_string(), "b".to_string()]),
+        ..OAuthScript::default()
+    })
+    .await;
+    login_stack(
+        &cfg_for(&prm_scopes),
+        &McpOAuthStore::in_memory(),
+        login_timeout,
+        &[],
+    )
+    .await
+    .expect("login with PRM scopes");
+    assert_eq!(
+        prm_scopes.authorize_queries().pop().unwrap()["scope"],
+        "a b"
+    );
+    let no_scopes = spawn_mcp_oauth_stack(OAuthScript {
+        challenge_metadata: true,
+        scopes_supported: Some(Vec::new()),
+        ..OAuthScript::default()
+    })
+    .await;
+    login_stack(
+        &cfg_for(&no_scopes),
+        &McpOAuthStore::in_memory(),
+        login_timeout,
+        &[],
+    )
+    .await
+    .expect("login without scopes");
+    let query = no_scopes.authorize_queries().pop().unwrap();
+    assert!(!query.contains_key("scope"), "{query:?}");
+
+    // No registration endpoint and no configured client: the error names the config key.
+    let dcr_less = spawn_mcp_oauth_stack(OAuthScript {
+        no_registration: true,
+        ..OAuthScript::default()
+    })
+    .await;
+    let err = login_stack(
+        &cfg_for(&dcr_less),
+        &McpOAuthStore::in_memory(),
+        login_timeout,
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, McpOAuthError::RegistrationUnavailable { .. }),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("[mcp_servers.docs.oauth] client_id"),
+        "{err}"
+    );
+
+    // Wrong `state`, a denied authorization, and a callback that never arrives each fail with
+    // nothing stored.
+    for (authorize, needle) in [
+        (Authorize::WrongState, "state"),
+        (Authorize::AccessDenied, "code"),
+    ] {
+        let stack = spawn_mcp_oauth_stack(OAuthScript {
+            authorize,
+            ..OAuthScript::default()
+        })
+        .await;
+        let store = McpOAuthStore::in_memory();
+        let err = login_stack(&cfg_for(&stack), &store, login_timeout, &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, McpOAuthError::Authorization { .. }), "{err}");
+        assert!(err.to_string().contains(needle), "{err}");
+        assert!(store.names().is_empty());
+    }
+    let hanging = spawn_mcp_oauth_stack(OAuthScript {
+        authorize: Authorize::NoRedirect,
+        ..OAuthScript::default()
+    })
+    .await;
+    let store = McpOAuthStore::in_memory();
+    let err = login_stack(&cfg_for(&hanging), &store, Duration::from_secs(1), &[])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("within 1 s"), "{err}");
+    assert!(store.names().is_empty());
+}
+
+/// The token store persists atomically with mode `0600`, round-trips through a second load,
+/// keeps tokens out of `Debug`, and fails loudly on a damaged file.
+#[tokio::test]
+async fn mcp_oauth_store_persists_atomically_with_private_mode_and_redacts_tokens() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir = tmp.path().join("state");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let store = McpOAuthStore::load(&dir).expect("load empty");
+    assert!(store.names().is_empty());
+    let entry = StoredMcpOAuth {
+        resource: "https://mcp.example.com/mcp".into(),
+        authorization_server: "https://as.example.com".into(),
+        token_endpoint: "https://as.example.com/token".into(),
+        client: RegisteredClient {
+            client_id: "c".into(),
+            client_secret: Some(SecretToken::new("s3cret-value".to_string())),
+            client_secret_expires_at: None,
+        },
+        access_token: Some(SecretToken::new("tok-secret-123".to_string())),
+        refresh_token: Some(SecretToken::new("refresh-secret-456".to_string())),
+        expires_at_epoch_secs: Some(1),
+        scope: Some("mcp:read".into()),
+    };
+    store.put("docs", entry.clone()).expect("put");
+    let path = dir.join("mcp-oauth.json");
+    let on_disk = std::fs::read_to_string(&path).expect("read store");
+    assert!(on_disk.contains("\"version\": 1"), "{on_disk}");
+    let debug = format!("{store:?}");
+    assert!(
+        debug.contains("docs") && debug.contains("[REDACTED]"),
+        "{debug}"
+    );
+    for secret in ["tok-secret-123", "refresh-secret-456", "s3cret-value"] {
+        assert!(!debug.contains(secret), "{debug}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    // A second load of the same directory sees the entry; removal persists.
+    let again = McpOAuthStore::load(&dir).expect("reload");
+    assert_eq!(again.get("docs"), Some(entry.clone()));
+    assert_eq!(again.names(), vec!["docs".to_string()]);
+    assert!(again.remove("docs").expect("remove"));
+    assert!(!again.remove("docs").expect("remove again"));
+    assert!(
+        McpOAuthStore::load(&dir)
+            .expect("reload")
+            .names()
+            .is_empty()
+    );
+    // In-memory stores never touch the disk.
+    let mem = McpOAuthStore::in_memory();
+    mem.put("x", entry).expect("put in memory");
+    assert_eq!(mem.names(), vec!["x".to_string()]);
+    // A damaged or future-version file fails loudly instead of silently dropping tokens.
+    std::fs::write(&path, "{not json").expect("corrupt");
+    assert!(matches!(
+        McpOAuthStore::load(&dir).unwrap_err(),
+        McpOAuthError::Io { .. }
+    ));
+    std::fs::write(&path, "{\"version\": 2, \"servers\": {}}").expect("future version");
+    assert!(matches!(
+        McpOAuthStore::load(&dir).unwrap_err(),
+        McpOAuthError::Io { .. }
+    ));
+}
+
+struct FixedSampler;
+
+#[async_trait]
+impl tekvra_tools::McpSamplingHook for FixedSampler {
+    async fn sample(
+        &self,
+        _server: &str,
+        _request_id: &Value,
+        _params: &Value,
+    ) -> Result<Value, String> {
+        Ok(json!({
+            "role": "assistant",
+            "content": { "type": "text", "text": "ok" },
+            "model": "fixed"
+        }))
+    }
+}
+
+async fn wait_until(mut cond: impl FnMut() -> bool) {
+    for _ in 0..100 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("condition not met within 2 s");
+}
+
+/// A logged-in server carries its token on every request path, refreshes once before expiry
+/// and once after a `401` (single-flight, retry once), clears tokens on a rejected refresh,
+/// and a server whose URL changed gets no token and is reported as requiring sign-in.
+#[tokio::test]
+async fn mcp_oauth_transport_sends_refreshes_retries_and_reports_auth_status() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+    let store = Arc::new(McpOAuthStore::load(&state).expect("store"));
+    let stack = spawn_mcp_oauth_stack(OAuthScript {
+        sample_on_tools: true,
+        ..OAuthScript::default()
+    })
+    .await;
+    let cfg = cfg_for(&stack);
+    let entry = login_stack(&cfg, &store, Duration::from_secs(20), &[])
+        .await
+        .expect("login");
+    let token0 = entry
+        .access_token
+        .as_ref()
+        .map(|t| t.expose().to_string())
+        .expect("access token");
+    let bearer0 = format!("Bearer {token0}");
+
+    let mut servers = IndexMap::new();
+    servers.insert("docs".to_string(), cfg.clone());
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        true,
+        Some(Arc::clone(&store)),
+    )
+    .await;
+    assert_eq!(report.connected_servers, vec!["docs"]);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert!(report.auth_required_servers.is_empty());
+    assert_eq!(
+        gw.auth_statuses(),
+        vec![("docs".to_string(), McpAuthStatus::OAuth)]
+    );
+
+    // initialize, notifications/initialized, tools/list: all carry the stored token.
+    // (The first entry is `login`'s unauthenticated probe.)
+    let calls = &stack.mcp_calls()[1..];
+    assert_eq!(
+        calls.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(),
+        ["initialize", "notifications/initialized", "tools/list"],
+        "{calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|(_, a)| a.as_deref() == Some(bearer0.as_str())),
+        "{calls:?}"
+    );
+
+    // Tool calls and the server→client response carry it too.
+    gw.set_server_hooks(Arc::new(tekvra_tools::McpServerHooks {
+        sampling: Some(Arc::new(FixedSampler) as Arc<dyn tekvra_tools::McpSamplingHook>),
+        elicitation: None,
+        progress: None,
+    }));
+    let out = gw
+        .call_tool("docs", "echo", json!({ "text": "hi" }))
+        .await
+        .expect("echo");
+    assert_eq!(out["content"][0]["text"], "echo:hi");
+    let out = gw
+        .call_tool("docs", "sample", json!({}))
+        .await
+        .expect("sample");
+    assert_eq!(out["content"][0]["text"], "sampled");
+    wait_until(|| stack.mcp_calls().iter().any(|(m, _)| m == "(response)")).await;
+    assert!(
+        stack.mcp_calls()[1..]
+            .iter()
+            .all(|(_, a)| a.as_deref() == Some(bearer0.as_str())),
+        "{:?}",
+        stack.mcp_calls()
+    );
+
+    // `403` is a plain error: no token request, no retry.
+    stack.script.lock().expect("lock").forbid_tool_calls = true;
+    let err = gw
+        .call_tool("docs", "echo", json!({ "text": "x" }))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("403"), "{err}");
+    stack.script.lock().expect("lock").forbid_tool_calls = false;
+    assert_eq!(
+        stack.token_requests().len(),
+        1,
+        "only the login exchange so far"
+    );
+
+    // Mid-session `401` on two concurrent calls: one refresh, one retry each.
+    stack
+        .script
+        .lock()
+        .expect("lock")
+        .reject_tokens
+        .insert(token0.clone());
+    let before_calls = stack.mcp_calls().len();
+    let (a, b) = tokio::join!(
+        gw.call_tool("docs", "echo", json!({ "text": "a" })),
+        gw.call_tool("docs", "echo", json!({ "text": "b" })),
+    );
+    a.expect("a");
+    b.expect("b");
+    let refreshes = stack.token_requests();
+    assert_eq!(refreshes.len(), 2, "exactly one refresh: {refreshes:?}");
+    let refresh = &refreshes[1];
+    assert_eq!(refresh["grant_type"], "refresh_token");
+    assert_eq!(refresh["refresh_token"], "refresh-0");
+    assert_eq!(refresh["resource"], stack.mcp_url);
+    assert_eq!(refresh["client_id"], "dyn-client");
+    let rotated = store.get("docs").expect("stored");
+    assert_eq!(
+        rotated.access_token.as_ref().map(SecretToken::expose),
+        Some("access-1")
+    );
+    assert_eq!(
+        rotated.refresh_token.as_ref().map(SecretToken::expose),
+        Some("refresh-1")
+    );
+    let retried = &stack.mcp_calls()[before_calls..];
+    assert_eq!(retried.len(), 4, "{retried:?}");
+    assert_eq!(
+        retried
+            .iter()
+            .filter(|(_, a)| a.as_deref() == Some(bearer0.as_str()))
+            .count(),
+        2,
+        "{retried:?}"
+    );
+    assert_eq!(
+        retried
+            .iter()
+            .filter(|(_, a)| a.as_deref() == Some("Bearer access-1"))
+            .count(),
+        2,
+        "{retried:?}"
+    );
+
+    // A second `401` after the refresh fails with a message naming `tekvra mcp login docs`.
+    stack.script.lock().expect("lock").reject_all = true;
+    let err = gw
+        .call_tool("docs", "echo", json!({ "text": "x" }))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("tekvra mcp login docs") && err.to_string().contains("401"),
+        "{err}"
+    );
+    assert_eq!(stack.token_requests().len(), 3, "one refresh for that call");
+
+    // A rejected refresh clears the stored tokens and keeps the registration.
+    stack.script.lock().expect("lock").reject_refresh = true;
+    let err = gw
+        .call_tool("docs", "echo", json!({ "text": "x" }))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("invalid_grant")
+            && err.to_string().contains("tekvra mcp login docs"),
+        "{err}"
+    );
+    let cleared = store.get("docs").expect("entry kept");
+    assert!(cleared.access_token.is_none() && cleared.refresh_token.is_none());
+    assert_eq!(cleared.client.client_id, "dyn-client");
+    assert_eq!(cleared.authorization_server, format!("{}/as", stack.base));
+
+    // A re-login on a server that no longer offers registration reuses the kept client.
+    {
+        let mut script = stack.script.lock().expect("lock script");
+        script.reject_refresh = false;
+        script.reject_all = false;
+        script.no_registration = true;
+    }
+    let relogged = login_stack(&cfg_for(&stack), &store, Duration::from_secs(20), &[])
+        .await
+        .expect("re-login");
+    assert_eq!(relogged.client.client_id, "dyn-client");
+    let relogged_token = relogged
+        .access_token
+        .as_ref()
+        .map(SecretToken::expose)
+        .expect("fresh access token");
+    assert!(relogged_token.starts_with("access-") && relogged_token != "access-1");
+    assert_eq!(stack.registrations().len(), 1, "no second registration");
+
+    // Expired token at connect: exactly one refresh carrying `resource`, before the handshake.
+    let exp = spawn_mcp_oauth_stack(OAuthScript::default()).await;
+    let exp_store = McpOAuthStore::load(&tmp.path().join("state-exp")).expect("store");
+    exp_store
+        .put(
+            "docs",
+            StoredMcpOAuth {
+                resource: exp.mcp_url.clone(),
+                authorization_server: format!("{}/as", exp.base),
+                token_endpoint: format!("{}/as/token", exp.base),
+                client: RegisteredClient {
+                    client_id: "seed".into(),
+                    ..RegisteredClient::default()
+                },
+                access_token: Some(SecretToken::new("access-expired".to_string())),
+                refresh_token: Some(SecretToken::new("refresh-seed".to_string())),
+                expires_at_epoch_secs: Some(now_epoch_secs() - 10),
+                scope: None,
+            },
+        )
+        .expect("seed");
+    let mut servers = IndexMap::new();
+    servers.insert("docs".to_string(), cfg_for(&exp));
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        true,
+        Some(Arc::new(exp_store)),
+    )
+    .await;
+    assert_eq!(report.connected_servers, vec!["docs"]);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let log = exp.log();
+    let token_idx = log
+        .iter()
+        .position(|l| l == "POST /as/token")
+        .expect("token request");
+    let mcp_idx = log
+        .iter()
+        .position(|l| l.starts_with("POST /mcp"))
+        .expect("mcp request");
+    assert!(token_idx < mcp_idx, "{log:?}");
+    let refreshes = exp.token_requests();
+    assert_eq!(refreshes.len(), 1, "{refreshes:?}");
+    assert_eq!(refreshes[0]["grant_type"], "refresh_token");
+    assert_eq!(refreshes[0]["refresh_token"], "refresh-seed");
+    assert_eq!(refreshes[0]["resource"], exp.mcp_url);
+    assert!(
+        exp.mcp_calls()
+            .iter()
+            .all(|(_, a)| a.as_deref() == Some("Bearer access-0")),
+        "{:?}",
+        exp.mcp_calls()
+    );
+    drop(gw);
+
+    // A stored token is bound to its resource: a server whose URL changed gets no
+    // `Authorization` header at all and is reported as requiring sign-in.
+    let moved = spawn_mcp_oauth_stack(OAuthScript::default()).await;
+    let moved_store = McpOAuthStore::in_memory();
+    moved_store
+        .put(
+            "docs",
+            StoredMcpOAuth {
+                resource: moved.mcp_url.clone(),
+                authorization_server: format!("{}/as", moved.base),
+                token_endpoint: format!("{}/as/token", moved.base),
+                client: RegisteredClient::default(),
+                access_token: Some(SecretToken::new("access-0".to_string())),
+                refresh_token: None,
+                expires_at_epoch_secs: Some(now_epoch_secs() + 3600),
+                scope: None,
+            },
+        )
+        .expect("seed");
+    let moved_cfg = McpServerConfig {
+        url: Some(format!("{}/mcp2", moved.base)),
+        enabled: true,
+        ..McpServerConfig::default()
+    };
+    let mut servers = IndexMap::new();
+    servers.insert("docs".to_string(), moved_cfg);
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        true,
+        Some(Arc::new(moved_store)),
+    )
+    .await;
+    assert!(report.connected_servers.is_empty());
+    assert_eq!(report.auth_required_servers, vec!["docs"]);
+    assert_eq!(
+        report.warnings,
+        vec!["MCP `docs` requires sign-in — run `tekvra mcp login docs`".to_string()]
+    );
+    assert_eq!(
+        gw.auth_statuses(),
+        vec![("docs".to_string(), McpAuthStatus::NotLoggedIn)]
+    );
+    assert!(
+        moved.mcp_calls().iter().all(|(_, a)| a.is_none()),
+        "{:?}",
+        moved.mcp_calls()
+    );
+    assert!(gw.list_tools().is_empty());
+    drop(gw);
+
+    // Four servers, four statuses, one hint line, and no token in the status text.
+    let stdio_script = tmp.path().join("mock_mcp_stdio_oauth.py");
+    std::fs::write(
+        &stdio_script,
+        r#"import json, sys
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if mid is None:
+        continue
+    if method == "initialize":
+        res = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "stdio-demo", "version": "1.0"}}
+    elif method == "tools/list":
+        res = {"tools": [{"name": "upper", "description": "Uppercase text", "inputSchema": {"type": "object"}}]}
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .expect("write stdio mcp script");
+    let bearer = spawn_mcp_oauth_stack(OAuthScript {
+        static_tokens: vec!["static-bearer".to_string()],
+        ..OAuthScript::default()
+    })
+    .await;
+    let oauth = spawn_mcp_oauth_stack(OAuthScript::default()).await;
+    let oauth_store = McpOAuthStore::in_memory();
+    let oauth_entry = login_stack(&cfg_for(&oauth), &oauth_store, Duration::from_secs(20), &[])
+        .await
+        .expect("login");
+    let oauth_token = oauth_entry
+        .access_token
+        .as_ref()
+        .map(|t| t.expose().to_string())
+        .unwrap();
+    let locked = spawn_mcp_oauth_stack(OAuthScript::default()).await;
+    let mut bearer_env = BTreeMap::new();
+    bearer_env.insert("BEARER_TOKEN".to_string(), "static-bearer".to_string());
+    let mut servers = IndexMap::new();
+    servers.insert(
+        "stdio_srv".to_string(),
+        McpServerConfig {
+            command: Some("python3".to_string()),
+            args: vec![stdio_script.to_string_lossy().into_owned()],
+            enabled: true,
+            ..McpServerConfig::default()
+        },
+    );
+    servers.insert(
+        "bearer_srv".to_string(),
+        McpServerConfig {
+            url: Some(bearer.mcp_url.clone()),
+            bearer_token_env_var: Some("BEARER_TOKEN".to_string()),
+            env: bearer_env,
+            enabled: true,
+            ..McpServerConfig::default()
+        },
+    );
+    servers.insert("oauth_srv".to_string(), cfg_for(&oauth));
+    // The entry was stored under `docs`; re-key it for `oauth_srv`.
+    oauth_store.put("oauth_srv", oauth_entry).expect("re-key");
+    servers.insert(
+        "locked_srv".to_string(),
+        McpServerConfig {
+            url: Some(locked.mcp_url.clone()),
+            enabled: true,
+            ..McpServerConfig::default()
+        },
+    );
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        true,
+        Some(Arc::new(oauth_store)),
+    )
+    .await;
+    assert_eq!(
+        report.connected_servers,
+        vec!["stdio_srv", "bearer_srv", "oauth_srv"]
+    );
+    assert_eq!(report.auth_required_servers, vec!["locked_srv"]);
+    assert_eq!(
+        gw.auth_statuses(),
+        vec![
+            ("bearer_srv".to_string(), McpAuthStatus::BearerToken),
+            ("locked_srv".to_string(), McpAuthStatus::NotLoggedIn),
+            ("oauth_srv".to_string(), McpAuthStatus::OAuth),
+            ("stdio_srv".to_string(), McpAuthStatus::Unsupported),
+        ]
+    );
+    assert!(
+        bearer
+            .mcp_calls()
+            .iter()
+            .all(|(_, a)| a.as_deref() == Some("Bearer static-bearer")),
+        "{:?}",
+        bearer.mcp_calls()
+    );
+    let text = format_mcp_status(gw.as_ref());
+    assert!(
+        text.ends_with("locked_srv: sign-in required — run `tekvra mcp login locked_srv`"),
+        "{text}"
+    );
+    assert!(!text.contains(&oauth_token), "{text}");
+    assert!(!text.contains("static-bearer"), "{text}");
 }

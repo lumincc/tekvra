@@ -417,3 +417,52 @@ fn task_auto_merge_and_mcp_http_timeout_keys_parse_with_defaults() {
             && zero_notices[0].message.contains("http_header_timeout_sec")
     );
 }
+
+/// `[mcp_servers.<name>.oauth]` parses `client_id` / `client_secret_env_var`, an absent table is
+/// `None` with zero notices, and legacy files keep loading with the documented defaults.
+#[test]
+fn mcp_oauth_client_table_parses_and_absent_table_defaults_to_none() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = make_test_paths(&tmp);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    let toml = paths.global_config_dir.join("tekvra.toml");
+
+    // Legacy file: only `[agent]` and `[mcp_servers.x]`; the new keys are absent, not notices.
+    fs::write(
+        &toml,
+        "version = 2\n[agent]\n\n[mcp_servers.x]\ncommand = \"x\"\n",
+    )
+    .expect("write legacy toml");
+    let resolved =
+        load_config(paths.clone(), &repo, &CliConfigOverrides::default()).expect("legacy config");
+    assert!(resolved.notices.is_empty(), "{:?}", resolved.notices);
+    assert!(resolved.settings.lsp_servers.is_empty());
+    assert!(!resolved.settings.experimental.mcp_sampling);
+    let legacy = resolved
+        .settings
+        .mcp_servers
+        .get("x")
+        .expect("legacy server");
+    assert!(legacy.oauth.is_none());
+    assert!(legacy.http_header_timeout_sec.is_none());
+    assert!(legacy.http_idle_timeout_sec.is_none());
+
+    // The table parses both fields; the secret itself never lives in the file.
+    fs::write(
+        &toml,
+        "version = 2\n\n[mcp_servers.docs]\nurl = \"https://mcp.example.com/mcp\"\n\n\
+         [mcp_servers.docs.oauth]\nclient_id = \"abc\"\nclient_secret_env_var = \"DOCS_SECRET\"\n",
+    )
+    .expect("write oauth toml");
+    let resolved = load_config(paths, &repo, &CliConfigOverrides::default()).expect("oauth config");
+    assert!(resolved.notices.is_empty(), "{:?}", resolved.notices);
+    let docs = resolved
+        .settings
+        .mcp_servers
+        .get("docs")
+        .expect("docs server");
+    let oauth = docs.oauth.as_ref().expect("oauth table");
+    assert_eq!(oauth.client_id.as_deref(), Some("abc"));
+    assert_eq!(oauth.client_secret_env_var.as_deref(), Some("DOCS_SECRET"));
+}

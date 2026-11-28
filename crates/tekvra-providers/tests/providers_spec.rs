@@ -359,7 +359,8 @@ async fn oauth_loopback_pkce_token_exchange_and_plan_to_build_model_routing() {
         "https://auth.openai.com/oauth/authorize",
         "tekvra-cli",
         &challenge,
-        "openid profile offline_access",
+        Some("openid profile offline_access"),
+        &[("resource", "https://mcp.example.com/mcp")],
     )
     .await
     .expect("bind loopback");
@@ -374,6 +375,60 @@ async fn oauth_loopback_pkce_token_exchange_and_plan_to_build_model_routing() {
         "{}?code=auth_code_777&state={state}",
         loopback.redirect_uri()
     );
+
+    // Extra query pairs (RFC 8707 `resource`) ride along verbatim; a `None` scope is omitted.
+    let auth_query = tekvra_providers_url_query(&auth_url);
+    assert_eq!(
+        auth_query.get("resource").map(String::as_str),
+        Some("https://mcp.example.com/mcp")
+    );
+    assert_eq!(
+        auth_query.get("scope").map(String::as_str),
+        Some("openid profile offline_access")
+    );
+    let scopeless = LoopbackOAuthListener::listen()
+        .await
+        .expect("listen loopback");
+    let scopeless_url = scopeless
+        .authorization_url(
+            "https://auth.openai.com/oauth/authorize",
+            "tekvra-cli",
+            &challenge,
+            None,
+            &[],
+        )
+        .expect("authorization url");
+    let scopeless_query = tekvra_providers_url_query(&scopeless_url);
+    assert!(!scopeless_query.contains_key("scope"), "{scopeless_url}");
+    assert_eq!(
+        scopeless_query
+            .get("code_challenge_method")
+            .map(String::as_str),
+        Some("S256")
+    );
+    assert_eq!(
+        scopeless_query.get("response_type").map(String::as_str),
+        Some("code")
+    );
+
+    // A callback whose `state` does not match the one issued is rejected.
+    let wrong_state_url = format!(
+        "{}?code=stolen&state=not-the-issued-state",
+        scopeless.redirect_uri()
+    );
+    let client_sim = tokio::spawn(async move {
+        let r = reqwest::Client::new().get(&wrong_state_url).send().await;
+        assert!(matches!(r, Ok(resp) if !resp.status().is_success()));
+    });
+    let rejected = scopeless
+        .accept_authorization_code()
+        .await
+        .expect_err("state mismatch must fail");
+    assert!(
+        rejected.to_string().contains("state mismatch"),
+        "{rejected}"
+    );
+    client_sim.await.expect("client_sim");
 
     let client_sim = tokio::spawn(async move {
         let client = reqwest::Client::new();
@@ -1564,4 +1619,13 @@ async fn transient_503_and_temporary_429_retries_succeed_within_budget() {
     );
     // The single account must NOT have been marked exhausted by a soft 429.
     assert!(driver.account_pool_snapshot().select("xai").is_ok());
+}
+
+/// Query parameters of `raw_url`.
+fn tekvra_providers_url_query(raw_url: &str) -> BTreeMap<String, String> {
+    url::Url::parse(raw_url)
+        .expect("url")
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
 }

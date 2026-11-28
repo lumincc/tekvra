@@ -900,7 +900,13 @@ fn cli_completion_scripts_for_all_four_shells() {
     let cases: [(&str, Vec<&str>); 4] = [
         (
             "bash",
-            vec!["_tekvra()", "complete -F _tekvra tekvra", "--worktree"],
+            vec![
+                "_tekvra()",
+                "complete -F _tekvra tekvra",
+                "--worktree",
+                "login",
+                "logout",
+            ],
         ),
         ("zsh", vec!["#compdef tekvra", "_tekvra()"]),
         ("fish", vec!["complete -c tekvra", "__fish_use_subcommand"]),
@@ -1763,4 +1769,348 @@ async fn doctor_reports_checks_and_fails_on_broken_config() {
         .find(|c| c["name"] == "config")
         .expect("config check present");
     assert_eq!(config_check["status"], "fail");
+}
+
+/// Reduced OAuth stack for the CLI flow: `401` on `/mcp` without a token issued by `/as/token`,
+/// discovery metadata, dynamic registration, an authorize endpoint that redirects to the
+/// loopback callback, and token issuance.
+#[derive(Clone, Default)]
+struct CliOAuthStack {
+    /// Access tokens issued by `/as/token`.
+    tokens: Arc<Mutex<Vec<String>>>,
+    /// `/as/register` calls.
+    registrations: Arc<Mutex<usize>>,
+    /// `/mcp` requests that carried a valid Bearer token.
+    authorized: Arc<Mutex<usize>>,
+}
+
+fn cli_mcp_dispatch(
+    st: &CliOAuthStack,
+    base: &str,
+    headers: &axum::http::HeaderMap,
+    body: &Value,
+) -> axum::response::Response {
+    use axum::http::{StatusCode, header};
+    use axum::response::IntoResponse;
+
+    let token = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_string);
+    if !token.is_some_and(|t| st.tokens.lock().unwrap().contains(&t)) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(
+                header::WWW_AUTHENTICATE,
+                format!(
+                    "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource\", scope=\"mcp:read\""
+                ),
+            )],
+            "{\"error\":\"unauthorized\"}",
+        )
+            .into_response();
+    }
+    *st.authorized.lock().unwrap() += 1;
+    if body.get("id").is_none() {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let result = match body.get("method").and_then(Value::as_str) {
+        Some("initialize") => json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "serverInfo": { "name": "mock-mcp", "version": "0.0.1" }
+        }),
+        Some("tools/list") => json!({
+            "tools": [
+                { "name": "echo", "description": "Echo a message", "inputSchema": { "type": "object" } }
+            ]
+        }),
+        _ => json!({}),
+    };
+    axum::Json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": result })).into_response()
+}
+
+async fn spawn_cli_oauth_stack() -> (String, CliOAuthStack) {
+    use axum::routing::get;
+
+    let st = CliOAuthStack::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind oauth stack");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    let (mcp_st, mcp_base) = (st.clone(), base.clone());
+    let (prm_base, as_base) = (base.clone(), base.clone());
+    let (reg_st, tok_st) = (st.clone(), st.clone());
+    let app: Router<()> = Router::new()
+        .route(
+            "/mcp",
+            post(
+                move |headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+                    let (st, base) = (mcp_st.clone(), mcp_base.clone());
+                    async move { cli_mcp_dispatch(&st, &base, &headers, &body) }
+                },
+            ),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(move || {
+                let base = prm_base.clone();
+                async move {
+                    axum::Json(json!({
+                        "resource": format!("{base}/mcp"),
+                        "authorization_servers": [format!("{base}/as")],
+                        "scopes_supported": ["mcp:read"]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server/as",
+            get(move || {
+                let base = as_base.clone();
+                async move {
+                    axum::Json(json!({
+                        "issuer": format!("{base}/as"),
+                        "authorization_endpoint": format!("{base}/as/authorize"),
+                        "token_endpoint": format!("{base}/as/token"),
+                        "registration_endpoint": format!("{base}/as/register"),
+                        "response_types_supported": ["code"],
+                        "code_challenge_methods_supported": ["S256"]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/as/register",
+            post(move || {
+                let st = reg_st.clone();
+                async move {
+                    *st.registrations.lock().unwrap() += 1;
+                    axum::Json(json!({ "client_id": "cli-client" }))
+                }
+            }),
+        )
+        .route(
+            "/as/authorize",
+            get(
+                |axum::extract::Query(q): axum::extract::Query<
+                    std::collections::BTreeMap<String, String>,
+                >| async move {
+                    let location = format!(
+                        "{}?code=c1&state={}",
+                        q.get("redirect_uri").cloned().unwrap_or_default(),
+                        q.get("state").cloned().unwrap_or_default()
+                    );
+                    axum::response::Redirect::to(&location)
+                },
+            ),
+        )
+        .route(
+            "/as/token",
+            post(move || {
+                let st = tok_st.clone();
+                async move {
+                    let mut tokens = st.tokens.lock().unwrap();
+                    let n = tokens.len();
+                    let token = format!("tok-{n}");
+                    tokens.push(token.clone());
+                    axum::Json(json!({
+                        "access_token": token,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "refresh_token": format!("rt-{n}"),
+                        "scope": "mcp:read"
+                    }))
+                }
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("{base}/mcp"), st)
+}
+
+/// Minimal HTTP GET over a raw loopback TCP connection (redirects are not followed):
+/// returns `(status_line, lowercase_headers, body)`.
+async fn raw_http_get(url: &str) -> (String, Vec<(String, String)>, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (hostport, path) = url
+        .strip_prefix("http://")
+        .expect("http url")
+        .split_once('/')
+        .expect("path");
+    let mut stream = tokio::net::TcpStream::connect(hostport)
+        .await
+        .expect("connect");
+    stream
+        .write_all(
+            format!("GET /{path} HTTP/1.1\r\nHost: {hostport}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .expect("write");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read");
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let mut lines = head.lines();
+    let status = lines.next().unwrap_or_default().to_string();
+    let headers = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    (status, headers, body.to_string())
+}
+
+/// `tekvra mcp login` drives the OAuth flow end to end from a terminal: the URL goes to
+/// stderr, `mcp list` shows `oauth`, `mcp test` then handshakes with a Bearer token, `logout`
+/// removes the credentials, and a `401` server ends `mcp test` with the sign-in hint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_mcp_login_logout_list_auth_column_and_test_hint() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let (mcp_url, stack) = spawn_cli_oauth_stack().await;
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    let cfg_dir = tmp.path().join("cfg");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(ws.join(".git")).expect("mkdir .git");
+    std::fs::create_dir_all(ws.join(".tekvra")).expect("mkdir .tekvra");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+    std::fs::create_dir_all(&state_dir).expect("mkdir state");
+    std::fs::write(
+        ws.join(".tekvra").join("tekvra.toml"),
+        format!(
+            "version = 2\n\n[mcp_servers.docs]\nurl = \"{mcp_url}\"\nenabled = true\n\n\
+             [mcp_servers.fs]\ncommand = \"uvx\"\nenabled = true\n"
+        ),
+    )
+    .expect("write toml");
+
+    let bin = env!("CARGO_BIN_EXE_tekvra");
+    let run = async |args: &[&str]| -> (i32, String, String) {
+        let out = Command::new(bin)
+            .args(args)
+            .current_dir(&ws)
+            .env("TEKVRA_CONFIG_DIR", &cfg_dir)
+            .env("TEKVRA_STATE_DIR", &state_dir)
+            .output()
+            .await
+            .expect("run tekvra");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+
+    // Untrusted projects withhold MCP servers from merged config: grant trust first.
+    let (code, _, err) = run(&["trust", "allow"]).await;
+    assert_eq!(code, 0, "trust allow failed: {err}");
+
+    // 1. `login --no-browser` prints the authorization URL on stderr and waits.
+    let mut child = Command::new(bin)
+        .args([
+            "mcp",
+            "login",
+            "docs",
+            "--no-browser",
+            "--timeout-secs",
+            "30",
+        ])
+        .current_dir(&ws)
+        .env("TEKVRA_CONFIG_DIR", &cfg_dir)
+        .env("TEKVRA_STATE_DIR", &state_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn login");
+    let mut lines = BufReader::new(child.stderr.take().expect("stderr")).lines();
+    let mut url = None;
+    for _ in 0..20 {
+        let Some(line) = lines.next_line().await.expect("stderr line") else {
+            break;
+        };
+        if let Some(found) = line.strip_prefix("Open this URL to authorize tekvra: ") {
+            url = Some(found.to_string());
+            break;
+        }
+    }
+    let url = url.expect("authorization URL on stderr");
+    assert!(
+        url.contains("resource=") && url.contains("code_challenge_method=S256"),
+        "{url}"
+    );
+    let (status, headers, _) = raw_http_get(&url).await;
+    assert!(status.contains("303"), "{status}");
+    let location = headers
+        .iter()
+        .find(|(k, _)| k == "location")
+        .map(|(_, v)| v.clone())
+        .expect("location");
+    assert!(location.starts_with("http://127.0.0.1:"), "{location}");
+    let (callback, _, _) = raw_http_get(&location).await;
+    assert!(callback.contains("200"), "{callback}");
+    let out = child.wait_with_output().await.expect("login exit");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "login failed: {stdout} {stderr}");
+    assert!(
+        stdout.contains("Logged in to MCP server `docs` (scopes: mcp:read)"),
+        "{stdout}"
+    );
+    assert_eq!(*stack.registrations.lock().unwrap(), 1, "one registration");
+    assert!(state_dir.join("mcp-oauth.json").exists());
+    assert!(
+        !stdout.contains("tok-0") && !stderr.contains("tok-0"),
+        "tokens never reach the terminal: {stdout} {stderr}"
+    );
+
+    // 2. `list` shows `oauth`; `test` completes the handshake with the stored token.
+    let (code, out, err) = run(&["mcp", "list"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("docs\thttp\tenabled\toauth"), "{out}");
+    assert!(out.contains("fs\tstdio\tenabled\t-"), "{out}");
+    let (code, out, err) = run(&["mcp", "test", "docs"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("docs: connected, 1 tool(s)"), "{out}");
+    assert!(
+        *stack.authorized.lock().unwrap() >= 3,
+        "initialize, initialized notification, and tools/list carried the token"
+    );
+    assert_eq!(*stack.tokens.lock().unwrap(), vec!["tok-0"], "no refresh");
+
+    // 3. `logout` removes the credentials; the second run has nothing to remove.
+    let (code, out, err) = run(&["mcp", "logout", "docs"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Removed MCP credentials for `docs`"), "{out}");
+    let (code, out, err) = run(&["mcp", "logout", "docs"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("No stored credentials for `docs`"), "{out}");
+    let (code, out, _) = run(&["mcp", "list"]).await;
+    assert_eq!(code, 0);
+    assert!(out.contains("docs\thttp\tenabled\t-"), "{out}");
+
+    // 4. `test` against the `401` server ends with the hint instead of the raw body.
+    let (code, out, err) = run(&["mcp", "test", "docs"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.trim_end()
+            .ends_with("docs: sign-in required — run `tekvra mcp login docs`"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("unauthorized") && !err.contains("unauthorized"),
+        "{out} {err}"
+    );
+
+    // 5. `login` refuses a `stdio` server and an unknown name.
+    for (name, needle) in [("fs", "not an HTTP"), ("missing", "not configured")] {
+        let (code, _, err) = run(&["mcp", "login", name, "--no-browser"]).await;
+        assert_ne!(code, 0, "login {name} must fail");
+        assert!(err.contains(name) && err.contains(needle), "{err}");
+    }
 }

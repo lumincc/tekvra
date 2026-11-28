@@ -287,6 +287,33 @@ fn utf8_cjk_composer_cursor_editing_and_slash_commands_with_plugin_dispatch() {
     assert!(screen.contains("mode=Plan"));
     assert!(screen.contains("Connected MCP servers: stdio_srv"));
     assert!(screen.contains("GREETINGS_FROM_LUAU:tekvra"));
+
+    // 5. `/mcp` renders the sign-in hint line of `format_mcp_status` unmodified, and a narrow
+    //    terminal wraps it without losing a character.
+    let hint = "docs: sign-in required — run `tekvra mcp login docs`";
+    app.apply_mcp_status(format!(
+        "Connected MCP tools (2): stdio_srv/upper, stdio_srv/lower\n\n{hint}"
+    ));
+    let wide = render_screen_text(&app, 120, 30);
+    assert!(wide.contains(hint), "{wide}");
+    let rows: Vec<String> = render_screen_text(&app, 50, 30)
+        .lines()
+        .map(|row| row.trim_matches(|c: char| c == '│' || c == ' ').to_string())
+        .collect();
+    let start = rows
+        .iter()
+        .position(|row| row.contains("docs: sign-in required"))
+        .expect("hint start row");
+    let mut rejoined = rows[start].split("] ").last().unwrap().to_string();
+    for row in &rows[start + 1..] {
+        assert!(rejoined.len() < hint.len(), "hint did not wrap: {rejoined}");
+        rejoined.push(' ');
+        rejoined.push_str(row);
+        if rejoined.contains("login docs`") {
+            break;
+        }
+    }
+    assert_eq!(rejoined, hint, "{}", rows[start..].join("\n"));
 }
 
 #[test]
