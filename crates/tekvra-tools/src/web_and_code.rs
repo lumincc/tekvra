@@ -21,6 +21,7 @@ use tekvra_protocol::ToolOutput;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::ToolsError;
+use crate::mcp_oauth::{McpAuthStatus, sign_in_required};
 
 const MAX_REDIRECT_HOPS: usize = 5;
 const MAX_WEBFETCH_BYTES: usize = 512 * 1024;
@@ -339,6 +340,12 @@ pub trait McpGateway: Send + Sync {
 
     /// Lists prompts of connected servers; empty unless cataloged.
     fn list_prompts(&self) -> Vec<McpPromptDescriptor> {
+        Vec::new()
+    }
+
+    /// Authentication state of each configured HTTP server, sorted by name; empty for
+    /// gateways without HTTP servers.
+    fn auth_statuses(&self) -> Vec<(String, McpAuthStatus)> {
         Vec::new()
     }
 
@@ -1056,6 +1063,11 @@ pub fn format_mcp_status(gateway: &dyn McpGateway) -> String {
         text.push_str(&server);
         text.push(' ');
         text.push_str(&line);
+    }
+    for (server, status) in gateway.auth_statuses() {
+        if status == McpAuthStatus::NotLoggedIn {
+            text.push_str(&format!("\n{server}: {}", sign_in_required(&server)));
+        }
     }
     text
 }

@@ -5,6 +5,7 @@
 pub mod fs_tools;
 pub mod lsp_client;
 pub mod mcp_client;
+pub mod mcp_oauth;
 pub mod memory;
 pub mod output_filter;
 pub mod patch;
@@ -25,6 +26,10 @@ pub use fs_tools::{
 };
 pub use lsp_client::{LspDiagnostic, LspManager};
 pub use mcp_client::{ConfiguredMcpGateway, McpStartupReport};
+pub use mcp_oauth::{
+    LoginOptions, McpAuthStatus, McpOAuthError, McpOAuthStore, OAuthCredential, RegisteredClient,
+    StoredMcpOAuth, canonical_server_uri, login, login_command, sign_in_required,
+};
 pub use memory::{MEMORY_ENTRY_LIMIT, MEMORY_FILE_LIMIT, MemoryStore, memory_slug};
 pub use output_filter::{
     Corpus, FilteredOutput, RowRenderer, collapse_progress_lines, filter_command_output,
@@ -100,6 +105,14 @@ pub enum ToolsError {
     #[error("code sandbox error: {message}")]
     CodeSandbox {
         /// Explanation.
+        message: String,
+    },
+    /// HTTP MCP server answered `401` and no valid credential is available.
+    #[error("{message}")]
+    McpAuthRequired {
+        /// Server name.
+        server: String,
+        /// Diagnostic, including the `tekvra mcp login` hint when OAuth applies.
         message: String,
     },
     /// Storage/snapshot layer failure.

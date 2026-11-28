@@ -35,7 +35,7 @@ use tekvra_providers::{
 use tekvra_storage::{
     RolloutLog, SessionSummary, StateIndex, WorkspaceSnapshotStore, rollout_path,
 };
-use tekvra_tools::{McpGateway, PtyCommandRequest, PtySessionManager};
+use tekvra_tools::{McpAuthStatus, McpGateway, PtyCommandRequest, PtySessionManager};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
@@ -1186,6 +1186,11 @@ impl JsonRpcConnection {
             .mcp_gateway
             .as_ref()
             .map_or_else(Vec::new, |gw| gw.list_prompts());
+        let auth_statuses: Vec<(String, McpAuthStatus)> = self
+            .state
+            .mcp_gateway
+            .as_ref()
+            .map_or_else(Vec::new, |gw| gw.auth_statuses());
 
         let mut server_names: Vec<String> = cfg.settings.mcp_servers.keys().cloned().collect();
         for desc in &live_tools {
@@ -1257,7 +1262,10 @@ impl JsonRpcConnection {
                 .collect();
             data.push(json!({
                 "name": name,
-                "authStatus": "unsupported",
+                "authStatus": auth_statuses
+                    .iter()
+                    .find(|(server, _)| server == &name)
+                    .map_or("unsupported", |(_, status)| status.wire_name()),
                 "tools": Value::Object(tools_map),
                 "resources": resources,
                 "resourceTemplates": resource_templates,

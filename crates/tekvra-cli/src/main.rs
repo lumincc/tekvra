@@ -41,7 +41,7 @@ use ops::{
     ConfigScope, McpAction, McpAddSpec, TrustAction, UsageOptions, apply_skill_flag,
     ensure_worktree, ensure_worktree_name, generate_completion, handle_doctor_command,
     handle_mcp_command, handle_memory_command, handle_trust_command, handle_usage_command,
-    load_image_attachments, parse_usage_group_by,
+    load_image_attachments, load_mcp_oauth_store, parse_usage_group_by, try_open_browser_quietly,
 };
 
 #[derive(Debug, Parser)]
@@ -263,7 +263,7 @@ struct McpArgs {
 
 #[derive(Debug, Subcommand)]
 enum McpSubAction {
-    /// List configured MCP servers (`name  kind  state`).
+    /// List configured MCP servers (`name  kind  state  auth`).
     List,
     /// Add or overwrite an MCP server entry in `tekvra.toml` (comment-preserving).
     Add {
@@ -293,6 +293,25 @@ enum McpSubAction {
     /// Run a one-shot handshake against `<NAME>` and list its advertised tools.
     Test {
         /// Registry key to test.
+        name: String,
+    },
+    /// Sign in to a remote (`--url`) MCP server with OAuth (opens the browser).
+    Login {
+        /// Registry key to sign in to.
+        name: String,
+        /// Scopes to request (overrides the server's challenge and metadata).
+        #[arg(long = "scopes", value_delimiter = ',', num_args = 0..)]
+        scopes: Vec<String>,
+        /// Seconds to wait for the browser callback.
+        #[arg(long, default_value_t = 300)]
+        timeout_secs: u64,
+        /// Print the authorization URL without opening a browser.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Remove the stored OAuth credentials of a remote MCP server.
+    Logout {
+        /// Registry key whose credentials are removed.
         name: String,
     },
 }
@@ -525,6 +544,18 @@ async fn try_main() -> Result<()> {
             }
             McpSubAction::Remove { name } => McpAction::Remove { name: name.clone() },
             McpSubAction::Test { name } => McpAction::Test { name: name.clone() },
+            McpSubAction::Login {
+                name,
+                scopes,
+                timeout_secs,
+                no_browser,
+            } => McpAction::Login {
+                name: name.clone(),
+                scopes: scopes.clone(),
+                timeout_secs: *timeout_secs,
+                no_browser: *no_browser,
+            },
+            McpSubAction::Logout { name } => McpAction::Logout { name: name.clone() },
         };
         return handle_mcp_command(&ConfigPaths::from_env(), &resolved, action).await;
     }
@@ -641,6 +672,7 @@ async fn try_main() -> Result<()> {
                 &resolved.cwd,
                 &resolved.settings.agent,
                 resolved.settings.experimental.mcp_sampling,
+                load_mcp_oauth_store(&resolved),
             )
             .await;
             for warn in &mcp_report.warnings {
@@ -1444,7 +1476,8 @@ async fn handle_auth_command(resolved: &ResolvedConfig, args: AuthArgs) -> Resul
                     &endpoints.authorize_url,
                     &endpoints.client_id,
                     &challenge,
-                    &endpoints.scope,
+                    Some(&endpoints.scope),
+                    &[],
                 )
                 .await?;
                 let redirect_uri = listener.redirect_uri().to_string();
@@ -1511,30 +1544,4 @@ async fn handle_auth_command(resolved: &ResolvedConfig, args: AuthArgs) -> Resul
         }
     }
     Ok(())
-}
-
-fn try_open_browser_quietly(url: &str) {
-    #[cfg(target_os = "macos")]
-    let launcher = "open";
-    #[cfg(windows)]
-    let launcher = "rundll32";
-    #[cfg(not(any(target_os = "macos", windows)))]
-    let launcher = "xdg-open";
-
-    let mut command = std::process::Command::new(launcher);
-    #[cfg(windows)]
-    {
-        // rundll32 expects the DLL entry point as one argument:
-        // `rundll32 url.dll,FileProtocolHandler <url>`.
-        command.arg("url.dll,FileProtocolHandler").arg(url);
-    }
-    #[cfg(not(windows))]
-    {
-        command.arg(url);
-    }
-    let _ = command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
 }

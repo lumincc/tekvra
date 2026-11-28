@@ -127,6 +127,17 @@ pub struct LspServerConfig {
     pub languages: Vec<String>,
 }
 
+/// Pre-registered OAuth client for an HTTP MCP server (`[mcp_servers.<name>.oauth]`), for
+/// authorization servers without dynamic client registration.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpOAuthConfig {
+    /// Client id issued by the authorization server to tekvra.
+    pub client_id: Option<String>,
+    /// Environment variable holding the client secret (confidential clients); never stored.
+    pub client_secret_env_var: Option<String>,
+}
+
 /// External MCP server configuration (`[mcp_servers.<name>]`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -139,6 +150,8 @@ pub struct McpServerConfig {
     pub url: Option<String>,
     /// Optional environment variable holding a Bearer token for HTTP MCP requests.
     pub bearer_token_env_var: Option<String>,
+    /// Optional pre-registered OAuth client (dynamic registration is used when absent).
+    pub oauth: Option<McpOAuthConfig>,
     /// Optional startup/handshake timeout override in seconds.
     pub startup_timeout_sec: Option<u64>,
     /// Optional per-tool call timeout override in seconds.

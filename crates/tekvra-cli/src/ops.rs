@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -16,7 +17,10 @@ use tekvra_config::{
 };
 use tekvra_protocol::InputImage;
 use tekvra_storage::{StateIndex, UsageGroupBy, UsageRow};
-use tekvra_tools::{ConfiguredMcpGateway, McpGateway, mcp_catalog_lines};
+use tekvra_tools::{
+    ConfiguredMcpGateway, LoginOptions, McpGateway, McpOAuthStore, mcp_catalog_lines,
+    mcp_oauth::login, sign_in_required,
+};
 
 /// Maximum accepted image attachment size per file (10 MiB).
 pub const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
@@ -568,7 +572,7 @@ pub struct McpAddSpec {
     pub scope: ConfigScope,
 }
 
-/// Runs `tekvra mcp <list|add|remove|test>` against merged configuration.
+/// Runs `tekvra mcp <list|add|remove|test|login|logout>` against merged configuration.
 ///
 /// `add`/`remove` edit `tekvra.toml` via `toml_edit` so unrelated comments and
 /// formatting survive the mutation.
@@ -586,16 +590,32 @@ pub async fn handle_mcp_command(
                 println!("no MCP servers configured");
                 return Ok(());
             }
+            let store = load_mcp_oauth_store(resolved);
+            let oauth_names = store.as_ref().map(|s| s.names()).unwrap_or_default();
             for (name, cfg) in &resolved.settings.mcp_servers {
                 let kind = if cfg.url.is_some() { "http" } else { "stdio" };
                 let state = if cfg.enabled { "enabled" } else { "disabled" };
-                println!("{name}\t{kind}\t{state}");
+                let auth = if cfg.bearer_token_env_var.is_some() {
+                    "bearer"
+                } else if cfg.url.is_some() && oauth_names.iter().any(|n| n == name) {
+                    "oauth"
+                } else {
+                    "-"
+                };
+                println!("{name}\t{kind}\t{state}\t{auth}");
             }
             Ok(())
         }
         McpAction::Add(spec) => mcp_add(paths, resolved, spec),
         McpAction::Remove { name } => mcp_remove(paths, resolved, &name),
         McpAction::Test { name } => mcp_test(resolved, &name).await,
+        McpAction::Login {
+            name,
+            scopes,
+            timeout_secs,
+            no_browser,
+        } => mcp_login(resolved, &name, scopes, timeout_secs, no_browser).await,
+        McpAction::Logout { name } => mcp_logout(resolved, &name),
     }
 }
 
@@ -614,6 +634,22 @@ pub enum McpAction {
     /// Perform a one-shot handshake and list advertised tools.
     Test {
         /// Registry key to test.
+        name: String,
+    },
+    /// Sign in to a remote (`url`) MCP server with OAuth.
+    Login {
+        /// Registry key to sign in to.
+        name: String,
+        /// Scopes to request; empty keeps the server's challenge / metadata scopes.
+        scopes: Vec<String>,
+        /// Seconds to wait for the browser callback.
+        timeout_secs: u64,
+        /// Print the authorization URL without opening a browser.
+        no_browser: bool,
+    },
+    /// Remove the stored OAuth credentials of a remote MCP server.
+    Logout {
+        /// Registry key whose credentials are removed.
         name: String,
     },
 }
@@ -732,10 +768,15 @@ async fn mcp_test(resolved: &ResolvedConfig, name: &str) -> Result<()> {
         &resolved.cwd,
         &resolved.settings.agent,
         resolved.settings.experimental.mcp_sampling,
+        load_mcp_oauth_store(resolved),
     )
     .await;
     for warn in &report.warnings {
         eprintln!("warning: {warn}");
+    }
+    if report.auth_required_servers.iter().any(|s| s == name) {
+        println!("{name}: {}", sign_in_required(name));
+        return Ok(());
     }
     let tools = gw.list_tools();
     if tools.is_empty() {
@@ -752,6 +793,96 @@ async fn mcp_test(resolved: &ResolvedConfig, name: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Loads the MCP OAuth token store (`<state_dir>/mcp-oauth.json`). A store that cannot be read
+/// is reported and treated as absent so that a corrupt file never blocks startup, and nothing
+/// is written back over it.
+pub(crate) fn load_mcp_oauth_store(
+    resolved: &ResolvedConfig,
+) -> Option<std::sync::Arc<McpOAuthStore>> {
+    match McpOAuthStore::load(&resolved.paths.state_dir) {
+        Ok(store) => Some(std::sync::Arc::new(store)),
+        Err(err) => {
+            eprintln!("warning: MCP OAuth credentials ignored: {err}");
+            None
+        }
+    }
+}
+
+/// `tekvra mcp login <name>`: discover the server's authorization server, register a client,
+/// run the PKCE loopback authorization, and store the tokens.
+async fn mcp_login(
+    resolved: &ResolvedConfig,
+    name: &str,
+    scopes: Vec<String>,
+    timeout_secs: u64,
+    no_browser: bool,
+) -> Result<()> {
+    let Some(cfg) = resolved.settings.mcp_servers.get(name) else {
+        bail!("MCP server `{name}` is not configured");
+    };
+    let store = McpOAuthStore::load(&resolved.paths.state_dir)
+        .with_context(|| "loading MCP OAuth credentials".to_string())?;
+    let entry = login(
+        name,
+        cfg,
+        &store,
+        LoginOptions {
+            scopes: (!scopes.is_empty()).then_some(scopes),
+            timeout: Duration::from_secs(timeout_secs.max(1)),
+            on_url: Some(Box::new(move |url| {
+                eprintln!("Open this URL to authorize tekvra: {url}");
+                if !no_browser {
+                    try_open_browser_quietly(url);
+                }
+            })),
+        },
+    )
+    .await?;
+    println!(
+        "Logged in to MCP server `{name}` (scopes: {})",
+        entry.scope.as_deref().unwrap_or("none")
+    );
+    Ok(())
+}
+
+/// `tekvra mcp logout <name>`: drop the stored tokens and client registration of `name`.
+fn mcp_logout(resolved: &ResolvedConfig, name: &str) -> Result<()> {
+    let store = McpOAuthStore::load(&resolved.paths.state_dir)?;
+    if store.remove(name)? {
+        println!("Removed MCP credentials for `{name}`");
+    } else {
+        println!("No stored credentials for `{name}`");
+    }
+    Ok(())
+}
+
+/// Opens `url` in the system browser without inheriting stdio; failures are ignored.
+pub(crate) fn try_open_browser_quietly(url: &str) {
+    #[cfg(target_os = "macos")]
+    let launcher = "open";
+    #[cfg(windows)]
+    let launcher = "rundll32";
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let launcher = "xdg-open";
+
+    let mut command = StdCommand::new(launcher);
+    #[cfg(windows)]
+    {
+        // rundll32 expects the DLL entry point as one argument:
+        // `rundll32 url.dll,FileProtocolHandler <url>`.
+        command.arg("url.dll,FileProtocolHandler").arg(url);
+    }
+    #[cfg(not(windows))]
+    {
+        command.arg(url);
+    }
+    let _ = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 // ---------------------------------------------------------------------------

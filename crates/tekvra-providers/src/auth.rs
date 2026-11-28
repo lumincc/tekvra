@@ -214,7 +214,14 @@ pub fn extract_jwt_account_metadata(jwt: &str) -> (Option<String>, Option<String
     (account_id, plan_type)
 }
 
-/// Generates a deterministic/random PKCE `(code_verifier, code_challenge_s256)` pair.
+/// PKCE `S256` code challenge of `verifier` (base64url, unpadded).
+#[must_use]
+pub fn pkce_s256_challenge(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+}
+
+/// Generates a random PKCE `(code_verifier, code_challenge_s256)` pair.
 #[must_use]
 pub fn generate_pkce_pair() -> (String, String) {
     let verifier = format!(
@@ -222,8 +229,7 @@ pub fn generate_pkce_pair() -> (String, String) {
         uuid::Uuid::now_v7().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    let digest = Sha256::digest(verifier.as_bytes());
-    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+    let challenge = pkce_s256_challenge(&verifier);
     (verifier, challenge)
 }
 
@@ -246,14 +252,37 @@ impl LoopbackOAuthListener {
     /// Binds an ephemeral local loopback listener on `127.0.0.1:0` and returns the listener
     /// together with the formatted authorization URL.
     ///
+    /// `scope` is appended only when `Some`; every `extra_query` pair is appended verbatim
+    /// (for example the RFC 8707 `resource` indicator required by MCP).
+    ///
     /// # Errors
     /// Returns [`ProviderError`] if binding the local socket or building the URL fails.
     pub async fn bind(
         authorize_endpoint: &str,
         client_id: &str,
         code_challenge: &str,
-        scope: &str,
+        scope: Option<&str>,
+        extra_query: &[(&str, &str)],
     ) -> Result<(Self, String), ProviderError> {
+        let listener = Self::listen().await?;
+        let auth_url = listener.authorization_url(
+            authorize_endpoint,
+            client_id,
+            code_challenge,
+            scope,
+            extra_query,
+        )?;
+        Ok((listener, auth_url))
+    }
+
+    /// Binds an ephemeral local loopback listener on `127.0.0.1:0` with a fresh `state`.
+    ///
+    /// Use this when the client id is not known yet (dynamic registration needs the redirect
+    /// URI first), then build the URL with [`Self::authorization_url`].
+    ///
+    /// # Errors
+    /// Returns [`ProviderError`] if binding the local socket fails.
+    pub async fn listen() -> Result<Self, ProviderError> {
         let listener =
             TcpListener::bind("127.0.0.1:0")
                 .await
@@ -266,31 +295,47 @@ impl LoopbackOAuthListener {
                 message: e.to_string(),
             })?
             .port();
-        let redirect_uri = format!("http://127.0.0.1:{port}/auth/callback");
-        let expected_state = uuid::Uuid::now_v7().simple().to_string();
+        Ok(Self {
+            listener,
+            redirect_uri: format!("http://127.0.0.1:{port}/auth/callback"),
+            expected_state: uuid::Uuid::now_v7().simple().to_string(),
+        })
+    }
 
+    /// Formats the PKCE authorization URL for this listener: fixed `response_type=code`,
+    /// `redirect_uri`, `code_challenge_method=S256`, and `state`, plus the optional `scope`
+    /// and every `extra_query` pair.
+    ///
+    /// # Errors
+    /// Returns [`ProviderError`] if `authorize_endpoint` is not a valid URL.
+    pub fn authorization_url(
+        &self,
+        authorize_endpoint: &str,
+        client_id: &str,
+        code_challenge: &str,
+        scope: Option<&str>,
+        extra_query: &[(&str, &str)],
+    ) -> Result<String, ProviderError> {
         let mut auth_url = Url::parse(authorize_endpoint).map_err(|e| ProviderError::OAuth {
             message: format!("invalid authorize URL `{authorize_endpoint}`: {e}"),
         })?;
-        auth_url
-            .query_pairs_mut()
+        let mut query = auth_url.query_pairs_mut();
+        query
             .append_pair("response_type", "code")
             .append_pair("client_id", client_id)
-            .append_pair("redirect_uri", &redirect_uri)
-            .append_pair("scope", scope)
+            .append_pair("redirect_uri", &self.redirect_uri);
+        if let Some(scope) = scope.filter(|s| !s.is_empty()) {
+            query.append_pair("scope", scope);
+        }
+        query
             .append_pair("code_challenge", code_challenge)
             .append_pair("code_challenge_method", "S256")
-            .append_pair("state", &expected_state);
-
-        let url_str = auth_url.to_string();
-        Ok((
-            Self {
-                listener,
-                redirect_uri,
-                expected_state,
-            },
-            url_str,
-        ))
+            .append_pair("state", &self.expected_state);
+        for (key, value) in extra_query {
+            query.append_pair(key, value);
+        }
+        drop(query);
+        Ok(auth_url.to_string())
     }
 
     /// Redirect URI registered for token exchange.

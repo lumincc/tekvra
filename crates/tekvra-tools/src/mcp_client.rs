@@ -34,6 +34,9 @@ use tokio::sync::{Mutex, oneshot};
 use tokio::time::Instant;
 
 use crate::ToolsError;
+use crate::mcp_oauth::{
+    McpAuthStatus, McpOAuthStore, OAuthCredential, canonical_server_uri, login_command,
+};
 use crate::pty::build_sanitized_shell_env;
 use crate::web_and_code::{
     McpGateway, McpPromptArgument, McpPromptDescriptor, McpResourceDescriptor,
@@ -61,6 +64,8 @@ pub struct McpStartupReport {
     /// Non-fatal connection warnings: servers that could not be reached, or that connected
     /// with a resource / prompt list that failed.
     pub warnings: Vec<String>,
+    /// HTTP servers whose handshake answered `401` without a usable credential.
+    pub auth_required_servers: Vec<String>,
 }
 
 type PendingMap = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
@@ -377,6 +382,74 @@ impl Drop for HttpSessionState {
     }
 }
 
+/// Authorization attached to every HTTP MCP request.
+#[derive(Clone)]
+enum HttpCredential {
+    /// Anonymous requests.
+    None,
+    /// Static token resolved from `bearer_token_env_var`.
+    Bearer(String),
+    /// OAuth token store entry (refreshed before expiry and after a `401`).
+    OAuth(Arc<OAuthCredential>),
+}
+
+impl HttpCredential {
+    fn is_bearer(&self) -> bool {
+        matches!(self, Self::Bearer(_))
+    }
+
+    /// Token for the next request; an OAuth credential refreshes first when expiring, and an
+    /// anonymous credential yields `None`.
+    async fn bearer(&self) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::Bearer(token) => Some(token.clone()),
+            Self::OAuth(credential) => credential.bearer().await,
+        }
+    }
+}
+
+/// One Streamable-HTTP JSON-RPC POST with the session header and the current bearer token.
+fn build_http_post(
+    client: &reqwest::Client,
+    url: &str,
+    payload: &Value,
+    session_id: Option<String>,
+    bearer: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let mut req = client
+        .post(url)
+        .header(
+            reqwest::header::ACCEPT,
+            "application/json, text/event-stream",
+        )
+        .json(payload);
+    if let Some(sid) = session_id {
+        req = req.header("Mcp-Session-Id", sid);
+    }
+    if let Some(token) = bearer {
+        req = req.bearer_auth(token);
+    }
+    req
+}
+
+/// Sends one HTTP MCP request under the header-phase deadline.
+async fn send_http(
+    deadline: Duration,
+    request: reqwest::RequestBuilder,
+    server_name: &str,
+    method: &str,
+) -> Result<reqwest::Response, ToolsError> {
+    tokio::time::timeout(deadline, request.send())
+        .await
+        .map_err(|_| ToolsError::CodeSandbox {
+            message: format!("HTTP MCP `{server_name}` `{method}` header phase timed out"),
+        })?
+        .map_err(|e| ToolsError::CodeSandbox {
+            message: format!("HTTP MCP `{server_name}` request `{method}` failed: {e}"),
+        })
+}
+
 enum McpClientTransport {
     Stdio {
         session: Box<StdioSession>,
@@ -390,7 +463,7 @@ enum McpClientTransport {
     Http {
         client: reqwest::Client,
         url: String,
-        bearer_token: Option<String>,
+        credential: HttpCredential,
         router: Arc<InboundRouter>,
         catalog_dirty: Arc<AtomicBool>,
         catalog: Arc<std::sync::Mutex<ServerCatalog>>,
@@ -732,7 +805,7 @@ impl McpClientTransport {
     async fn connect_http(
         server_name: &str,
         raw_url: &str,
-        bearer_token: Option<String>,
+        credential: HttpCredential,
         session_enabled: bool,
         sampling_allowed: bool,
         hooks: SharedMcpHooks,
@@ -782,7 +855,7 @@ impl McpClientTransport {
             client: client.clone(),
         });
         let transport_session = Arc::clone(&handler_session);
-        let handler_bearer = bearer_token.clone();
+        let handler_credential = credential.clone();
         let handler_name = server_name.to_string();
         let handler_hooks = Arc::clone(&hooks);
         tokio::spawn(async move {
@@ -794,19 +867,14 @@ impl McpClientTransport {
                     &req,
                 )
                 .await;
-                let mut post = handler_client
-                    .post(&handler_url)
-                    .header(
-                        reqwest::header::ACCEPT,
-                        "application/json, text/event-stream",
-                    )
-                    .json(&response);
-                if let Some(sid) = handler_session.current() {
-                    post = post.header("Mcp-Session-Id", sid);
-                }
-                if let Some(tok) = handler_bearer.as_deref() {
-                    post = post.bearer_auth(tok);
-                }
+                let bearer = handler_credential.bearer().await;
+                let post = build_http_post(
+                    &handler_client,
+                    &handler_url,
+                    &response,
+                    handler_session.current(),
+                    bearer.as_deref(),
+                );
                 let _ = post.send().await;
             }
         });
@@ -814,7 +882,7 @@ impl McpClientTransport {
         let transport = Self::Http {
             client,
             url: raw_url.to_string(),
-            bearer_token,
+            credential,
             router,
             catalog: Arc::new(std::sync::Mutex::new(ServerCatalog::default())),
             catalog_dirty,
@@ -981,24 +1049,19 @@ impl McpClientTransport {
             Self::Http {
                 client,
                 url,
-                bearer_token,
+                credential,
                 session: session_state,
                 ..
             } => {
                 // Best-effort notification over HTTP (servers may return 200, 202, or 204).
-                let mut req = client
-                    .post(url)
-                    .header(
-                        reqwest::header::ACCEPT,
-                        "application/json, text/event-stream",
-                    )
-                    .json(&payload);
-                if let Some(sid) = session_state.current() {
-                    req = req.header("Mcp-Session-Id", sid);
-                }
-                if let Some(tok) = bearer_token.as_deref() {
-                    req = req.bearer_auth(tok);
-                }
+                let bearer = credential.bearer().await;
+                let req = build_http_post(
+                    client,
+                    url,
+                    &payload,
+                    session_state.current(),
+                    bearer.as_deref(),
+                );
                 let _ = req.send().await;
                 Ok(())
             }
@@ -1074,7 +1137,7 @@ impl McpClientTransport {
             Self::Http {
                 client,
                 url,
-                bearer_token,
+                credential,
                 router,
                 next_id,
                 call_timeout,
@@ -1088,32 +1151,38 @@ impl McpClientTransport {
                     "method": method,
                     "params": params,
                 });
-                let mut req = client
-                    .post(url)
-                    .header(
-                        reqwest::header::ACCEPT,
-                        "application/json, text/event-stream",
-                    )
-                    .json(&payload);
-                if let Some(sid) = session_state.current() {
-                    req = req.header("Mcp-Session-Id", sid);
-                }
-                if let Some(tok) = bearer_token.as_deref() {
-                    req = req.bearer_auth(tok);
-                }
+                let bearer = credential.bearer().await;
 
                 // Header phase: bounded independently of body streaming.
                 let header_deadline = self.http_stream_timeouts().0.min(*call_timeout);
-                let resp = tokio::time::timeout(header_deadline, req.send())
-                    .await
-                    .map_err(|_| ToolsError::CodeSandbox {
-                        message: format!(
-                            "HTTP MCP `{server_name}` `{method}` header phase timed out"
-                        ),
-                    })?
-                    .map_err(|e| ToolsError::CodeSandbox {
-                        message: format!("HTTP MCP `{server_name}` request `{method}` failed: {e}"),
-                    })?;
+                let send = |bearer: Option<&str>| {
+                    build_http_post(client, url, &payload, session_state.current(), bearer)
+                };
+                let mut resp = send_http(
+                    header_deadline,
+                    send(bearer.as_deref()),
+                    server_name,
+                    method,
+                )
+                .await?;
+
+                // OAuth: one refresh and one retry after a `401`.
+                if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+                    && let HttpCredential::OAuth(oauth) = credential
+                {
+                    let retry = oauth
+                            .refresh_after(bearer.as_deref())
+                            .await
+                            .map_err(|err| ToolsError::McpAuthRequired {
+                                server: server_name.to_string(),
+                                message: format!(
+                                    "HTTP MCP `{server_name}` `{method}` returned HTTP 401 and the token refresh failed: {err}; run {}",
+                                    login_command(server_name)
+                                ),
+                            })?;
+                    resp =
+                        send_http(header_deadline, send(Some(&retry)), server_name, method).await?;
+                }
 
                 session_state.capture(
                     resp.headers()
@@ -1124,6 +1193,22 @@ impl McpClientTransport {
                 if !resp.status().is_success() {
                     let status = resp.status().as_u16();
                     let body = resp.text().await.unwrap_or_default();
+                    // Bearer servers are configured through an environment variable; every
+                    // other HTTP server signs in through `tekvra mcp login`.
+                    let unauthorized = status == 401;
+                    let hint = if unauthorized && !credential.is_bearer() {
+                        format!("; run {}", login_command(server_name))
+                    } else {
+                        String::new()
+                    };
+                    if unauthorized {
+                        return Err(ToolsError::McpAuthRequired {
+                            server: server_name.to_string(),
+                            message: format!(
+                                "HTTP MCP `{server_name}` `{method}` returned HTTP {status}: {body}{hint}"
+                            ),
+                        });
+                    }
                     return Err(ToolsError::CodeSandbox {
                         message: format!(
                             "HTTP MCP `{server_name}` `{method}` returned HTTP {status}: {body}"
@@ -1497,11 +1582,35 @@ fn parse_prompt_descriptors(server_name: &str, items: &[Value]) -> Vec<McpPrompt
     out
 }
 
+/// Picks the credential of an HTTP server: a resolved `bearer_token_env_var` wins; else a
+/// stored OAuth entry issued for the server's canonical URI; else anonymous.
+fn resolve_http_credential(
+    server_name: &str,
+    url: &str,
+    bearer_token: Option<String>,
+    oauth: &Option<Arc<McpOAuthStore>>,
+) -> (HttpCredential, McpAuthStatus) {
+    if let Some(token) = bearer_token {
+        return (HttpCredential::Bearer(token), McpAuthStatus::BearerToken);
+    }
+    if let Some(store) = oauth
+        && let Some(entry) = store.get(server_name)
+        && canonical_server_uri(url).is_ok_and(|resource| entry.is_usable_for(&resource))
+        && let Some(credential) =
+            OAuthCredential::from_entry(server_name, &entry, Arc::clone(store))
+    {
+        return (HttpCredential::OAuth(credential), McpAuthStatus::OAuth);
+    }
+    (HttpCredential::None, McpAuthStatus::Unsupported)
+}
+
 /// Multi-server MCP client gateway bridging child `stdio` processes and Streamable HTTP endpoints.
 pub struct ConfiguredMcpGateway {
     transports: BTreeMap<String, Arc<McpClientTransport>>,
     /// Late-bound server→client hooks shared by every transport handler task.
     hooks: SharedMcpHooks,
+    /// Authentication state per configured HTTP server (see [`McpAuthStatus`]).
+    auth_statuses: BTreeMap<String, McpAuthStatus>,
 }
 
 impl std::fmt::Debug for ConfiguredMcpGateway {
@@ -1531,8 +1640,10 @@ impl ConfiguredMcpGateway {
         cwd: &Path,
         agent_settings: &AgentSettings,
         experimental_mcp_sampling: bool,
+        oauth: Option<Arc<McpOAuthStore>>,
     ) -> (Arc<Self>, McpStartupReport) {
         let mut transports = BTreeMap::new();
+        let mut auth_statuses = BTreeMap::new();
         let mut report = McpStartupReport::default();
         let hooks: SharedMcpHooks = Arc::new(std::sync::Mutex::new(None));
 
@@ -1566,6 +1677,8 @@ impl ConfiguredMcpGateway {
                     hooks: Arc::clone(&hooks),
                 })
                 .await
+                .map(|transport| (transport, McpAuthStatus::Unsupported))
+                .map_err(|err| (err, McpAuthStatus::Unsupported))
             } else if let Some(url) = cfg.url.as_deref().filter(|s| !s.trim().is_empty()) {
                 let bearer_token = cfg
                     .bearer_token_env_var
@@ -1578,10 +1691,12 @@ impl ConfiguredMcpGateway {
                             .or_else(|| std::env::var(k).ok())
                             .filter(|v| !v.trim().is_empty())
                     });
+                let (credential, mut auth_status) =
+                    resolve_http_credential(name, url, bearer_token, &oauth);
                 McpClientTransport::connect_http(
                     name,
                     url,
-                    bearer_token,
+                    credential,
                     session_enabled,
                     sampling_allowed,
                     Arc::clone(&hooks),
@@ -1595,19 +1710,46 @@ impl ConfiguredMcpGateway {
                         .map_or(HTTP_IDLE_CHUNK_TIMEOUT, Duration::from_secs),
                 )
                 .await
+                .map(|transport| (transport, auth_status))
+                .map_err(|err| {
+                    if matches!(err, ToolsError::McpAuthRequired { .. })
+                        && auth_status != McpAuthStatus::BearerToken
+                    {
+                        auth_status = McpAuthStatus::NotLoggedIn;
+                    }
+                    (err, auth_status)
+                })
             } else {
-                Err(ToolsError::invalid(format!(
-                    "MCP server `{name}` is enabled but specifies neither `command` nor `url`"
-                )))
+                Err((
+                    ToolsError::invalid(format!(
+                        "MCP server `{name}` is enabled but specifies neither `command` nor `url`"
+                    )),
+                    McpAuthStatus::Unsupported,
+                ))
             };
 
             match outcome {
-                Ok(transport) => {
+                Ok((transport, auth_status)) => {
                     report.connected_servers.push(name.clone());
                     report.warnings.extend(transport.catalog_warnings());
                     transports.insert(name.clone(), Arc::new(transport));
+                    auth_statuses.insert(name.clone(), auth_status);
                 }
-                Err(err) => {
+                Err((ToolsError::McpAuthRequired { message, .. }, auth_status)) => {
+                    auth_statuses.insert(name.clone(), auth_status);
+                    if auth_status == McpAuthStatus::BearerToken {
+                        report
+                            .warnings
+                            .push(format!("MCP `{name}` unavailable: {message}"));
+                    } else {
+                        report.auth_required_servers.push(name.clone());
+                        report.warnings.push(format!(
+                            "MCP `{name}` requires sign-in — run {}",
+                            login_command(name)
+                        ));
+                    }
+                }
+                Err((err, _)) => {
                     report
                         .warnings
                         .push(format!("MCP `{name}` unavailable: {err}"));
@@ -1615,7 +1757,11 @@ impl ConfiguredMcpGateway {
             }
         }
 
-        let gateway = Arc::new(Self { transports, hooks });
+        let gateway = Arc::new(Self {
+            transports,
+            hooks,
+            auth_statuses,
+        });
         (gateway, report)
     }
 
@@ -1712,6 +1858,15 @@ impl McpGateway for ConfiguredMcpGateway {
         self.transports
             .values()
             .flat_map(|transport| transport.catalog_list(|catalog| &catalog.prompts))
+            .collect()
+    }
+
+    /// Authentication state of every configured HTTP server, sorted by name; `stdio` servers
+    /// are absent.
+    fn auth_statuses(&self) -> Vec<(String, McpAuthStatus)> {
+        self.auth_statuses
+            .iter()
+            .map(|(name, status)| (name.clone(), *status))
             .collect()
     }
 

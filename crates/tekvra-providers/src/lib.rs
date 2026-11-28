@@ -11,7 +11,8 @@ pub use auth::{
     AccountCandidate, AccountPin, AccountPool, CredentialStore, DeviceCodeSession,
     LoopbackOAuthListener, OAuthProviderEndpoints, SecretToken, StoredOAuthAccount,
     build_oauth_http_client, exchange_oauth_token, extract_jwt_account_metadata,
-    generate_pkce_pair, poll_device_code_token, refresh_oauth_account, request_device_code,
+    generate_pkce_pair, pkce_s256_challenge, poll_device_code_token, refresh_oauth_account,
+    request_device_code,
 };
 pub use catalog::{
     FALLBACK_CHAIN_CAP, JobRole, ModelCapabilities, ModelRouter, ProviderDefinition,

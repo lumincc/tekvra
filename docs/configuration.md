@@ -115,7 +115,7 @@ Enabled servers are connected at startup via `ConfiguredMcpGateway` (`initialize
 The `tekvra mcp` subcommand family manages `[mcp_servers.*]` entries **without starting a session, Lua VM, or gateway**:
 
 ```bash
-tekvra mcp list                              # "name  kind(stdio|http)  state(enabled|disabled)"
+tekvra mcp list                              # name  kind(stdio|http)  state(enabled|disabled)  auth(bearer|oauth|-)
 tekvra mcp add filesystem --command npx -- -y @modelcontextprotocol/server-filesystem .
 tekvra mcp add remote_docs --url https://mcp.example.com/rpc --bearer-env DOCS_MCP_TOKEN
 tekvra mcp add fs2 --command uvx --scope user  # write to ~/.config/tekvra/tekvra.toml
@@ -124,6 +124,33 @@ tekvra mcp test remote_docs                  # one-shot handshake; prints tools,
 ```
 
 `add`/`remove` edit `<repo>/.tekvra/tekvra.toml` (project scope, the default) or the user-global file via `toml_edit::DocumentMut`, so unrelated comments and formatting survive the mutation. `--command` (stdio) and `--url` (HTTP) are mutually exclusive; trailing arguments after `--` become the stdio argv. `test` performs a one-shot `initialize` + `tools/list` handshake (plus the resource / prompt lists when advertised) against a single server and prints `name/tool` pairs, followed by `resources:` and `prompts:` lines when the server has any (non-zero exit when the handshake fails).
+
+### Remote MCP Servers with OAuth (`[mcp_servers.<name>.oauth]`)
+
+HTTP servers that answer `401` with a `WWW-Authenticate: Bearer` challenge (RFC 9728 protected-resource metadata, then RFC 8414 authorization-server metadata) are logged into outside a session — there is no in-session login:
+
+```bash
+tekvra mcp login remote_docs                        # opens the browser, waits up to 300 s for the callback
+tekvra mcp login remote_docs --no-browser           # prints the URL only (stderr), e.g. over SSH
+tekvra mcp login remote_docs --scopes "mcp:read,mcp:write" --timeout-secs 120
+tekvra mcp logout remote_docs
+```
+
+`login` probes the server without credentials, follows the challenge's `resource_metadata` (falling back to the well-known locations), registers a public client dynamically (RFC 7591) unless one is configured or already stored, and runs the authorization-code + PKCE (`S256`) flow on a loopback redirect. Scopes come from `--scopes`, else the challenge's `scope`, else the protected-resource metadata, else none. A session started before `tekvra mcp login` must be restarted to pick up the new credentials.
+
+```toml
+[mcp_servers.remote_docs]
+url = "https://mcp.example.com/rpc"
+
+[mcp_servers.remote_docs.oauth]
+client_id = "my-client"                        # optional: skips dynamic registration
+client_secret_env_var = "DOCS_OAUTH_SECRET"    # optional: confidential-client secret, read from the environment
+```
+
+- Tokens live in `<state_dir>/mcp-oauth.json` (mode `0600`, written atomically, never logged), bound to the canonical server URI: they are sent only to that URI, refreshed 60 s before expiry and once after a `401`; a rejected refresh drops the tokens but keeps the client registration, so the next `login` needs no new registration.
+- Every endpoint (server, authorization, token, registration) must use `https://`; plain `http://` is accepted only for loopback hosts (`127.0.0.1`, `[::1]`, `localhost`).
+- Not supported: Client ID Metadata Documents, `403` step-up, `client_credentials`, and `stdio` servers.
+- `mcp list` prints `auth` = `bearer` (`bearer_token_env_var`), `oauth` (stored login), or `-`. A server that answers `401` without a usable token is reported as `` <name>: sign-in required — run `tekvra mcp login <name>` `` by the startup warning, `/mcp`, and `mcp test` (which still exits `0`); a server whose token exists but is rejected by the server fails with the same hint after one refresh attempt.
 
 ## Spend Cap (`agent.spend_limit_usd`)
 

@@ -100,6 +100,8 @@ tekvra mcp add filesystem --command npx -- -y @modelcontextprotocol/server-files
 tekvra mcp add remote_docs --url https://mcp.example.com/rpc --bearer-env DOCS_MCP_TOKEN
 tekvra mcp remove filesystem
 tekvra mcp test remote_docs
+tekvra mcp login remote_docs                     # OAuth (PKCE) for servers that answer 401; --no-browser prints the URL only
+tekvra mcp logout remote_docs
 tekvra trust status && tekvra trust allow && tekvra trust revoke
 tekvra completion bash | source /dev/stdin   # zsh | fish | powershell also supported
 
