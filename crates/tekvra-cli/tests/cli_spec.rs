@@ -872,7 +872,7 @@ async fn cli_mcp_test_performs_oneshot_handshake_against_http_mock() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "mock: connected, 2 tool(s):\n  mock/echo\n  mock/ping\n  \
-         resources: file:///README.md\n  prompts: review\n"
+         resources: file:///README.md\n  prompts: review\n  protocol 2025-06-18\n"
     );
 
     // A tools-only server renders exactly as before the catalogs existed.
@@ -885,7 +885,143 @@ async fn cli_mcp_test_performs_oneshot_handshake_against_http_mock() {
     );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "plain: connected, 2 tool(s):\n  plain/echo\n  plain/ping\n"
+        "plain: connected, 2 tool(s):\n  plain/echo\n  plain/ping\n  protocol 2025-06-18\n"
+    );
+}
+
+/// `tekvra mcp test` runs headless: the client advertises no `elicitation` capability in its
+/// `initialize` (and the mock gates its `elicitation-tool` on it), so the tool report omits it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_mcp_test_headless_advertises_no_elicitation_capability() {
+    use std::net::SocketAddr;
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+    /// Logs every `initialize` `params` and answers `tools/list`, gating `elicitation-tool`
+    /// on the advertised `capabilities.elicitation`.
+    fn mcp_dispatch(
+        logged: &StdMutex<Vec<Value>>,
+        axum::Json(body): axum::Json<Value>,
+    ) -> axum::response::Response {
+        let method = body
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let id = body.get("id").cloned().unwrap_or(Value::Null);
+        let result = match method {
+            "initialize" => {
+                logged
+                    .lock()
+                    .expect("lock initialize log")
+                    .push(body.get("params").cloned().unwrap_or(Value::Null));
+                json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "serverInfo": { "name": "gate-mock", "version": "0.0.1" }
+                })
+            }
+            "tools/list" => {
+                let advertises_elicitation = logged
+                    .lock()
+                    .expect("lock initialize log")
+                    .iter()
+                    .any(|params| {
+                        params
+                            .get("capabilities")
+                            .is_some_and(|caps| caps.get("elicitation").is_some())
+                    });
+                let mut tools = vec![
+                    json!({ "name": "echo", "description": "Echo a message", "inputSchema": { "type": "object" } }),
+                ];
+                if advertises_elicitation {
+                    tools.push(json!({
+                        "name": "elicitation-tool",
+                        "description": "Only listed when the client advertises elicitation",
+                        "inputSchema": { "type": "object" }
+                    }));
+                }
+                json!({ "tools": tools })
+            }
+            _ => json!({}),
+        };
+        let payload = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+        axum::response::Response::builder()
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(payload.to_string()))
+            .expect("response")
+    }
+
+    let logged: StdArc<StdMutex<Vec<Value>>> = StdArc::new(StdMutex::new(Vec::new()));
+    let logged_for_handler = StdArc::clone(&logged);
+    let app: Router<()> = Router::new().route(
+        "/mcp",
+        axum::routing::post(move |body: axum::Json<Value>| async move {
+            mcp_dispatch(&logged_for_handler, body)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr: SocketAddr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    let cfg_dir = tmp.path().join("cfg");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(ws.join(".git")).expect("mkdir .git");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+    std::fs::create_dir_all(&state_dir).expect("mkdir state");
+    std::fs::create_dir_all(ws.join(".tekvra")).expect("mkdir .tekvra");
+    std::fs::write(
+        ws.join(".tekvra").join("tekvra.toml"),
+        format!("version = 2\n\n[mcp_servers.gate]\nurl = \"http://{addr}/mcp\"\nenabled = true\n"),
+    )
+    .expect("write toml");
+
+    // Untrusted projects withhold MCP servers from merged config: grant trust first.
+    let pre = Command::new(env!("CARGO_BIN_EXE_tekvra"))
+        .args(["trust", "allow"])
+        .current_dir(&ws)
+        .env("TEKVRA_CONFIG_DIR", &cfg_dir)
+        .env("TEKVRA_STATE_DIR", &state_dir)
+        .output()
+        .await
+        .expect("trust allow");
+    assert_eq!(pre.status.code(), Some(0));
+
+    let out = Command::new(env!("CARGO_BIN_EXE_tekvra"))
+        .args(["mcp", "test", "gate"])
+        .current_dir(&ws)
+        .env("TEKVRA_CONFIG_DIR", &cfg_dir)
+        .env("TEKVRA_STATE_DIR", &state_dir)
+        .output()
+        .await
+        .expect("run mcp test");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("gate/echo"),
+        "expected the ungated tool in the report: {stdout}"
+    );
+    assert!(
+        !stdout.contains("elicitation-tool"),
+        "HEADLESS `mcp test` must not see the elicitation-gated tool: {stdout}"
+    );
+
+    // The mock's logged `initialize` carries no `elicitation` capability key.
+    let log = logged.lock().expect("lock initialize log");
+    assert_eq!(log.len(), 1, "exactly one initialize expected: {log:?}");
+    let caps = log[0].get("capabilities").expect("initialize capabilities");
+    assert!(
+        caps.get("elicitation").is_none(),
+        "HEADLESS initialize must not advertise elicitation: {caps}"
     );
 }
 

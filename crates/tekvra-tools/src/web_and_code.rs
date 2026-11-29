@@ -21,7 +21,7 @@ use tekvra_protocol::ToolOutput;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::ToolsError;
-use crate::mcp_client::McpLogout;
+use crate::mcp_client::{McpLogout, McpServerInfo};
 use crate::mcp_oauth::{AuthorizationUrlSink, McpAuthStatus, login_command};
 
 const MAX_REDIRECT_HOPS: usize = 5;
@@ -255,6 +255,19 @@ pub struct McpToolDescriptor {
     pub description: String,
     /// JSON Schema for input parameters.
     pub input_schema: Value,
+    /// Optional human-readable title, cut to 256 chars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Raw tool annotations, kept only as an object whose JSON is ≤ 4 KiB. Never interpreted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<Value>,
+    /// JSON Schema for output, dropped when it exceeds 16 KiB.
+    #[serde(
+        default,
+        rename = "outputSchema",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub output_schema: Option<Value>,
 }
 
 /// Authorization name used for `mcp_read` calls (`ToolAction::McpCall` pseudo-tool).
@@ -265,6 +278,8 @@ pub const MCP_PROMPT_AUTH_NAME: &str = "prompts/get";
 pub const MCP_READ_DEFAULT_CHARS: usize = 64 * 1024;
 /// Hard per-content character bound for `mcp_read` (larger requests are clamped).
 pub const MCP_READ_MAX_CHARS: usize = 256 * 1024;
+/// Total character budget across every `text` content of one `mcp_read` result.
+pub const MCP_READ_TOTAL_CHARS: usize = 256 * 1024;
 /// Total text budget for one `mcp_get_prompt` result.
 pub const MCP_PROMPT_MAX_BYTES: usize = 1024 * 1024;
 
@@ -341,6 +356,12 @@ pub trait McpGateway: Send + Sync {
 
     /// Lists prompts of connected servers; empty unless cataloged.
     fn list_prompts(&self) -> Vec<McpPromptDescriptor> {
+        Vec::new()
+    }
+
+    /// Version, identity, and instructions of connected servers; empty for gateways that do
+    /// not report a handshake.
+    fn server_infos(&self) -> Vec<McpServerInfo> {
         Vec::new()
     }
 
@@ -438,8 +459,15 @@ pub trait McpSamplingHook: Send + Sync {
 #[async_trait]
 pub trait McpElicitationHook: Send + Sync {
     /// Returns the JSON-RPC `result` object (`{ action: "accept"|"decline", content? }`);
-    /// an `Err` is reported as a plain `decline`.
+    /// an `Err` is reported as a `decline` carrying the reason in `_meta`.
     async fn elicit(&self, server: &str, params: &Value) -> Result<Value, String>;
+
+    /// Reports an elicitation this client cannot serve (URL mode or an unknown mode) without
+    /// asking anything. No-op by default; interactive hosts surface [`notify`](Self::notify)
+    /// as a user-visible warning.
+    async fn notify(&self, server: &str, notice: &str) {
+        let _ = (server, notice);
+    }
 }
 
 /// Receives `notifications/progress` updates for in-flight `tools/call`s, coalesced to at most
@@ -551,7 +579,7 @@ impl McpCallAuthorizer for Arc<dyn McpCallAuthorizer> {
 
 impl MontyCodeSandbox {
     /// Executes `python_code` inside an isolated Monty VM (`ResourceLimits` applied, all `OsCall`s denied).
-    /// Supports `mcp_list()`, `mcp_resources()`, `mcp_prompts()`, concurrent `await mcp_call(...)`,
+    /// Supports `mcp_list()`, `mcp_servers()`, `mcp_resources()`, `mcp_prompts()`, concurrent `await mcp_call(...)`,
     /// `await mcp_read(...)`, and `await mcp_get_prompt(...)` (each with a `_sync` form).
     /// Every outbound MCP call is individually authorized via `authorize_mcp` before invoking `gateway`.
     ///
@@ -699,6 +727,7 @@ fn drive_monty_vm(
             RunProgress::NameLookup(lookup) => {
                 let result = match lookup.name.as_str() {
                     "mcp_list"
+                    | "mcp_servers"
                     | "mcp_resources"
                     | "mcp_prompts"
                     | "mcp_call"
@@ -732,6 +761,23 @@ fn drive_monty_vm(
                         progress = call
                             .resume(
                                 ExtFunctionResult::Return(json_to_monty(live_tool_list)),
+                                print_writer.reborrow(),
+                            )
+                            .map_err(|e| ToolsError::CodeSandbox {
+                                message: format!("Python runtime error: {e}"),
+                            })?;
+                    }
+                    "mcp_servers" => {
+                        let infos: Value = gateway
+                            .as_ref()
+                            .map(|gw| {
+                                serde_json::to_value(gw.server_infos())
+                                    .unwrap_or_else(|_| json!([]))
+                            })
+                            .unwrap_or_else(|| json!([]));
+                        progress = call
+                            .resume(
+                                ExtFunctionResult::Return(json_to_monty(infos)),
                                 print_writer.reborrow(),
                             )
                             .map_err(|e| ToolsError::CodeSandbox {
@@ -935,26 +981,81 @@ fn parse_bridge_call(
     })
 }
 
-/// Bounds every `text`/`blob` content of a `resources/read` result to `max_chars` characters,
-/// marking the result `truncated: true` when anything was cut. Returns whether it cut.
+/// Bounds a `resources/read` result for the model.
+///
+/// Every content in order keeps its `uri`, `mimeType`, and other small fields. Each `text` is
+/// cut to at most `max_chars` characters and never more than the remaining
+/// [`MCP_READ_TOTAL_CHARS`] budget; once the budget is spent the remaining contents are dropped
+/// and counted in a top-level `contents_omitted` (present only when non-zero). Each base64
+/// `blob` is replaced by `blob_omitted: true` and `blob_bytes` (its decoded size), because a
+/// truncated base64 payload is undecodable and expensive in tokens. The result carries
+/// `truncated: true` whenever anything was cut, dropped, or omitted. Returns whether it altered
+/// the result.
 pub fn bound_resource_result(result: &mut Value, max_chars: usize) -> bool {
+    let Some(object) = result.as_object_mut() else {
+        return false;
+    };
+    let Some(contents) = object.get_mut("contents").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut budget = MCP_READ_TOTAL_CHARS;
     let mut truncated = false;
-    if let Some(contents) = result.get_mut("contents").and_then(Value::as_array_mut) {
-        for item in contents {
-            for key in ["text", "blob"] {
-                if let Some(Value::String(text)) = item.get_mut(key)
-                    && text.chars().count() > max_chars
-                {
-                    *text = text.chars().take(max_chars).collect();
+    let mut omitted = 0usize;
+    let mut kept: Vec<Value> = Vec::with_capacity(contents.len());
+    for mut content in contents.drain(..) {
+        if budget == 0 {
+            omitted += 1;
+            continue;
+        }
+        if let Value::Object(fields) = &mut content {
+            if let Some(Value::String(text)) = fields.remove("text") {
+                let limit = max_chars.min(budget);
+                let length = text.chars().count();
+                budget -= limit.min(length);
+                if length > limit {
                     truncated = true;
+                    fields.insert(
+                        "text".to_string(),
+                        Value::String(text.chars().take(limit).collect()),
+                    );
+                } else {
+                    fields.insert("text".to_string(), Value::String(text));
                 }
             }
+            if let Some(Value::String(blob)) = fields.remove("blob") {
+                truncated = true;
+                fields.insert("blob_omitted".to_string(), Value::Bool(true));
+                fields.insert(
+                    "blob_bytes".to_string(),
+                    Value::Number(Number::from(decoded_base64_len(&blob))),
+                );
+            }
         }
+        kept.push(content);
     }
-    if truncated && let Some(object) = result.as_object_mut() {
+    *contents = kept;
+    if omitted > 0 {
+        object.insert(
+            "contents_omitted".to_string(),
+            Value::Number(Number::from(omitted)),
+        );
+    }
+    if truncated || omitted > 0 {
         object.insert("truncated".to_string(), Value::Bool(true));
     }
-    truncated
+    truncated || omitted > 0
+}
+
+/// Decoded byte size of a base64 string without allocating: `len * 3 / 4 - padding`.
+fn decoded_base64_len(blob: &str) -> usize {
+    let padding = blob
+        .as_bytes()
+        .iter()
+        .rev()
+        .take_while(|byte| **byte == b'=')
+        .count()
+        .min(2);
+    (blob.len().saturating_mul(3) / 4).saturating_sub(padding)
 }
 
 /// Bounds the total text of a `prompts/get` result to [`MCP_PROMPT_MAX_BYTES`], marking it
@@ -1019,6 +1120,8 @@ struct CatalogNames<'a> {
 /// Human-readable catalog lines for `/mcp` and `tekvra mcp test`, in server order: one
 /// `resources: …` line per server advertising resources or templates (URIs, then templates) and
 /// one `prompts: …` line per server advertising prompts; servers with neither contribute nothing.
+/// Tools with a `title` contribute `tool — title` lines and tools with annotations contribute
+/// `tool annotations: …` lines (only the `readOnly`/`destructive`/`idempotent`/`openWorld` hints).
 pub fn mcp_catalog_lines(gateway: &dyn McpGateway) -> Vec<(String, String)> {
     let resources = gateway.list_resources();
     let templates = gateway.list_resource_templates();
@@ -1045,7 +1148,7 @@ pub fn mcp_catalog_lines(gateway: &dyn McpGateway) -> Vec<(String, String)> {
             .prompts
             .push(&prompt.name);
     }
-    by_server
+    let mut lines: Vec<(String, String)> = by_server
         .into_iter()
         .flat_map(|(server, names)| {
             let resource_list: Vec<&str> = names
@@ -1064,7 +1167,41 @@ pub fn mcp_catalog_lines(gateway: &dyn McpGateway) -> Vec<(String, String)> {
             .flatten()
             .map(move |line| (server.to_string(), line))
         })
-        .collect()
+        .collect();
+    for tool in gateway.list_tools() {
+        if let Some(title) = tool.title.as_deref().filter(|t| !t.is_empty()) {
+            lines.push((tool.server.clone(), format!("{} — {title}", tool.tool)));
+        }
+        if let Some(line) = annotation_line(&tool.annotations) {
+            lines.push((
+                tool.server.clone(),
+                format!("{} annotations: {line}", tool.tool),
+            ));
+        }
+    }
+    lines
+}
+
+/// Renders the four 2025-era annotation hints (`readOnly`, `destructive`, `idempotent`,
+/// `openWorld`) of an annotations object as `key=value` pairs; `None` when absent.
+fn annotation_line(annotations: &Option<Value>) -> Option<String> {
+    let object = annotations.as_ref()?.as_object()?;
+    let mut pairs = Vec::with_capacity(4);
+    for (key, hint) in [
+        ("readOnlyHint", "readOnly"),
+        ("destructiveHint", "destructive"),
+        ("idempotentHint", "idempotent"),
+        ("openWorldHint", "openWorld"),
+    ] {
+        if let Some(value) = object.get(key) {
+            let rendered = value.as_bool().map_or_else(
+                || value.to_string(),
+                |b| if b { "true" } else { "false" }.to_string(),
+            );
+            pairs.push(format!("{hint}={rendered}"));
+        }
+    }
+    (!pairs.is_empty()).then(|| pairs.join(" "))
 }
 
 /// `/mcp` status text: the tool summary (byte-identical to the tools-only rendering when no
@@ -1089,6 +1226,15 @@ pub fn format_mcp_status(gateway: &dyn McpGateway) -> String {
         text.push_str(&server);
         text.push(' ');
         text.push_str(&line);
+    }
+    for info in gateway.server_infos() {
+        text.push_str(&format!(
+            "\n{} protocol {}",
+            info.server, info.protocol_version
+        ));
+        if let Some(instructions) = info.instructions.as_deref().filter(|t| !t.is_empty()) {
+            text.push_str(&format!("\n{} instructions: {instructions}", info.server));
+        }
     }
     for (server, status) in gateway.auth_statuses() {
         if status == McpAuthStatus::NotLoggedIn {
@@ -1144,4 +1290,239 @@ fn monty_to_json(obj: ObjectRef<'_>) -> Value {
         _ => None,
     }
     .unwrap_or_else(|| Value::String(obj.py_repr()))
+}
+
+#[cfg(test)]
+mod bound_resource_tests {
+    use serde_json::json;
+
+    use super::{MCP_READ_TOTAL_CHARS, bound_resource_result};
+
+    #[test]
+    fn multi_text_contents_share_one_budget() {
+        let text = "x".repeat(200 * 1024);
+        let mut result = json!({
+            "contents": (0..5)
+                .map(|index| json!({
+                    "uri": format!("demo://resource/{index}"),
+                    "mimeType": "text/plain",
+                    "text": text,
+                }))
+                .collect::<Vec<_>>()
+        });
+        assert!(bound_resource_result(&mut result, MCP_READ_TOTAL_CHARS));
+        let contents = result["contents"].as_array().expect("contents");
+        assert_eq!(contents.len(), 2);
+        assert_eq!(
+            contents[0]["text"].as_str().map(str::len),
+            Some(200 * 1024),
+            "the first content fits the budget"
+        );
+        assert_eq!(
+            contents[1]["text"].as_str().map(str::len),
+            Some(MCP_READ_TOTAL_CHARS - 200 * 1024),
+            "the second content is cut to the remaining budget"
+        );
+        assert_eq!(result["contents_omitted"], json!(3));
+        assert_eq!(result["truncated"], json!(true));
+        assert_eq!(contents[0]["uri"], json!("demo://resource/0"));
+        assert_eq!(contents[0]["mimeType"], json!("text/plain"));
+    }
+
+    #[test]
+    fn per_content_cap_does_not_spend_the_whole_budget() {
+        let mut result = json!({
+            "contents": (0..5)
+                .map(|index| json!({
+                    "uri": format!("demo://resource/{index}"),
+                    "text": "x".repeat(1_500),
+                }))
+                .collect::<Vec<_>>()
+        });
+        assert!(bound_resource_result(&mut result, 1_000));
+        let contents = result["contents"].as_array().expect("contents");
+        assert_eq!(
+            contents.len(),
+            5,
+            "the per-content cap alone must not omit contents"
+        );
+        assert!(
+            contents
+                .iter()
+                .all(|content| content["text"].as_str().map(str::len) == Some(1_000))
+        );
+        assert_eq!(result["truncated"], json!(true));
+        assert!(result.get("contents_omitted").is_none());
+    }
+
+    #[test]
+    fn blob_is_replaced_by_its_decoded_size() {
+        let mut result = json!({
+            "contents": [
+                { "uri": "demo://image.png", "mimeType": "image/png", "blob": "iVBORw0KGgo=" }
+            ]
+        });
+        assert!(bound_resource_result(&mut result, MCP_READ_TOTAL_CHARS));
+        let content = &result["contents"][0];
+        assert!(
+            content.get("blob").is_none(),
+            "base64 must never be returned"
+        );
+        assert_eq!(content["blob_omitted"], json!(true));
+        assert_eq!(content["blob_bytes"], json!(8));
+        assert_eq!(content["uri"], json!("demo://image.png"));
+        assert_eq!(content["mimeType"], json!("image/png"));
+        assert_eq!(result["truncated"], json!(true));
+    }
+
+    #[test]
+    fn short_single_text_is_untouched() {
+        let mut result = json!({
+            "contents": [
+                { "uri": "file:///README.md", "mimeType": "text/markdown", "text": "hello" }
+            ]
+        });
+        assert!(!bound_resource_result(&mut result, 1024));
+        assert_eq!(
+            result,
+            json!({
+                "contents": [
+                    { "uri": "file:///README.md", "mimeType": "text/markdown", "text": "hello" }
+                ]
+            })
+        );
+        assert!(result.get("contents_omitted").is_none());
+        assert!(result.get("truncated").is_none());
+    }
+
+    #[test]
+    fn mixed_collection_keeps_both_shapes() {
+        let mut result = json!({
+            "contents": [
+                { "uri": "demo://a", "text": "text-body" },
+                { "uri": "demo://b", "blob": "AA==" }
+            ]
+        });
+        assert!(bound_resource_result(&mut result, MCP_READ_TOTAL_CHARS));
+        assert_eq!(result["contents"][0]["text"], json!("text-body"));
+        assert_eq!(result["contents"][1]["blob_bytes"], json!(1));
+        assert_eq!(result["contents"][1]["blob_omitted"], json!(true));
+    }
+}
+
+#[cfg(test)]
+mod mcp_servers_bridge_tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+    use tekvra_protocol::ToolOutput;
+
+    use crate::ToolsError;
+    use crate::mcp_client::{MCP_SERVER_INSTRUCTIONS_MAX_CHARS, McpServerInfo};
+    use crate::web_and_code::{
+        McpCallAuthorizer, McpGateway, McpToolDescriptor, MontyCodeSandbox, format_mcp_status,
+        mcp_catalog_lines,
+    };
+
+    struct StubGw;
+
+    #[async_trait]
+    impl McpGateway for StubGw {
+        fn list_tools(&self) -> Vec<McpToolDescriptor> {
+            vec![McpToolDescriptor {
+                server: "docs".to_string(),
+                tool: "read".to_string(),
+                description: "Read".to_string(),
+                input_schema: json!({ "type": "object" }),
+                title: Some("Read a doc".to_string()),
+                annotations: Some(json!({
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "openWorldHint": false,
+                    "customHint": "ignored"
+                })),
+                output_schema: None,
+            }]
+        }
+
+        async fn call_tool(
+            &self,
+            _server: &str,
+            _tool: &str,
+            _arguments: Value,
+        ) -> Result<Value, ToolsError> {
+            Err(ToolsError::invalid("not implemented in stub"))
+        }
+
+        fn server_infos(&self) -> Vec<McpServerInfo> {
+            vec![McpServerInfo {
+                server: "docs".to_string(),
+                protocol_version: "2025-11-25".to_string(),
+                server_name: "Docs".to_string(),
+                server_version: "1.2.3".to_string(),
+                instructions: Some("i".repeat(MCP_SERVER_INSTRUCTIONS_MAX_CHARS)),
+            }]
+        }
+    }
+
+    struct AllowAll;
+
+    #[async_trait]
+    impl McpCallAuthorizer for AllowAll {
+        async fn authorize_mcp(&self, _server: &str, _tool: &str) -> Result<(), ToolsError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_servers_exposes_five_keys_and_bounded_instructions() {
+        let out = MontyCodeSandbox
+            .execute("mcp_servers()", Some(Arc::new(StubGw)), Arc::new(AllowAll))
+            .await
+            .expect("bridge executes mcp_servers()");
+        let ToolOutput::CodeExecution { output, mcp_calls } = out else {
+            panic!("expected CodeExecution output");
+        };
+        assert_eq!(mcp_calls, 0);
+        let payload = output.lines().next_back().expect("non-empty output");
+        let infos: Vec<Value> = serde_json::from_str(payload).expect("JSON list");
+        assert_eq!(infos.len(), 1);
+        let info = &infos[0];
+        for key in [
+            "server",
+            "protocolVersion",
+            "serverName",
+            "serverVersion",
+            "instructions",
+        ] {
+            assert!(info.get(key).is_some(), "missing key {key}");
+        }
+        assert_eq!(info["server"], json!("docs"));
+        assert_eq!(
+            info["instructions"].as_str().unwrap().chars().count(),
+            MCP_SERVER_INSTRUCTIONS_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn catalog_and_status_render_title_annotations_protocol_and_instructions() {
+        let lines = mcp_catalog_lines(&StubGw);
+        assert_eq!(
+            lines,
+            vec![
+                ("docs".to_string(), "read — Read a doc".to_string()),
+                (
+                    "docs".to_string(),
+                    "read annotations: readOnly=true destructive=false openWorld=false".to_string()
+                ),
+            ]
+        );
+        let status = format_mcp_status(&StubGw);
+        assert!(status.contains("\ndocs protocol 2025-11-25"));
+        assert!(status.contains(&format!(
+            "\ndocs instructions: {}",
+            "i".repeat(MCP_SERVER_INSTRUCTIONS_MAX_CHARS)
+        )));
+    }
 }

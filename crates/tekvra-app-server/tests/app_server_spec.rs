@@ -38,6 +38,11 @@ impl McpGateway for StaticMcpGateway {
                 "properties": { "query": { "type": "string" } },
                 "required": ["query"]
             }),
+            title: Some("Search documentation symbols".to_string()),
+            annotations: Some(json!({ "readOnlyHint": true, "title": "symbol-search" })),
+            output_schema: Some(
+                json!({ "type": "object", "properties": { "hits": { "type": "array" } } }),
+            ),
         }]
     }
 
@@ -340,6 +345,20 @@ async fn stdio_schema_conformance_handshake_guard_fuzzy_search_and_config_warnin
         mcp_data[0]["tools"]["search_symbols"]["name"],
         "search_symbols"
     );
+    // `title`, `annotations` and `outputSchema` round-trip from the descriptor to the reply.
+    let search_symbols = &mcp_data[0]["tools"]["search_symbols"];
+    assert_eq!(
+        search_symbols["title"],
+        json!("Search documentation symbols")
+    );
+    assert_eq!(
+        search_symbols["annotations"],
+        json!({ "readOnlyHint": true, "title": "symbol-search" })
+    );
+    assert_eq!(
+        search_symbols["outputSchema"],
+        json!({ "type": "object", "properties": { "hits": { "type": "array" } } })
+    );
     // ...and its resource / template / prompt catalogs as arrays, in that order.
     let repo_docs = &mcp_data[0];
     assert_eq!(
@@ -399,6 +418,13 @@ async fn stdio_schema_conformance_handshake_guard_fuzzy_search_and_config_warnin
         validate_against_codex_def(&v2_bundle, "ModelListResponse", &results[&4]);
         validate_against_codex_def(&v2_bundle, "SkillsListResponse", &results[&5]);
         validate_against_codex_def(&v2_bundle, "ListMcpServerStatusResponse", &results[&6]);
+        for tool in results[&6]["data"][0]["tools"]
+            .as_object()
+            .expect("tools")
+            .values()
+        {
+            validate_against_codex_def(&v2_bundle, "Tool", tool);
+        }
         validate_against_codex_def(&v2_bundle, "ConfigReadResponse", &results[&7]);
         validate_against_codex_def(&v2_bundle, "GetAccountResponse", &results[&8]);
     }
@@ -792,6 +818,9 @@ impl McpGateway for HookedMcpGateway {
             tool: "long_job".to_string(),
             description: "Long running job".to_string(),
             input_schema: json!({ "type": "object" }),
+            title: None,
+            annotations: None,
+            output_schema: None,
         }]
     }
 
@@ -979,6 +1008,9 @@ impl McpGateway for AuthStatusGateway {
                 tool: "ping".to_string(),
                 description: "Ping".to_string(),
                 input_schema: json!({ "type": "object" }),
+                title: None,
+                annotations: None,
+                output_schema: None,
             })
             .collect()
     }
@@ -1132,6 +1164,9 @@ impl McpGateway for LoginGateway {
                     tool: "echo".to_string(),
                     description: "Echoes text".to_string(),
                     input_schema: json!({ "type": "object" }),
+                    title: None,
+                    annotations: None,
+                    output_schema: None,
                 }];
                 *self.tools.lock().expect("lock") = tools.clone();
                 Ok(tools)

@@ -24,6 +24,8 @@ use tempfile::NamedTempFile;
 use tokio::sync::Mutex;
 use url::Url;
 
+use crate::mcp_client::NegotiatedProtocolVersion;
+
 /// Refresh an access token this many seconds before it expires.
 const REFRESH_SKEW_SECS: i64 = 60;
 /// Cap on each discovery, registration, and token HTTP call.
@@ -496,7 +498,7 @@ async fn probe_unauthenticated(
         "id": 1,
         "method": "initialize",
         "params": {
-            "protocolVersion": "2024-11-05",
+            "protocolVersion": NegotiatedProtocolVersion::LATEST.as_str(),
             "capabilities": {},
             "clientInfo": { "name": "tekvra", "version": env!("CARGO_PKG_VERSION") },
         },

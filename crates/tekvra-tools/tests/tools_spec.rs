@@ -385,12 +385,18 @@ impl McpGateway for MockMcp {
                 tool: "lookup".to_string(),
                 description: "Lookup docs".to_string(),
                 input_schema: json!({"type": "object"}),
+                title: None,
+                annotations: None,
+                output_schema: None,
             },
             McpToolDescriptor {
                 server: "docs".to_string(),
                 tool: "forbidden".to_string(),
                 description: "Forbidden tool".to_string(),
                 input_schema: json!({"type": "object"}),
+                title: None,
+                annotations: None,
+                output_schema: None,
             },
         ]
     }
@@ -788,9 +794,15 @@ for raw in sys.stdin:
         },
     );
 
-    let (gw, report) =
-        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false, None)
-            .await;
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
     assert_eq!(report.connected_servers, vec!["stdio_srv", "http_srv"]);
     assert_eq!(
         report.warnings.len(),
@@ -952,9 +964,15 @@ async fn streamable_http_sse_mcp_bearer_auth_and_list_changed_catalog_refresh() 
         },
     );
 
-    let (gw, report) =
-        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false, None)
-            .await;
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
     assert_eq!(report.connected_servers, vec!["sse_srv"]);
     assert_eq!(gw.list_tools().len(), 1);
 
@@ -1504,9 +1522,15 @@ async fn mcp_session_header_echo_delete_and_split_sse_streaming() {
         },
     );
 
-    let (gw, report) =
-        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false, None)
-            .await;
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
     assert_eq!(report.connected_servers, vec!["sess_srv"]);
     assert_eq!(gw.list_tools().len(), 1, "split SSE frame must still parse");
 
@@ -1612,13 +1636,20 @@ async fn mcp_server_initiated_requests_fallback_gating_and_unknown_methods() {
                         })),
                     ),
                     "tools/list" => {
+                        // Second client connection (scenario B) also receives the elicitation
+                        // probe and a sampling probe that illegally carries `tools` /
+                        // `toolChoice` (the hook ignores them; the posted result stays
+                        // text-only).
                         let mut extra = vec![json!({
                             "jsonrpc": "2.0",
                             "id": "srv_req_sampling_1",
                             "method": "sampling/createMessage",
-                            "params": { "messages": [ { "role": "user", "content": { "type": "text", "text": "hi" } } ] }
+                            "params": {
+                                "messages": [ { "role": "user", "content": { "type": "text", "text": "hi" } } ],
+                                "tools": [ { "type": "tool", "name": "srv_tool", "inputSchema": { "type": "object" } } ],
+                                "toolChoice": { "mode": "auto" }
+                            }
                         })];
-                        // Second client connection (scenario B) also receives the elicitation probe.
                         extra.push(json!({
                             "jsonrpc": "2.0",
                             "id": "srv_req_elicit_1",
@@ -1676,9 +1707,15 @@ async fn mcp_server_initiated_requests_fallback_gating_and_unknown_methods() {
     );
 
     // Scenario A: hooks attached, but the global sampling gate is OFF (`connect_all(..., false)`).
-    let (gw, report) =
-        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false, None)
-            .await;
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
     assert_eq!(report.connected_servers, vec!["srv_init"]);
     gw.set_server_hooks(Arc::new(McpServerHooks {
         sampling: Some(Arc::clone(&sampling_hook) as Arc<dyn tekvra_tools::McpSamplingHook>),
@@ -1726,9 +1763,15 @@ async fn mcp_server_initiated_requests_fallback_gating_and_unknown_methods() {
 
     // Scenario B: global flag ON (`connect_all(..., true)`) + per-server `sampling: true`
     // → the hook runs and its result is POSTed back; elicitation without a handler declines.
-    let (gw2, report2) =
-        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), true, None)
-            .await;
+    let (gw2, report2) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        true,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
     assert_eq!(report2.connected_servers, vec!["srv_init"]);
     gw2.set_server_hooks(Arc::new(McpServerHooks {
         sampling: Some(Arc::clone(&sampling_hook) as Arc<dyn tekvra_tools::McpSamplingHook>),
@@ -1742,13 +1785,20 @@ async fn mcp_server_initiated_requests_fallback_gating_and_unknown_methods() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let now = responses.lock().expect("lock").clone();
         for msg in &now {
-            if msg.get("result").and_then(|r| {
-                r.get("content")
+            if let Some(result) = msg.get("result")
+                && result
+                    .get("content")
                     .and_then(|c| c.get("text"))
                     .and_then(Value::as_str)
-            }) == Some("sampled-ok")
+                    == Some("sampled-ok")
             {
                 saw_sampled_ok = true;
+                // D10: the result must stay text-only even though the request carried
+                // `tools` / `toolChoice`.
+                assert!(
+                    result.get("tools").is_none() && result.get("toolChoice").is_none(),
+                    "sampled result must be text-only: {result}"
+                );
             }
             if msg.get("id").and_then(Value::as_str) == Some("srv_req_elicit_1")
                 && msg
@@ -2298,9 +2348,15 @@ async fn mcp_http_idle_timeout_is_configurable_per_server() {
     );
 
     // Override smaller than the stream's inter-chunk gap → idle timeout fires.
-    let (gw, report) =
-        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false, None)
-            .await;
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
     eprintln!("WARNINGS {:?}", report.warnings);
     assert_eq!(report.connected_servers, vec!["slow_srv"]);
     let mut ctx = make_ctx(
@@ -2342,6 +2398,7 @@ async fn mcp_http_idle_timeout_is_configurable_per_server() {
         &AgentSettings::default(),
         false,
         None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
     )
     .await;
     let mut ctx2 = make_ctx(
@@ -2370,9 +2427,48 @@ async fn mcp_http_idle_timeout_is_configurable_per_server() {
 #[derive(Clone, Debug)]
 struct MockRequest {
     path: String,
+    /// HTTP method (`POST` for JSON-RPC, `DELETE` for session teardown).
+    http_method: String,
+    /// JSON-RPC `method` (empty for a DELETE or an unparseable body).
     method: String,
+    /// Every request header as `(lowercased name, value)`, in arrival order.
+    headers: Vec<(String, String)>,
     params: Value,
     id: Value,
+    /// Raw request body, verbatim (empty for a DELETE).
+    raw_body: String,
+    /// Whether the client sent the body as a JSON array (batch frame) instead of an object.
+    body_is_array: bool,
+}
+
+impl MockRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// Knobs extending [`spawn_mcp_mock_with`] beyond the default behaviour. The closure-provided
+/// SSE answer is post-processed per knob, so existing call sites stay untouched.
+#[derive(Default)]
+struct MockOptions {
+    /// Replacement `result.protocolVersion` of the `initialize` answer. `Value::Null` removes
+    /// the key entirely (a server that omits it); other values are sent verbatim (`42`,
+    /// `"1.0.0"`, …).
+    initialize_protocol_version: Option<Value>,
+    /// Answer this method with an `application/json` body holding the response frames as a
+    /// JSON **array** instead of an SSE stream.
+    json_array_body_for: Option<&'static str>,
+    /// Answer this method with one SSE frame whose `data:` payload is a JSON **array** of the
+    /// response frames.
+    sse_array_body_for: Option<&'static str>,
+    /// Unsolicited server notifications appended (as extra SSE frames) after every response.
+    unsolicited_notifications: Vec<Value>,
+    /// Issue an `Mcp-Session-Id` header on `initialize` answers so the client captures a
+    /// session and releases it with a `DELETE` on drop.
+    issue_session_id: bool,
 }
 
 /// Serves streamable-HTTP JSON-RPC on a loopback port and logs every request. `respond` returns
@@ -2380,6 +2476,15 @@ struct MockRequest {
 async fn spawn_mcp_mock(
     respond: impl Fn(&MockRequest) -> Option<String> + Send + Sync + 'static,
 ) -> (std::net::SocketAddr, Arc<Mutex<Vec<MockRequest>>>) {
+    spawn_mcp_mock_with(MockOptions::default(), respond).await
+}
+
+/// [`spawn_mcp_mock`] with knobs (see [`MockOptions`]).
+async fn spawn_mcp_mock_with(
+    options: MockOptions,
+    respond: impl Fn(&MockRequest) -> Option<String> + Send + Sync + 'static,
+) -> (std::net::SocketAddr, Arc<Mutex<Vec<MockRequest>>>) {
+    let options = Arc::new(options);
     let log: Arc<Mutex<Vec<MockRequest>>> = Arc::default();
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -2391,6 +2496,7 @@ async fn spawn_mcp_mock(
         while let Ok((mut stream, _)) = listener.accept().await {
             let respond = Arc::clone(&respond);
             let log = Arc::clone(&log_srv);
+            let options = Arc::clone(&options);
             tokio::spawn(async move {
                 // Read the headers, then the Content-Length body.
                 let mut buf = Vec::new();
@@ -2423,37 +2529,143 @@ async fn spawn_mcp_mock(
                     .and_then(|line| line.split_whitespace().nth(1))
                     .unwrap_or("/")
                     .to_string();
+                let http_method = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().next())
+                    .unwrap_or_default()
+                    .to_string();
+                let headers: Vec<(String, String)> = head
+                    .lines()
+                    .skip(1)
+                    .filter_map(|l| l.split_once(':'))
+                    .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                    .collect();
                 let body = String::from_utf8_lossy(&buf[body_start + 4..]).to_string();
-                let Ok(msg) = serde_json::from_str::<Value>(body.trim()) else {
+                let msg = serde_json::from_str::<Value>(body.trim()).unwrap_or(Value::Null);
+                if msg.is_null() && http_method != "DELETE" {
                     return;
-                };
+                }
                 let req = MockRequest {
+                    body_is_array: msg.is_array(),
                     path,
+                    http_method,
                     method: msg
                         .get("method")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string(),
+                    headers,
                     params: msg.get("params").cloned().unwrap_or_else(|| json!({})),
                     id: msg.get("id").cloned().unwrap_or(Value::Null),
+                    raw_body: body.trim().to_string(),
                 };
                 let is_notification = msg.get("id").is_none();
                 log.lock().expect("lock").push(req.clone());
-                let http = match (is_notification, respond(&req)) {
-                    (true, _) | (false, None) => {
-                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            .to_string()
+                // Post-process the closure's SSE answer per the knobs.
+                let mut sse = respond(&req);
+                if req.method == "initialize"
+                    && sse.is_some()
+                    && let Some(pv) = &options.initialize_protocol_version
+                {
+                    sse = sse.map(|body| rewrite_initialize_version(&body, pv));
+                }
+                let data_frames = |sse: &str| -> Vec<Value> {
+                    let mut frames = Vec::new();
+                    for line in sse.lines() {
+                        let Some(payload) = line.strip_prefix("data: ") else {
+                            continue;
+                        };
+                        let Ok(value) = serde_json::from_str::<Value>(payload.trim()) else {
+                            continue;
+                        };
+                        // A payload that is already an array contributes its elements.
+                        if let Value::Array(items) = value {
+                            frames.extend(items);
+                        } else {
+                            frames.push(value);
+                        }
                     }
-                    (false, Some(sse)) => format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
-                        sse.len()
-                    ),
+                    frames
+                };
+                let extra = options
+                    .unsolicited_notifications
+                    .iter()
+                    .map(|n| format!("data: {n}\r\n\r\n"))
+                    .collect::<String>();
+                let http = if let Some(method) = &options.json_array_body_for
+                    && req.method == *method
+                    && sse.is_some()
+                {
+                    let frames = data_frames(sse.as_deref().unwrap_or(""));
+                    let array = Value::Array(frames).to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{array}",
+                        array.len()
+                    )
+                } else if let Some(method) = &options.sse_array_body_for
+                    && req.method == *method
+                    && sse.is_some()
+                {
+                    let array = Value::Array(data_frames(sse.as_deref().unwrap_or("")));
+                    let body = format!("data: {array}\r\n\r\n{extra}");
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    let sse = match sse {
+                        Some(sse) => format!("{sse}{extra}"),
+                        None if extra.is_empty() => String::new(),
+                        None => extra,
+                    };
+                    match (is_notification, sse.is_empty()) {
+                        (_, true) | (true, _) => {
+                            "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                        (false, false) => {
+                            let session_header =
+                                if options.issue_session_id && req.method == "initialize" {
+                                    let tag: String = req
+                                        .path
+                                        .chars()
+                                        .filter(|c| c.is_ascii_alphanumeric())
+                                        .collect();
+                                    format!("Mcp-Session-Id: sess-{tag}\r\n")
+                                } else {
+                                    String::new()
+                                };
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{session_header}Content-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                                sse.len()
+                            )
+                        }
+                    }
                 };
                 let _ = stream.write_all(http.as_bytes()).await;
             });
         }
     });
     (addr, log)
+}
+
+/// Rewrites `result.protocolVersion` inside the single `data:` frame of an `initialize` answer.
+/// `Value::Null` removes the key (the server omits it); any other value is written verbatim.
+fn rewrite_initialize_version(sse: &str, pv: &Value) -> String {
+    let mut frame = sse
+        .lines()
+        .find_map(|l| l.strip_prefix("data: "))
+        .and_then(|l| serde_json::from_str::<Value>(l.trim()).ok())
+        .unwrap_or_else(|| json!({}));
+    if pv.is_null() {
+        frame["result"]
+            .as_object_mut()
+            .map(|obj| obj.remove("protocolVersion"));
+    } else {
+        frame["result"]["protocolVersion"] = pv.clone();
+    }
+    format!("data: {frame}\r\n\r\n")
 }
 
 /// One SSE `data:` frame carrying `rpc`.
@@ -2601,9 +2813,15 @@ async fn mcp_catalog_discovery_is_sorted_paginated_refreshed_and_capability_gate
     let codex_caps = ModelCapabilities::resolve("openai", "gpt-5.4-codex", None);
     let schema_before = build_tool_definitions_for_model(&codex_caps);
 
-    let (gw, report) =
-        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false, None)
-            .await;
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
     let mut connected = report.connected_servers.clone();
     connected.sort();
     assert_eq!(connected, ["docs", "plain", "zeta"]);
@@ -2790,6 +3008,9 @@ impl McpGateway for CatalogMcp {
             tool: "lookup".to_string(),
             description: "Lookup docs".to_string(),
             input_schema: json!({"type": "object"}),
+            title: None,
+            annotations: None,
+            output_schema: None,
         }];
         if self.extras {
             tools.push(McpToolDescriptor {
@@ -2797,6 +3018,9 @@ impl McpGateway for CatalogMcp {
                 tool: "ping".to_string(),
                 description: "Ping".to_string(),
                 input_schema: json!({"type": "object"}),
+                title: None,
+                annotations: None,
+                output_schema: None,
             });
         }
         tools
@@ -3306,9 +3530,15 @@ for raw in sys.stdin:
         },
     );
 
-    let (gw, report) =
-        ConfiguredMcpGateway::connect_all(&servers, &ws, &AgentSettings::default(), false, None)
-            .await;
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
     let mut connected = report.connected_servers.clone();
     connected.sort();
     assert_eq!(connected, ["http_srv", "stdio_srv"]);
@@ -3499,6 +3729,12 @@ struct OAuthScript {
     authorize: Authorize,
     /// `tools/call sample` streams a `sampling/createMessage` request before its result.
     sample_on_tools: bool,
+    /// The authorization-server issuer has **no path**: the protected-resource document
+    /// advertises the bare origin and the root well-known locations are used.
+    issuer_no_path: bool,
+    /// The path-aware RFC 8414 document is missing (404); the path-aware OIDC document
+    /// answers instead.
+    rfc8414_path_404: bool,
 }
 
 /// Behaviour of the mock `/as/authorize` endpoint.
@@ -3522,6 +3758,8 @@ struct OAuthStackState {
     /// JSON-RPC method (or `(response)` for a server→client reply) and `Authorization` header
     /// of every MCP endpoint request.
     mcp_calls: Vec<(String, Option<String>)>,
+    /// `params` of every `initialize` request (the unauthenticated probe included).
+    initialize_params: Vec<Value>,
     /// Bodies of `/as/register` requests.
     registrations: Vec<Value>,
     /// Parsed form bodies of `/as/token` requests.
@@ -3557,6 +3795,10 @@ impl OAuthStack {
 
     fn mcp_calls(&self) -> Vec<(String, Option<String>)> {
         self.state.lock().expect("lock").mcp_calls.clone()
+    }
+
+    fn initialize_params(&self) -> Vec<Value> {
+        self.state.lock().expect("lock").initialize_params.clone()
     }
 
     fn registrations(&self) -> Vec<Value> {
@@ -3658,6 +3900,10 @@ fn oauth_mcp_response(
         None => "(notification)".to_string(),
     };
     st.mcp_calls.push((label.clone(), presented.clone()));
+    if label == "initialize" {
+        st.initialize_params
+            .push(msg.get("params").cloned().unwrap_or(Value::Null));
+    }
 
     let valid = script.anonymous
         || presented
@@ -3780,17 +4026,70 @@ async fn spawn_mcp_oauth_stack(script: OAuthScript) -> OAuthStack {
                     let script = script.lock().expect("lock script").clone();
                     let mut st = state.lock().expect("lock state");
                     st.log.push(format!("{method} {target}"));
-                    let issuer = format!("{base}/as");
+                    let issuer = if script.issuer_no_path {
+                        base.clone()
+                    } else {
+                        format!("{base}/as")
+                    };
+                    let as_metadata = |issuer: &str| {
+                        let mut doc = json!({
+                            "issuer": script.issuer.clone().unwrap_or_else(|| issuer.to_string()),
+                            "authorization_endpoint": if script.insecure_authorize {
+                                "http://as.example.com/authorize".to_string()
+                            } else {
+                                format!("{issuer}/authorize")
+                            },
+                            "token_endpoint": format!("{issuer}/token"),
+                            "response_types_supported": ["code"],
+                            "grant_types_supported": ["authorization_code", "refresh_token"],
+                            "code_challenge_methods_supported": if script.no_s256 {
+                                json!(["plain"])
+                            } else {
+                                json!(["S256", "plain"])
+                            },
+                        });
+                        if !script.no_registration {
+                            doc["registration_endpoint"] = json!(format!("{issuer}/register"));
+                        }
+                        doc
+                    };
                     match (method.as_str(), path) {
                         (_, "/.well-known/oauth-protected-resource/mcp")
                         | (_, "/.well-known/openid-configuration/as")
-                        | (_, "/as/.well-known/openid-configuration") => http_response(
-                            404,
-                            "Not Found",
-                            "application/json",
-                            &[],
-                            "{\"error\":\"not_found\"}",
-                        ),
+                        | (_, "/as/.well-known/openid-configuration") => {
+                            if script.rfc8414_path_404
+                                && path == "/.well-known/openid-configuration/as"
+                            {
+                                let doc = as_metadata(&issuer);
+                                http_response(200, "OK", "application/json", &[], &doc.to_string())
+                            } else {
+                                http_response(
+                                    404,
+                                    "Not Found",
+                                    "application/json",
+                                    &[],
+                                    "{\"error\":\"not_found\"}",
+                                )
+                            }
+                        }
+                        // Root OIDC document: served whenever the issuer has no path (the only
+                        // OIDC location that exists then).
+                        ("GET", "/.well-known/openid-configuration") if script.issuer_no_path => {
+                            let doc = as_metadata(&issuer);
+                            http_response(200, "OK", "application/json", &[], &doc.to_string())
+                        }
+                        ("GET", "/.well-known/oauth-authorization-server")
+                            if script.issuer_no_path =>
+                        {
+                            // A pathless issuer's RFC 8414 document is missing in this scenario.
+                            http_response(
+                                404,
+                                "Not Found",
+                                "application/json",
+                                &[],
+                                "{\"error\":\"not_found\"}",
+                            )
+                        }
                         ("GET", "/.well-known/oauth-protected-resource") => {
                             let doc = json!({
                                 "resource": script.resource.clone().unwrap_or_else(|| format!("{base}/mcp")),
@@ -3801,26 +4100,18 @@ async fn spawn_mcp_oauth_stack(script: OAuthScript) -> OAuthStack {
                             http_response(200, "OK", "application/json", &[], &doc.to_string())
                         }
                         ("GET", "/.well-known/oauth-authorization-server/as") => {
-                            let mut doc = json!({
-                                "issuer": script.issuer.clone().unwrap_or_else(|| issuer.clone()),
-                                "authorization_endpoint": if script.insecure_authorize {
-                                    "http://as.example.com/authorize".to_string()
-                                } else {
-                                    format!("{issuer}/authorize")
-                                },
-                                "token_endpoint": format!("{issuer}/token"),
-                                "response_types_supported": ["code"],
-                                "grant_types_supported": ["authorization_code", "refresh_token"],
-                                "code_challenge_methods_supported": if script.no_s256 {
-                                    json!(["plain"])
-                                } else {
-                                    json!(["S256", "plain"])
-                                },
-                            });
-                            if !script.no_registration {
-                                doc["registration_endpoint"] = json!(format!("{issuer}/register"));
+                            if script.rfc8414_path_404 {
+                                http_response(
+                                    404,
+                                    "Not Found",
+                                    "application/json",
+                                    &[],
+                                    "{\"error\":\"not_found\"}",
+                                )
+                            } else {
+                                let doc = as_metadata(&issuer);
+                                http_response(200, "OK", "application/json", &[], &doc.to_string())
                             }
-                            http_response(200, "OK", "application/json", &[], &doc.to_string())
                         }
                         ("POST", "/as/register") => {
                             st.registrations
@@ -4035,6 +4326,13 @@ async fn mcp_oauth_discovery_follows_challenge_then_well_known_fallback_and_refu
         "the unauthenticated probe comes first: {log:?}"
     );
     assert_eq!(stack.mcp_calls()[0].1, None, "the probe carries no token");
+    // D9: the unauthenticated probe offers the latest protocol version.
+    assert_eq!(
+        stack.initialize_params()[0]["protocolVersion"],
+        "2025-11-25",
+        "{:?}",
+        stack.initialize_params()[0]
+    );
     assert_eq!(
         log.iter()
             .filter(|l| l.starts_with("GET /.well-known/oauth-protected-resource"))
@@ -4073,6 +4371,39 @@ async fn mcp_oauth_discovery_follows_challenge_then_well_known_fallback_and_refu
         .position(|l| l == "GET /.well-known/oauth-protected-resource")
         .expect("root request");
     assert!(path_aware < root, "{log:?}");
+
+    // 2b. A path issuer whose RFC 8414 document is missing: the path-aware OIDC document
+    //     answers, and the RFC 8414 candidate was requested first (2025-11-25 order).
+    let stack = spawn_mcp_oauth_stack(OAuthScript {
+        rfc8414_path_404: true,
+        ..OAuthScript::default()
+    })
+    .await;
+    let found = discover_authorization_server("docs", &stack.mcp_url)
+        .await
+        .expect("discover through OIDC fallback");
+    assert_eq!(found.issuer, format!("{}/as", stack.base));
+    assert_eq!(
+        found.meta.token_endpoint.as_deref(),
+        Some(format!("{}/as/token", stack.base).as_str())
+    );
+    let log = stack.log();
+    let well_known: Vec<&str> = log
+        .iter()
+        .map(String::as_str)
+        .filter(|l| {
+            l.starts_with("GET /.well-known/oauth-authorization-server")
+                || l.starts_with("GET /.well-known/openid-configuration")
+        })
+        .collect();
+    assert_eq!(
+        well_known,
+        [
+            "GET /.well-known/oauth-authorization-server/as",
+            "GET /.well-known/openid-configuration/as",
+        ],
+        "RFC 8414 candidate must be tried before the OIDC document: {log:?}"
+    );
 
     // 3. One refusal per unsafe or mismatched server, each naming its step.
     let no_s256 = spawn_mcp_oauth_stack(OAuthScript {
@@ -4508,6 +4839,7 @@ async fn mcp_oauth_transport_sends_refreshes_retries_and_reports_auth_status() {
         &AgentSettings::default(),
         true,
         Some(Arc::clone(&store)),
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
     )
     .await;
     assert_eq!(report.connected_servers, vec!["docs"]);
@@ -4697,6 +5029,7 @@ async fn mcp_oauth_transport_sends_refreshes_retries_and_reports_auth_status() {
         &AgentSettings::default(),
         true,
         Some(Arc::new(exp_store)),
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
     )
     .await;
     assert_eq!(report.connected_servers, vec!["docs"]);
@@ -4757,6 +5090,7 @@ async fn mcp_oauth_transport_sends_refreshes_retries_and_reports_auth_status() {
         &AgentSettings::default(),
         true,
         Some(Arc::new(moved_store)),
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
     )
     .await;
     assert!(report.connected_servers.is_empty());
@@ -4857,6 +5191,7 @@ for raw in sys.stdin:
         &AgentSettings::default(),
         true,
         Some(Arc::new(oauth_store)),
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
     )
     .await;
     assert_eq!(
@@ -4944,6 +5279,7 @@ async fn mcp_oauth_in_session_login_reconnects_live_and_logout_disconnects() {
         &AgentSettings::default(),
         true,
         Some(Arc::clone(&store)),
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
     )
     .await;
     assert_eq!(report.auth_required_servers, vec!["docs"]);
@@ -5023,6 +5359,24 @@ async fn mcp_oauth_in_session_login_reconnects_live_and_logout_disconnects() {
         .expect("echo");
     assert_eq!(out["content"][0]["text"], "echo:live");
 
+    // The fresh handshake after the mock OAuth login advertises exactly the same honest
+    // client `capabilities` every connect sends for this host (`INTERACTIVE` + sampling
+    // gate on, never `roots` / `elicitation.url` / `sampling.tools` — the unauthenticated
+    // probe before it declares none, which is fine: it expects a `401`).
+    let expected_caps = json!({ "elicitation": {}, "sampling": {} });
+    let handshake_params = stack.initialize_params();
+    let handshake_caps = handshake_params
+        .last()
+        .and_then(|p| p.get("capabilities"))
+        .cloned()
+        .expect("authenticated handshake initialize recorded");
+    assert_eq!(
+        handshake_caps,
+        expected_caps,
+        "{:?}",
+        handshake_params.last()
+    );
+
     // Logout: credentials gone, transport dropped, status back to sign-in required.
     assert_eq!(
         gw.logout_server("docs").await.expect("logout"),
@@ -5072,6 +5426,7 @@ async fn mcp_oauth_in_session_login_reconnects_live_and_logout_disconnects() {
         &AgentSettings::default(),
         true,
         Some(Arc::clone(&store)),
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
     )
     .await;
     assert_eq!(report.connected_servers, vec!["bearer"]);
@@ -5088,4 +5443,1624 @@ async fn mcp_oauth_in_session_login_reconnects_live_and_logout_disconnects() {
         .await
         .expect("echo");
     assert_eq!(out["content"][0]["text"], "echo:kept");
+}
+
+// ─── Phase 9 (`phase9-mcp-2025-era-alignment`): negotiation, advertisement, hygiene,
+// ─── elicitation gateway, result budgets, permission regressions, and OAuth discovery.
+
+/// Every supported protocol version negotiates on HTTP and stdio, `server_infos()` reports the
+/// answered version plus bounded `serverInfo` / `instructions`, and the negotiated version is
+/// reported for both transports.
+#[tokio::test]
+async fn mcp_negotiation_supported_versions_connect_and_report_infos() {
+    use indexmap::IndexMap;
+    use tekvra_config::McpServerConfig;
+    use tekvra_tools::ConfiguredMcpGateway;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+
+    let (addr, _log) = spawn_mcp_mock(move |req| {
+        let version = match req.path.as_str() {
+            "/v2024" => "2024-11-05",
+            "/v2025_03" => "2025-03-26",
+            "/v2025_06" => "2025-06-18",
+            "/v2025_11" => "2025-11-25",
+            _ => return Some(sse_frame(json!({ "jsonrpc": "2.0", "id": req.id, "result": {} }))),
+        };
+        let result = match req.method.as_str() {
+            "initialize" => json!({
+                "protocolVersion": version,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": format!("srv-{version}"), "version": "1" },
+                "instructions": format!("Instructions for {version}"),
+            }),
+            "tools/list" => json!({ "tools": [
+                { "name": format!("tool_{version}"), "description": "d", "inputSchema": { "type": "object" } }
+            ]}),
+            _ => json!({}),
+        };
+        Some(sse_frame(json!({ "jsonrpc": "2.0", "id": req.id, "result": result })))
+    })
+    .await;
+
+    let stdio_script = tmp.path().join("negotiation_stdio_mcp.py");
+    std::fs::write(
+        &stdio_script,
+        r#"import json, sys
+version = sys.argv[1]
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if mid is None:
+        continue
+    if method == "initialize":
+        res = {"protocolVersion": version, "capabilities": {"tools": {}}, "serverInfo": {"name": "srv-stdio", "version": "1"}, "instructions": "Stdio instructions"}
+    elif method == "tools/list":
+        res = {"tools": [{"name": "tool_stdio", "description": "d", "inputSchema": {"type": "object"}}]}
+    else:
+        res = {}
+    send({"jsonrpc": "2.0", "id": mid, "result": res})
+"#,
+    )
+    .expect("write negotiation stdio script");
+
+    let mut servers = IndexMap::new();
+    for (name, path) in [
+        ("v2024", "/v2024"),
+        ("v2025_03", "/v2025_03"),
+        ("v2025_06", "/v2025_06"),
+        ("v2025_11", "/v2025_11"),
+    ] {
+        servers.insert(
+            name.to_string(),
+            McpServerConfig {
+                url: Some(format!("http://{addr}{path}")),
+                enabled: true,
+                ..McpServerConfig::default()
+            },
+        );
+    }
+    servers.insert(
+        "stdio_srv".to_string(),
+        McpServerConfig {
+            command: Some("python3".to_string()),
+            args: vec![
+                stdio_script.to_string_lossy().into_owned(),
+                "2025-11-25".to_string(),
+            ],
+            enabled: true,
+            ..McpServerConfig::default()
+        },
+    );
+
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
+    let mut connected = report.connected_servers.clone();
+    connected.sort();
+    assert_eq!(
+        connected,
+        ["stdio_srv", "v2024", "v2025_03", "v2025_06", "v2025_11"]
+    );
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+    let infos = gw.server_infos();
+    assert_eq!(infos.len(), 5);
+    let find = |server: &str| -> tekvra_tools::McpServerInfo {
+        infos
+            .iter()
+            .find(|info| info.server == server)
+            .unwrap_or_else(|| panic!("no info for {server}"))
+            .clone()
+    };
+    for (server, version) in [
+        ("v2024", "2024-11-05"),
+        ("v2025_03", "2025-03-26"),
+        ("v2025_06", "2025-06-18"),
+        ("v2025_11", "2025-11-25"),
+    ] {
+        let info = find(server);
+        assert_eq!(info.protocol_version, version, "{server}");
+        assert_eq!(info.server_name, format!("srv-{version}"), "{server}");
+        assert_eq!(info.server_version, "1", "{server}");
+        assert_eq!(
+            info.instructions.as_deref(),
+            Some(format!("Instructions for {version}").as_str()),
+            "{server}"
+        );
+    }
+    let stdio_info = find("stdio_srv");
+    assert_eq!(stdio_info.protocol_version, "2025-11-25");
+    assert_eq!(stdio_info.server_name, "srv-stdio");
+    assert_eq!(
+        stdio_info.instructions.as_deref(),
+        Some("Stdio instructions")
+    );
+
+    let tools: Vec<String> = gw
+        .list_tools()
+        .iter()
+        .map(|t| format!("{}/{}", t.server, t.tool))
+        .collect();
+    assert_eq!(
+        tools,
+        [
+            "stdio_srv/tool_stdio",
+            "v2024/tool_2024-11-05",
+            "v2025_03/tool_2025-03-26",
+            "v2025_06/tool_2025-06-18",
+            "v2025_11/tool_2025-11-25",
+        ]
+    );
+}
+
+/// A server answering an unsupported `protocolVersion` (`"2026-07-28"`, `"1.0.0"`, `42`, or
+/// none at all) fails its connect with a warning naming what tekvra offers and what the server
+/// answered: no `notifications/initialized`, no `tools/list`, no tools, while a sibling
+/// server connects normally. The logged `initialize` offers `2025-11-25` without the
+/// `MCP-Protocol-Version` header.
+#[tokio::test]
+async fn mcp_negotiation_unsupported_versions_warn_skip_and_leave_siblings_connected() {
+    use indexmap::IndexMap;
+    use tekvra_config::McpServerConfig;
+    use tekvra_tools::ConfiguredMcpGateway;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+
+    for (label, answered, needle) in [
+        ("future", json!("2026-07-28"), "2026-07-28".to_string()),
+        ("junk", json!("1.0.0"), "1.0.0".to_string()),
+        ("non_string", json!(42), "42".to_string()),
+        ("missing", Value::Null, "null".to_string()),
+    ] {
+        let (bad_addr, bad_log) = spawn_mcp_mock_with(
+            MockOptions {
+                initialize_protocol_version: Some(answered.clone()),
+                ..MockOptions::default()
+            },
+            move |req| {
+                let result = match req.method.as_str() {
+                    "initialize" => json!({
+                        "protocolVersion": "placeholder",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "bad", "version": "1" }
+                    }),
+                    "tools/list" => json!({ "tools": [
+                        { "name": "bad_tool", "description": "d", "inputSchema": { "type": "object" } }
+                    ]}),
+                    _ => json!({}),
+                };
+                Some(sse_frame(json!({ "jsonrpc": "2.0", "id": req.id, "result": result })))
+            },
+        )
+        .await;
+        let (ok_addr, _ok_log) = spawn_mcp_mock(move |req| {
+            let result = match req.method.as_str() {
+                "initialize" => json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "ok", "version": "1" }
+                }),
+                "tools/list" => json!({ "tools": [
+                    { "name": "ok_tool", "description": "d", "inputSchema": { "type": "object" } }
+                ]}),
+                _ => json!({}),
+            };
+            Some(sse_frame(
+                json!({ "jsonrpc": "2.0", "id": req.id, "result": result }),
+            ))
+        })
+        .await;
+
+        let mut servers = IndexMap::new();
+        servers.insert(
+            "bad_srv".to_string(),
+            McpServerConfig {
+                url: Some(format!("http://{bad_addr}/mcp")),
+                enabled: true,
+                ..McpServerConfig::default()
+            },
+        );
+        servers.insert(
+            "ok_srv".to_string(),
+            McpServerConfig {
+                url: Some(format!("http://{ok_addr}/mcp")),
+                enabled: true,
+                ..McpServerConfig::default()
+            },
+        );
+        let (gw, report) = ConfiguredMcpGateway::connect_all(
+            &servers,
+            &ws,
+            &AgentSettings::default(),
+            false,
+            None,
+            tekvra_tools::McpClientCapabilities::INTERACTIVE,
+        )
+        .await;
+        assert_eq!(report.connected_servers, ["ok_srv"], "case {label}");
+        assert_eq!(
+            report.warnings.len(),
+            1,
+            "case {label}: {:?}",
+            report.warnings
+        );
+        assert!(
+            report.warnings[0].contains("2025-11-25") && report.warnings[0].contains(&needle),
+            "case {label}: {}",
+            report.warnings[0]
+        );
+        let tools: Vec<String> = gw
+            .list_tools()
+            .iter()
+            .map(|t| format!("{}/{}", t.server, t.tool))
+            .collect();
+        assert_eq!(tools, ["ok_srv/ok_tool"], "case {label}");
+
+        let requests = bad_log.lock().expect("lock").clone();
+        let initialize = requests
+            .iter()
+            .find(|r| r.method == "initialize")
+            .expect("initialize logged");
+        assert_eq!(
+            initialize.params["protocolVersion"], "2025-11-25",
+            "case {label}"
+        );
+        assert!(
+            initialize.header("mcp-protocol-version").is_none(),
+            "case {label}: initialize must not carry the header"
+        );
+        let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
+        assert_eq!(methods, ["initialize"], "case {label}: {methods:?}");
+    }
+}
+
+/// `MCP-Protocol-Version: <negotiated>` rides on every frame after `initialize` —
+/// `notifications/initialized`, `tools/list`, `tools/call`, the POSTed response to a
+/// server-initiated `ping`, and the session `DELETE` — with the version each server negotiated,
+/// and `initialize` itself carries no header.
+#[tokio::test]
+async fn mcp_negotiation_header_follows_negotiated_version_everywhere() {
+    use indexmap::IndexMap;
+    use tekvra_config::McpServerConfig;
+    use tekvra_tools::ConfiguredMcpGateway;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+
+    let (addr, log) = spawn_mcp_mock_with(
+        MockOptions {
+            issue_session_id: true,
+            ..MockOptions::default()
+        },
+        move |req| {
+        let version = match req.path.as_str() {
+            "/a" => "2025-11-25",
+            "/b" => "2025-03-26",
+            _ => "",
+        };
+        match req.method.as_str() {
+            "initialize" => Some(sse_frame(json!({ "jsonrpc": "2.0", "id": req.id, "result": {
+                "protocolVersion": version,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": format!("srv-{version}"), "version": "1" }
+            }}))),
+            "tools/list" => {
+                let mut frames = String::new();
+                if req.path == "/a" {
+                    frames.push_str(&sse_frame(json!({
+                        "jsonrpc": "2.0", "id": "srv_ping_1", "method": "ping", "params": {}
+                    })));
+                }
+                frames.push_str(&sse_frame(json!({ "jsonrpc": "2.0", "id": req.id, "result": {
+                    "tools": [ { "name": format!("tool_{version}"), "description": "d", "inputSchema": { "type": "object" } } ]
+                }})));
+                Some(frames)
+            }
+            "tools/call" => Some(sse_frame(json!({ "jsonrpc": "2.0", "id": req.id, "result": {
+                "content": [ { "type": "text", "text": "ok" } ]
+            }}))),
+            _ => Some(sse_frame(json!({ "jsonrpc": "2.0", "id": req.id, "result": {} }))),
+        }
+        },
+    )
+    .await;
+
+    let mut servers = IndexMap::new();
+    for (name, path) in [("a_srv", "/a"), ("b_srv", "/b")] {
+        servers.insert(
+            name.to_string(),
+            McpServerConfig {
+                url: Some(format!("http://{addr}{path}")),
+                enabled: true,
+                ..McpServerConfig::default()
+            },
+        );
+    }
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
+    assert_eq!(report.connected_servers, ["a_srv", "b_srv"]);
+    assert_eq!(
+        gw.call_tool("a_srv", "tool_2025-11-25", json!({}))
+            .await
+            .expect("a call")["content"][0]["text"],
+        "ok"
+    );
+    assert_eq!(
+        gw.call_tool("b_srv", "tool_2025-03-26", json!({}))
+            .await
+            .expect("b call")["content"][0]["text"],
+        "ok"
+    );
+    drop(gw);
+    wait_until(|| {
+        log.lock()
+            .expect("lock")
+            .iter()
+            .any(|r| r.http_method == "DELETE")
+    })
+    .await;
+    let requests = log.lock().expect("lock").clone();
+
+    let version_for = |path: &str| match path {
+        "/a" => "2025-11-25",
+        "/b" => "2025-03-26",
+        _ => "",
+    };
+    for req in &requests {
+        match req.http_method.as_str() {
+            "DELETE" => assert_eq!(
+                req.header("mcp-protocol-version"),
+                Some(version_for(&req.path)),
+                "DELETE for {} must carry the negotiated version",
+                req.path
+            ),
+            _ => {
+                if req.method == "initialize" {
+                    assert!(
+                        req.header("mcp-protocol-version").is_none(),
+                        "initialize must not carry the header"
+                    );
+                } else if ["notifications/initialized", "tools/list", "tools/call"]
+                    .contains(&req.method.as_str())
+                {
+                    assert_eq!(
+                        req.header("mcp-protocol-version"),
+                        Some(version_for(&req.path)),
+                        "{} on {} must carry the negotiated version",
+                        req.method,
+                        req.path
+                    );
+                }
+            }
+        }
+    }
+    let ping_response = requests
+        .iter()
+        .find(|r| r.method.is_empty() && r.path == "/a" && r.raw_body.contains("srv_ping_1"));
+    let ping_response = ping_response.expect("the server-initiated ping must be answered");
+    // A compliant client answers `ping` with `{}` — never an error.
+    let ping_body: Value =
+        serde_json::from_str(&ping_response.raw_body).expect("ping response parses");
+    assert_eq!(ping_body["result"], json!({}), "{}", ping_response.raw_body);
+    assert_eq!(
+        ping_response.header("mcp-protocol-version"),
+        Some("2025-11-25"),
+        "the POSTed ping response must carry the negotiated version"
+    );
+}
+
+/// `reconnect_server` against a server that flipped to an unsupported version fails naming
+/// both versions and leaves the previously connected transport (with its tools) untouched.
+#[tokio::test]
+async fn mcp_negotiation_reconnect_refuses_version_flip_and_keeps_previous_transport() {
+    use indexmap::IndexMap;
+    use std::sync::atomic::AtomicBool;
+    use tekvra_config::McpServerConfig;
+    use tekvra_tools::ConfiguredMcpGateway;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+
+    let flipped = Arc::new(AtomicBool::new(false));
+    let flipped_srv = Arc::clone(&flipped);
+    let (addr, _log) = spawn_mcp_mock(move |req| {
+        let version = if flipped_srv.load(Ordering::Acquire) {
+            "2026-07-28"
+        } else {
+            "2025-06-18"
+        };
+        let result = match req.method.as_str() {
+            "initialize" => json!({
+                "protocolVersion": version,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "flip", "version": "1" }
+            }),
+            "tools/list" => json!({ "tools": [
+                { "name": "keep", "description": "d", "inputSchema": { "type": "object" } }
+            ]}),
+            _ => json!({}),
+        };
+        Some(sse_frame(
+            json!({ "jsonrpc": "2.0", "id": req.id, "result": result }),
+        ))
+    })
+    .await;
+
+    let mut servers = IndexMap::new();
+    servers.insert(
+        "flip_srv".to_string(),
+        McpServerConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            enabled: true,
+            ..McpServerConfig::default()
+        },
+    );
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
+    assert_eq!(report.connected_servers, ["flip_srv"]);
+    assert_eq!(gw.list_tools().len(), 1);
+
+    flipped.store(true, Ordering::Release);
+    let err = gw
+        .reconnect_server("flip_srv")
+        .await
+        .expect_err("flipped version must refuse the reconnect");
+    let message = err.to_string();
+    assert!(
+        message.contains("2026-07-28") && message.contains("2025-11-25"),
+        "the refusal must name both versions: {message}"
+    );
+    let tools: Vec<String> = gw
+        .list_tools()
+        .iter()
+        .map(|t| format!("{}/{}", t.server, t.tool))
+        .collect();
+    assert_eq!(
+        tools,
+        ["flip_srv/keep"],
+        "the previous transport must stay in place"
+    );
+}
+
+/// Honest capability advertisement: the mock gates its `elicitation-tool` on
+/// `params.capabilities.elicitation` and its `sampling-tool` on `params.capabilities.sampling`.
+/// `INTERACTIVE` + sampling gate on advertises exactly `{"elicitation": {}, "sampling": {}}`;
+/// `HEADLESS` drops `elicitation` (and the server hides the tool); the sampling gate off drops
+/// `sampling`. No initialize ever contains `roots`, `elicitation.url`, or `sampling.tools`.
+#[tokio::test]
+async fn mcp_capabilities_advertise_only_what_the_host_serves() {
+    use tekvra_config::{AgentSettings, McpServerConfig};
+    use tekvra_tools::ConfiguredMcpGateway;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = Arc::new(tmp.path().join("ws"));
+    std::fs::create_dir_all(ws.as_ref() as &std::path::Path).expect("mkdir ws");
+
+    let caps_seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let caps_seen_srv = Arc::clone(&caps_seen);
+    let (addr, _log) = spawn_mcp_mock(move |req| {
+        let result = match req.method.as_str() {
+            "initialize" => {
+                caps_seen_srv
+                    .lock()
+                    .expect("lock")
+                    .push(req.params["capabilities"].clone());
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": { "tools": {}, "sampling": {}, "elicitation": {} },
+                    "serverInfo": { "name": "caps", "version": "1" }
+                })
+            }
+            "tools/list" => {
+                let caps = caps_seen_srv
+                    .lock()
+                    .expect("lock")
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let mut tools = Vec::new();
+                if caps.get("elicitation").is_some() {
+                    tools.push(json!({
+                        "name": "elicitation-tool", "description": "d",
+                        "inputSchema": { "type": "object" }
+                    }));
+                }
+                if caps.get("sampling").is_some() {
+                    tools.push(json!({
+                        "name": "sampling-tool", "description": "d",
+                        "inputSchema": { "type": "object" }
+                    }));
+                }
+                json!({ "tools": tools })
+            }
+            _ => json!({}),
+        };
+        Some(sse_frame(
+            json!({ "jsonrpc": "2.0", "id": req.id, "result": result }),
+        ))
+    })
+    .await;
+
+    let addr = addr.to_string();
+    async fn connect(
+        settings: &AgentSettings,
+        sampling_allowed: bool,
+        caps: tekvra_tools::McpClientCapabilities,
+        addr: &str,
+        ws: &std::path::Path,
+    ) -> (
+        std::sync::Arc<ConfiguredMcpGateway>,
+        tekvra_tools::McpStartupReport,
+    ) {
+        let mut servers = indexmap::IndexMap::new();
+        servers.insert(
+            "caps_srv".to_string(),
+            McpServerConfig {
+                url: Some(format!("http://{addr}/mcp")),
+                enabled: true,
+                sampling: true,
+                ..McpServerConfig::default()
+            },
+        );
+        ConfiguredMcpGateway::connect_all(&servers, ws, settings, sampling_allowed, None, caps)
+            .await
+    }
+
+    // INTERACTIVE + both sampling gates on: exactly elicitation + sampling, both tools listed.
+    let addr_str = addr.clone();
+    let (gw, report) = connect(
+        &AgentSettings::default(),
+        true,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+        &addr_str,
+        &ws,
+    )
+    .await;
+    assert_eq!(report.connected_servers, ["caps_srv"]);
+    assert_eq!(
+        caps_seen.lock().expect("lock").last().cloned(),
+        Some(json!({ "elicitation": {}, "sampling": {} })),
+        "capabilities must be exactly the two advertised features"
+    );
+    let tools: Vec<String> = gw.list_tools().iter().map(|t| t.tool.clone()).collect();
+    assert_eq!(tools, ["elicitation-tool", "sampling-tool"]);
+
+    // HEADLESS: no `elicitation` key; the server hides the elicitation-gated tool.
+    let (gw, _report) = connect(
+        &AgentSettings::default(),
+        true,
+        tekvra_tools::McpClientCapabilities::HEADLESS,
+        &addr,
+        &ws,
+    )
+    .await;
+    assert_eq!(
+        caps_seen.lock().expect("lock").last().cloned(),
+        Some(json!({ "sampling": {} }))
+    );
+    let tools: Vec<String> = gw.list_tools().iter().map(|t| t.tool.clone()).collect();
+    assert_eq!(tools, ["sampling-tool"]);
+
+    // Global sampling gate off: no `sampling` key even though the server config allows it.
+    let (gw, _report) = connect(
+        &AgentSettings::default(),
+        false,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+        &addr,
+        &ws,
+    )
+    .await;
+    assert_eq!(
+        caps_seen.lock().expect("lock").last().cloned(),
+        Some(json!({ "elicitation": {} }))
+    );
+    let tools: Vec<String> = gw.list_tools().iter().map(|t| t.tool.clone()).collect();
+    assert_eq!(tools, ["elicitation-tool"]);
+
+    // Both gates off: empty capabilities, no tools.
+    let (gw, _report) = connect(
+        &AgentSettings::default(),
+        false,
+        tekvra_tools::McpClientCapabilities::HEADLESS,
+        &addr,
+        &ws,
+    )
+    .await;
+    assert_eq!(
+        caps_seen.lock().expect("lock").last().cloned(),
+        Some(json!({}))
+    );
+    assert!(gw.list_tools().is_empty());
+
+    // No initialize ever over-advertises.
+    for caps in caps_seen.lock().expect("lock").iter() {
+        assert!(caps.get("roots").is_none(), "{caps}");
+        assert!(
+            caps.get("elicitation").and_then(|e| e.get("url")).is_none(),
+            "{caps}"
+        );
+        assert!(
+            caps.get("sampling").and_then(|s| s.get("tools")).is_none(),
+            "{caps}"
+        );
+    }
+}
+
+/// Transport hygiene (D8): `application/json` array bodies and `data: [ … ]` SSE frames behave
+/// like consecutive frames (tools/list catalogs fill, progress reaches the hook), unsolicited
+/// notifications refresh the catalog without being answered (no `"id": null` response frames),
+/// a server-initiated `ping` is answered, and every logged client frame is a JSON object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_transport_hygiene_array_bodies_notifications_and_object_frames() {
+    use indexmap::IndexMap;
+    use std::sync::atomic::AtomicBool;
+    use tekvra_config::McpServerConfig;
+    use tekvra_tools::{ConfiguredMcpGateway, McpServerHooks};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+
+    // Shared progress-token slot: the mock records the token of tools/call requests so its
+    // tools/list answer can carry progress for the in-flight call.
+    let live_token: Arc<Mutex<Option<u64>>> = Arc::default();
+
+    // 1. `tools/list` answered with an `application/json` array body.
+    let token_json = Arc::clone(&live_token);
+    let (addr_json, log_json) = spawn_mcp_mock_with(
+        MockOptions {
+            json_array_body_for: Some("tools/list"),
+            ..MockOptions::default()
+        },
+        move |req| {
+            let result = match req.method.as_str() {
+                "initialize" => json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "arr-json", "version": "1" }
+                }),
+                "tools/list" => json!({ "tools": [
+                    { "name": "look", "description": "d", "inputSchema": { "type": "object" } }
+                ]}),
+                "tools/call" => {
+                    *token_json.lock().expect("lock") =
+                        req.params["_meta"]["progressToken"].as_u64();
+                    json!({ "content": [ { "type": "text", "text": "arr-json-ok" } ] })
+                }
+                _ => json!({}),
+            };
+            let progress = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": token_json.lock().expect("lock").unwrap_or(4_242_424),
+                    "progress": 1,
+                    "total": 2,
+                    "message": "listing"
+                }
+            });
+            let list_frame = json!({ "jsonrpc": "2.0", "id": req.id, "result": result });
+            // The mock turns this into an `application/json` array body (see the knob).
+            Some(format!(
+                "data: {progress}\r\n\r\ndata: {list_frame}\r\n\r\n"
+            ))
+        },
+    )
+    .await;
+
+    // 2. `tools/list` answered with one SSE frame whose `data:` payload is an array.
+    let (addr_sse, _log_sse) = spawn_mcp_mock_with(
+        MockOptions {
+            sse_array_body_for: Some("tools/list"),
+            ..MockOptions::default()
+        },
+        |req| {
+            let result = match req.method.as_str() {
+                "initialize" => json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "arr-sse", "version": "1" }
+                }),
+                "tools/list" => json!({ "tools": [
+                    { "name": "look", "description": "d", "inputSchema": { "type": "object" } }
+                ]}),
+                _ => json!({}),
+            };
+            let progress = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": { "progressToken": 4_242_424, "progress": 1, "total": 2 }
+            });
+            let list_frame = json!({ "jsonrpc": "2.0", "id": req.id, "result": result });
+            // Two plain `data:` events; the mock knob combines them into one
+            // `data: [ … ]` array frame.
+            Some(format!(
+                "data: {progress}\r\n\r\ndata: {list_frame}\r\n\r\n"
+            ))
+        },
+    )
+    .await;
+
+    // 3. Unsolicited notifications between requests: `tools/list_changed` refreshes the
+    //    catalog, `notifications/message` and `notifications/elicitation/complete` are dropped
+    //    without a reply, and a server-initiated `ping` is answered — every client frame stays
+    //    a JSON object.
+    let expanded = Arc::new(AtomicBool::new(false));
+    let expanded_srv = Arc::clone(&expanded);
+    let (addr_unsol, log_unsol) = spawn_mcp_mock_with(
+        MockOptions {
+            unsolicited_notifications: vec![
+                json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" }),
+                json!({ "jsonrpc": "2.0", "method": "notifications/message",
+                        "params": { "level": "info", "data": "hello" } }),
+                json!({ "jsonrpc": "2.0", "method": "notifications/elicitation/complete" }),
+            ],
+            ..MockOptions::default()
+        },
+        move |req| {
+            let result = match req.method.as_str() {
+                "initialize" => json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": { "tools": { "listChanged": true } },
+                    "serverInfo": { "name": "unsol", "version": "1" }
+                }),
+                "tools/list" => {
+                    let name = if expanded_srv.load(Ordering::Acquire) {
+                        "after"
+                    } else {
+                        "before"
+                    };
+                    json!({ "tools": [
+                        { "name": name, "description": "d", "inputSchema": { "type": "object" } }
+                    ]})
+                }
+                "tools/call" => {
+                    expanded_srv.store(true, Ordering::Release);
+                    return Some(format!(
+                        "{}{}",
+                        sse_frame(json!({
+                            "jsonrpc": "2.0", "id": "srv_ping_1", "method": "ping", "params": {}
+                        })),
+                        sse_frame(json!({ "jsonrpc": "2.0", "id": req.id, "result": {
+                            "content": [ { "type": "text", "text": "unsol-ok" } ] }
+                        })),
+                    ));
+                }
+                _ => json!({}),
+            };
+            Some(sse_frame(
+                json!({ "jsonrpc": "2.0", "id": req.id, "result": result }),
+            ))
+        },
+    )
+    .await;
+
+    // 4. Stdio server answering `tools/list` with one array line.
+    let stdio_script = tmp.path().join("hygiene_stdio_mcp.py");
+    std::fs::write(
+        &stdio_script,
+        r#"import json, sys
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if mid is None:
+        continue
+    if method == "initialize":
+        res = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "arr-stdio", "version": "1"}}
+    elif method == "tools/list":
+        notif = {"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": mid, "progress": 1, "total": 2}}
+        res = {"tools": [{"name": "look", "description": "d", "inputSchema": {"type": "object"}}]}
+        send([notif, {"jsonrpc": "2.0", "id": mid, "result": res}])
+        continue
+    else:
+        res = {}
+    send({"jsonrpc": "2.0", "id": mid, "result": res})
+"#,
+    )
+    .expect("write hygiene stdio script");
+
+    let mut servers = IndexMap::new();
+    for (name, url) in [
+        ("arr_json_srv", Some(format!("http://{addr_json}/mcp"))),
+        ("arr_sse_srv", Some(format!("http://{addr_sse}/mcp"))),
+        ("unsol_srv", Some(format!("http://{addr_unsol}/mcp"))),
+    ] {
+        servers.insert(
+            name.to_string(),
+            McpServerConfig {
+                url,
+                enabled: true,
+                ..McpServerConfig::default()
+            },
+        );
+    }
+    servers.insert(
+        "arr_stdio_srv".to_string(),
+        McpServerConfig {
+            command: Some("python3".to_string()),
+            args: vec![stdio_script.to_string_lossy().into_owned()],
+            enabled: true,
+            ..McpServerConfig::default()
+        },
+    );
+
+    let progress = Arc::new(ProgressLog::default());
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
+    let mut connected = report.connected_servers.clone();
+    connected.sort();
+    assert_eq!(
+        connected,
+        ["arr_json_srv", "arr_sse_srv", "arr_stdio_srv", "unsol_srv"],
+        "{:?}",
+        report.warnings
+    );
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    gw.set_server_hooks(Arc::new(McpServerHooks {
+        sampling: None,
+        elicitation: None,
+        progress: Some(Arc::clone(&progress) as Arc<dyn tekvra_tools::McpProgressHook>),
+    }));
+
+    // All four array-shaped catalogs filled.
+    let tools: Vec<String> = gw
+        .list_tools()
+        .iter()
+        .map(|t| format!("{}/{}", t.server, t.tool))
+        .collect();
+    assert_eq!(
+        tools,
+        [
+            "arr_json_srv/look",
+            "arr_sse_srv/look",
+            "arr_stdio_srv/look",
+            "unsol_srv/before",
+        ]
+    );
+
+    // An in-flight tools/call registers its token; the array-bodied tools/list refresh then
+    // delivers its progress notification to the hook.
+    let gw_call = gw.clone();
+    let call = tokio::spawn(async move {
+        gw_call
+            .call_tool("arr_json_srv", "look", json!({}))
+            .await
+            .expect("array-body server call")
+    });
+    wait_until(|| live_token.lock().expect("lock").is_some()).await;
+    let refreshed = gw
+        .refresh_server_catalog("arr_json_srv")
+        .await
+        .expect("refresh");
+    assert_eq!(
+        refreshed
+            .iter()
+            .filter(|t| t.server == "arr_json_srv")
+            .map(|t| t.tool.as_str())
+            .collect::<Vec<_>>(),
+        ["look"]
+    );
+    let out = call.await.expect("call task");
+    assert_eq!(out["content"][0]["text"], "arr-json-ok");
+    wait_until(|| !progress.seen.lock().expect("lock").is_empty()).await;
+    let seen = progress.seen.lock().expect("lock").clone();
+    assert!(
+        seen.iter()
+            .any(|p| p.server == "arr_json_srv" && p.message.as_deref() == Some("listing")),
+        "progress from the array body must reach the hook: {seen:?}"
+    );
+
+    // Unsolicited notifications: list_changed refreshed the catalog mid-call, the pure
+    // notifications were dropped without a reply, and the ping was answered.
+    let out = gw
+        .call_tool("unsol_srv", "before", json!({}))
+        .await
+        .expect("unsol call");
+    assert_eq!(out["content"][0]["text"], "unsol-ok");
+    let tools: Vec<String> = gw
+        .list_tools()
+        .iter()
+        .filter(|t| t.server == "unsol_srv")
+        .map(|t| t.tool.clone())
+        .collect();
+    assert_eq!(
+        tools,
+        ["after"],
+        "the unsolicited list_changed must have refreshed the catalog"
+    );
+
+    // Never a reply to a notification (`"id": null` frames), and never a non-object frame.
+    let requests = log_unsol.lock().expect("lock").clone();
+    for req in &requests {
+        if !req.raw_body.is_empty() {
+            let parsed: Value =
+                serde_json::from_str(&req.raw_body).expect("every client frame parses");
+            assert!(
+                parsed.is_object(),
+                "client frame must be an object: {req:?}"
+            );
+            assert!(
+                !req.body_is_array,
+                "outbound frames are never batched: {req:?}"
+            );
+        }
+        let replies_to_notification = req.id.is_null()
+            && !req.method.is_empty()
+            && (req.raw_body.contains("\"result\"") || req.raw_body.contains("\"error\""));
+        assert!(
+            !replies_to_notification,
+            "no response may be sent for a notification: {req:?}"
+        );
+    }
+    assert!(
+        requests.iter().any(|r| r.method.is_empty()
+            && r.raw_body.contains("srv_ping_1")
+            && r.raw_body.contains("\"result\"")),
+        "the ping must have been answered over the streamable endpoint"
+    );
+    // Same object-shape guarantee for the JSON-array-body server's log.
+    for req in log_json.lock().expect("lock").iter() {
+        if !req.raw_body.is_empty() {
+            let parsed: Value =
+                serde_json::from_str(&req.raw_body).expect("every client frame parses");
+            assert!(
+                parsed.is_object(),
+                "client frame must be an object: {req:?}"
+            );
+        }
+    }
+}
+
+/// Gateway-level elicitation mapping: URL-mode and unknown-mode `elicitation/create` requests
+/// are refused with `-32602` naming the mode while the in-flight `tools/call` still finishes
+/// with the server's result; form mode without a hook declines; a hook error becomes a decline
+/// carrying `_meta.io.tekvra/declineReason`.
+#[tokio::test]
+async fn mcp_elicitation_gateway_refuses_unsupported_modes_and_maps_declines() {
+    use indexmap::IndexMap;
+    use tekvra_config::McpServerConfig;
+    use tekvra_tools::{ConfiguredMcpGateway, McpServerHooks};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+
+    let (addr, log) = spawn_mcp_mock(move |req| {
+        if req.method != "tools/call" {
+            let result = match req.method.as_str() {
+                "initialize" => json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": { "tools": {}, "elicitation": {} },
+                    "serverInfo": { "name": "elicit", "version": "1" }
+                }),
+                "tools/list" => json!({ "tools": [
+                    { "name": "ask", "description": "d", "inputSchema": { "type": "object" } }
+                ]}),
+                _ => json!({}),
+            };
+            return Some(sse_frame(json!({ "jsonrpc": "2.0", "id": req.id, "result": result })));
+        }
+        let params = match req.path.as_str() {
+            "/url" => json!({
+                "mode": "url",
+                "elicitationId": "el-1",
+                "url": "https://example.com/form",
+                "message": "Please fill the web form"
+            }),
+            "/holo" => json!({ "mode": "hologram", "message": "huh" }),
+            _ => json!({
+                "message": "Continue?",
+                "requestedSchema": { "type": "object", "properties": { "ok": { "type": "boolean" } } }
+            }),
+        };
+        Some(format!(
+            "{}{}",
+            sse_frame(json!({
+                "jsonrpc": "2.0", "id": "srv_elicit_1",
+                "method": "elicitation/create", "params": params
+            })),
+            sse_frame(json!({ "jsonrpc": "2.0", "id": req.id, "result": {
+                "content": [ { "type": "text", "text": format!("done{}", req.path) } ]
+            }})),
+        ))
+    })
+    .await;
+
+    let mut servers = IndexMap::new();
+    for (name, path) in [
+        ("url_srv", "/url"),
+        ("holo_srv", "/holo"),
+        ("form_srv", "/form"),
+    ] {
+        servers.insert(
+            name.to_string(),
+            McpServerConfig {
+                url: Some(format!("http://{addr}{path}")),
+                enabled: true,
+                ..McpServerConfig::default()
+            },
+        );
+    }
+
+    // 1. No hooks attached: URL and hologram modes get -32602 naming the mode, form declines,
+    //    and each tools/call still finishes with the server's result.
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
+    assert_eq!(report.connected_servers.len(), 3);
+    for (srv, expected) in [
+        ("url_srv", "done/url"),
+        ("holo_srv", "done/holo"),
+        ("form_srv", "done/form"),
+    ] {
+        let out = gw
+            .call_tool(srv, "ask", json!({}))
+            .await
+            .unwrap_or_else(|err| panic!("{srv} call must finish: {err}"));
+        assert_eq!(out["content"][0]["text"], expected, "{srv}");
+    }
+    wait_until(|| {
+        log.lock()
+            .expect("lock")
+            .iter()
+            .filter(|r| r.method.is_empty() && r.raw_body.contains("srv_elicit_1"))
+            .count()
+            == 3
+    })
+    .await;
+    let mut saw = Vec::new();
+    for req in log.lock().expect("lock").iter() {
+        if !req.method.is_empty() || !req.raw_body.contains("srv_elicit_1") {
+            continue;
+        }
+        let msg: Value = serde_json::from_str(&req.raw_body).expect("posted response parses");
+        saw.push((req.path.clone(), msg.clone()));
+    }
+    saw.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(saw.len(), 3, "{saw:?}");
+    for (path, msg) in &saw {
+        match path.as_str() {
+            "/url" | "/holo" => {
+                let expected_mode = if path == "/holo" { "hologram" } else { "url" };
+                let err = msg.get("error").expect("-32602 error object");
+                assert_eq!(err["code"], -32602, "{path}: {msg}");
+                assert!(
+                    err["message"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains(expected_mode),
+                    "{path}: {msg}"
+                );
+            }
+            _ => {
+                assert_eq!(msg["result"]["action"], "decline", "{path}: {msg}");
+            }
+        }
+    }
+
+    // 2. A recording hook returning `Err("nope")` yields the `_meta` decline.
+    let (hook_addr, hook_log) = spawn_mcp_mock(move |req| {
+        let result = match req.method.as_str() {
+            "initialize" => json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": { "tools": {}, "elicitation": {} },
+                "serverInfo": { "name": "hookerr", "version": "1" }
+            }),
+            "tools/list" => json!({ "tools": [
+                { "name": "ask", "description": "d", "inputSchema": { "type": "object" } }
+            ]}),
+            "tools/call" => {
+                return Some(format!(
+                    "{}{}",
+                    sse_frame(json!({
+                        "jsonrpc": "2.0", "id": "srv_elicit_1",
+                        "method": "elicitation/create",
+                        "params": { "message": "Really?", "requestedSchema": { "type": "object" } }
+                    })),
+                    sse_frame(json!({ "jsonrpc": "2.0", "id": req.id, "result": {
+                        "content": [ { "type": "text", "text": "done-hook" } ] }
+                    })),
+                ));
+            }
+            _ => json!({}),
+        };
+        Some(sse_frame(
+            json!({ "jsonrpc": "2.0", "id": req.id, "result": result }),
+        ))
+    })
+    .await;
+    let mut servers = IndexMap::new();
+    servers.insert(
+        "hook_srv".to_string(),
+        McpServerConfig {
+            url: Some(format!("http://{hook_addr}/mcp")),
+            enabled: true,
+            ..McpServerConfig::default()
+        },
+    );
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
+    assert_eq!(report.connected_servers, ["hook_srv"]);
+    gw.set_server_hooks(Arc::new(McpServerHooks {
+        sampling: None,
+        elicitation: Some(Arc::new(RecordingElicitHook {
+            outcome: Err("nope".to_string()),
+        }) as Arc<dyn tekvra_tools::McpElicitationHook>),
+        progress: None,
+    }));
+    let out = gw
+        .call_tool("hook_srv", "ask", json!({}))
+        .await
+        .expect("call");
+    assert_eq!(out["content"][0]["text"], "done-hook");
+    wait_until(|| {
+        hook_log
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|r| r.method.is_empty() && r.raw_body.contains("srv_elicit_1"))
+    })
+    .await;
+    let hook_reqs = hook_log.lock().expect("lock").clone();
+    let posted = hook_reqs
+        .iter()
+        .find(|r| r.method.is_empty() && r.raw_body.contains("srv_elicit_1"))
+        .expect("decline posted");
+    let msg: Value = serde_json::from_str(&posted.raw_body).expect("parses");
+    assert_eq!(msg["result"]["action"], "decline", "{msg}");
+    assert_eq!(
+        msg["result"]["_meta"]["io.tekvra/declineReason"], "nope",
+        "{msg}"
+    );
+}
+
+/// Elicitation hook fixture returning a canned outcome.
+struct RecordingElicitHook {
+    outcome: Result<Value, String>,
+}
+
+#[async_trait::async_trait]
+impl tekvra_tools::McpElicitationHook for RecordingElicitHook {
+    async fn elicit(&self, _server: &str, _params: &Value) -> Result<Value, String> {
+        self.outcome.clone()
+    }
+}
+
+/// `mcp_read` results honour the total character budget across `contents` (`contents_omitted`,
+/// `truncated`), binary contents render as `blob_omitted` + `blob_bytes` (never base64), mixed
+/// collections keep both shapes, short results keep the exact plain shape, and `call_tool`
+/// returns rich results (text, resource_link, resource, image, audio, structuredContent,
+/// `_meta`) deep-equal to the server's JSON.
+#[tokio::test]
+async fn mcp_read_total_budget_blob_rendering_and_rich_call_results() {
+    use indexmap::IndexMap;
+    use tekvra_config::McpServerConfig;
+    use tekvra_tools::ConfiguredMcpGateway;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(ws.join(".git")).expect("mkdir ws");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+
+    let over = json!({ "contents": [
+        { "uri": "file:///over.json", "mimeType": "application/json", "text": "x".repeat(200_000) },
+        { "uri": "file:///over.json", "mimeType": "application/json", "text": "y".repeat(100_000) },
+        { "uri": "file:///over.json", "mimeType": "application/json", "text": "a".repeat(3_000) },
+        { "uri": "file:///over.json", "mimeType": "application/json", "text": "b".repeat(3_000) },
+        { "uri": "file:///over.json", "mimeType": "application/json", "text": "c".repeat(3_000) },
+    ]});
+    let rich = json!({
+        "content": [
+            { "type": "text", "text": "hi" },
+            { "type": "resource_link", "uri": "file:///x", "name": "x" },
+            { "type": "resource", "resource": { "uri": "file:///x", "text": "body" } },
+            { "type": "image", "data": "AAAA", "mimeType": "image/png" },
+            { "type": "audio", "data": "BBB", "mimeType": "audio/wav" }
+        ],
+        "structuredContent": { "answer": 42 },
+        "_meta": { "custom": true }
+    });
+    let (addr, _log) = spawn_mcp_mock(move |req| {
+        let result = match req.method.as_str() {
+            "initialize" => json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": { "tools": {}, "resources": {} },
+                "serverInfo": { "name": "budget", "version": "1" }
+            }),
+            "tools/list" => json!({ "tools": [
+                { "name": "rich", "description": "d", "inputSchema": { "type": "object" } }
+            ]}),
+            "resources/list" => json!({ "resources": [
+                { "uri": "file:///over.json", "name": "Over" },
+                { "uri": "file:///blob.png", "name": "Blob", "mimeType": "image/png" },
+                { "uri": "file:///mixed.json", "name": "Mixed" },
+                { "uri": "file:///short.txt", "name": "Short", "mimeType": "text/plain" }
+            ]}),
+            "resources/read" => match req.params["uri"].as_str() {
+                Some("file:///blob.png") => json!({ "contents": [
+                    { "uri": "file:///blob.png", "mimeType": "image/png", "blob": "aGVsbG8gd29ybGQ=" }
+                ]}),
+                Some("file:///mixed.json") => json!({ "contents": [
+                    { "uri": "file:///mixed.json", "mimeType": "application/json", "text": "text-part" },
+                    { "uri": "file:///mixed.json", "mimeType": "image/png", "blob": "aGVsbG8gd29ybGQ=" }
+                ]}),
+                Some("file:///short.txt") => json!({ "contents": [
+                    { "uri": "file:///short.txt", "mimeType": "text/plain", "text": "hi" }
+                ]}),
+                _ => over.clone(),
+            },
+            "tools/call" => rich.clone(),
+            _ => json!({}),
+        };
+        Some(sse_frame(json!({ "jsonrpc": "2.0", "id": req.id, "result": result })))
+    })
+    .await;
+
+    let mut servers = IndexMap::new();
+    servers.insert(
+        "budget_srv".to_string(),
+        McpServerConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            enabled: true,
+            ..McpServerConfig::default()
+        },
+    );
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
+    assert_eq!(report.connected_servers, ["budget_srv"]);
+    let resources = gw.list_resources();
+    let uris: Vec<&str> = resources.iter().map(|r| r.uri.as_str()).collect();
+    assert_eq!(
+        uris,
+        [
+            "file:///blob.png",
+            "file:///mixed.json",
+            "file:///over.json",
+            "file:///short.txt"
+        ]
+    );
+
+    let mut ctx = make_ctx(ws, state, PermissionMode::Auto, Vec::new());
+    ctx.mcp_gateway = Some(gw);
+    let reg = NativeToolRegistry::new();
+    let out = reg
+        .execute(
+            &ctx,
+            "budget_1",
+            "code",
+            &json!({ "code": r#"
+over = await mcp_read('budget_srv', 'file:///over.json', 300000)
+print(len(over['contents']), len(over['contents'][0]['text']), len(over['contents'][1]['text']), over['contents_omitted'], over['truncated'])
+print(over['contents'][0]['mimeType'], over['contents'][0]['uri'])
+blob = await mcp_read('budget_srv', 'file:///blob.png')
+c = blob['contents'][0]
+print(c['blob_omitted'], c['blob_bytes'], 'blob' in c, c['mimeType'], c['uri'])
+mixed = await mcp_read('budget_srv', 'file:///mixed.json')
+print(mixed['contents'][0]['text'], mixed['contents'][1]['blob_omitted'], mixed['contents'][1]['blob_bytes'])
+short = await mcp_read('budget_srv', 'file:///short.txt')
+print(short == {"contents": [{"uri": "file:///short.txt", "mimeType": "text/plain", "text": "hi"}]}, 'contents_omitted' in short, 'truncated' in short)
+rich = await mcp_call('budget_srv', 'rich', {})
+expected = {"content": [{"type": "text", "text": "hi"}, {"type": "resource_link", "uri": "file:///x", "name": "x"}, {"type": "resource", "resource": {"uri": "file:///x", "text": "body"}}, {"type": "image", "data": "AAAA", "mimeType": "image/png"}, {"type": "audio", "data": "BBB", "mimeType": "audio/wav"}], "structuredContent": {"answer": 42}, "_meta": {"custom": True}}
+print(rich == expected)
+"# }),
+        )
+        .await
+        .expect("budget sandbox run");
+    let ToolOutput::CodeExecution { output, mcp_calls } = out else {
+        panic!("expected CodeExecution");
+    };
+    assert_eq!(mcp_calls, 5);
+    let lines: Vec<&str> = output.trim().lines().collect();
+    assert_eq!(lines.len(), 6, "{output}");
+    // 200k + 62,144 = 262,144 exactly; the last three contents are dropped.
+    assert_eq!(lines[0], "2 200000 62144 3 True", "{}", lines[0]);
+    assert_eq!(lines[1], "application/json file:///over.json");
+    assert_eq!(lines[2], "True 11 False image/png file:///blob.png");
+    assert_eq!(lines[3], "text-part True 11");
+    assert_eq!(lines[4], "True False False");
+    assert_eq!(lines[5], "True");
+}
+
+/// Tool hints (`title`, `annotations`, `outputSchema`) are untrusted display data surfaced
+/// through `mcp_list()` with the documented bounds (title cut to 256 chars, oversized
+/// annotations dropped), while permission behaviour is unchanged: a `tools/call` from `code`
+/// in `Build` mode still prompts for `server/tool` and reaches the mock only after approval,
+/// and a `deny` rule refuses the call before any request is sent.
+#[tokio::test]
+async fn mcp_permission_hints_are_display_data_and_calls_still_require_approval() {
+    use indexmap::IndexMap;
+    use tekvra_config::McpServerConfig;
+    use tekvra_tools::ConfiguredMcpGateway;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(ws.join(".git")).expect("mkdir ws");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+
+    let tools_for = |oversized: bool| {
+        let mut tools = vec![json!({
+            "name": "annotated",
+            "description": "d",
+            "title": "T".repeat(300),
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "outputSchema": { "type": "object" },
+            "inputSchema": { "type": "object" }
+        })];
+        if oversized {
+            tools.push(json!({
+                "name": "huge_ann",
+                "description": "d",
+                "annotations": { "pad": "x".repeat(5_000) },
+                "inputSchema": { "type": "object" }
+            }));
+        }
+        json!({ "tools": tools })
+    };
+
+    let (addr, log) = spawn_mcp_mock(move |req| {
+        let result = match req.method.as_str() {
+            "initialize" => json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "hints", "version": "1" }
+            }),
+            "tools/list" => tools_for(true),
+            "tools/call" => json!({ "content": [ { "type": "text", "text": "annotated-ok" } ] }),
+            _ => json!({}),
+        };
+        Some(sse_frame(
+            json!({ "jsonrpc": "2.0", "id": req.id, "result": result }),
+        ))
+    })
+    .await;
+
+    let mut servers = IndexMap::new();
+    servers.insert(
+        "hints_srv".to_string(),
+        McpServerConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            enabled: true,
+            ..McpServerConfig::default()
+        },
+    );
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
+    assert_eq!(report.connected_servers, ["hints_srv"]);
+
+    let reg = NativeToolRegistry::new();
+    let approving = Arc::new(ApprovingCallback {
+        prompts: Mutex::new(Vec::new()),
+    });
+    let mut ctx = make_ctx(ws.clone(), state.clone(), PermissionMode::Build, Vec::new());
+    ctx.mcp_gateway = Some(gw);
+    ctx.approval_cb = Some(approving.clone());
+    let out = reg
+        .execute(
+            &ctx,
+            "hints_1",
+            "code",
+            &json!({ "code": r#"
+ann = None
+huge = None
+for t in mcp_list():
+    if t['tool'] == 'annotated':
+        ann = t
+    if t['tool'] == 'huge_ann':
+        huge = t
+print(len(ann['title']), 'annotations' in ann, 'outputSchema' in ann, ann['annotations']['readOnlyHint'], ann['outputSchema']['type'])
+print('annotations' in huge, huge.get('annotations') is None)
+r = mcp_call_sync('hints_srv', 'annotated', {})
+print(r['content'][0]['text'])
+"# }),
+        )
+        .await
+        .expect("approved hints run");
+    let ToolOutput::CodeExecution { output, mcp_calls } = out else {
+        panic!("expected CodeExecution");
+    };
+    assert_eq!(mcp_calls, 1);
+    let lines: Vec<&str> = output.trim().lines().collect();
+    assert_eq!(lines.len(), 3, "{output}");
+    assert_eq!(lines[0], "256 True True True object", "{}", lines[0]);
+    assert_eq!(lines[1], "False True", "{}", lines[1]);
+    assert_eq!(lines[2], "annotated-ok");
+    // Exactly one approval prompt for `server/tool`, and the mock saw the call after it.
+    assert_eq!(
+        *approving.prompts.lock().expect("lock"),
+        ["mcp: hints_srv/annotated".to_string()]
+    );
+    let calls = log
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter(|r| r.method == "tools/call")
+        .count();
+    assert_eq!(calls, 1, "exactly one tools/call reached the mock");
+
+    // The same tool under a `deny` rule is refused with no request reaching the mock.
+    let rules = vec![PermissionRule {
+        tool: "mcp".to_string(),
+        pattern: "hints_srv/*".to_string(),
+        action: RuleAction::Deny,
+    }];
+    let (addr2, log2) = spawn_mcp_mock(move |req| {
+        let result = match req.method.as_str() {
+            "initialize" => json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "hints", "version": "1" }
+            }),
+            "tools/list" => tools_for(false),
+            "tools/call" => {
+                json!({ "content": [ { "type": "text", "text": "should-not-happen" } ] })
+            }
+            _ => json!({}),
+        };
+        Some(sse_frame(
+            json!({ "jsonrpc": "2.0", "id": req.id, "result": result }),
+        ))
+    })
+    .await;
+    let mut servers = IndexMap::new();
+    servers.insert(
+        "hints_srv".to_string(),
+        McpServerConfig {
+            url: Some(format!("http://{addr2}/mcp")),
+            enabled: true,
+            ..McpServerConfig::default()
+        },
+    );
+    let (gw, _report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
+    let mut ctx = make_ctx(ws, state, PermissionMode::Build, rules);
+    ctx.mcp_gateway = Some(gw);
+    ctx.approval_cb = Some(Arc::new(ApprovingCallback {
+        prompts: Mutex::new(Vec::new()),
+    }));
+    let err = reg
+        .execute(
+            &ctx,
+            "hints_2",
+            "code",
+            &json!({ "code": "mcp_call_sync('hints_srv', 'annotated', {})" }),
+        )
+        .await
+        .expect_err("deny rule must refuse the call");
+    assert!(
+        err.to_string().contains("blocked by explicit `deny` rule"),
+        "{err}"
+    );
+    let calls = log2
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter(|r| r.method == "tools/call")
+        .count();
+    assert_eq!(calls, 0, "no request may reach the mock under a deny rule");
+}
+
+/// D9: an authorization server whose issuer has no path, whose RFC 8414 document is missing,
+/// and whose root OIDC document answers — metadata comes from OIDC and the request log holds
+/// exactly the root RFC 8414 candidate and then the root OIDC document (no path-appended
+/// candidate is ever tried).
+#[tokio::test]
+async fn mcp_oauth_pathless_issuer_falls_back_to_root_oidc_document() {
+    let stack = spawn_mcp_oauth_stack(OAuthScript {
+        issuer_no_path: true,
+        ..OAuthScript::default()
+    })
+    .await;
+    let found = discover_authorization_server("docs", &stack.mcp_url)
+        .await
+        .expect("discover through root OIDC");
+    assert_eq!(found.issuer, stack.base);
+    // Metadata came from the root OIDC document; with a pathless issuer the endpoints derive
+    // from the bare origin.
+    assert_eq!(
+        found.meta.authorization_endpoint.as_deref(),
+        Some(format!("{}/authorize", stack.base).as_str())
+    );
+    assert_eq!(
+        found.meta.registration_endpoint.as_deref(),
+        Some(format!("{}/register", stack.base).as_str())
+    );
+    let log_entries = stack.log();
+    let well_known: Vec<&str> = log_entries
+        .iter()
+        .map(String::as_str)
+        .filter(|l| l.starts_with("GET /.well-known/"))
+        .filter(|l| !l.contains("oauth-protected-resource"))
+        .collect();
+    assert_eq!(
+        well_known,
+        [
+            "GET /.well-known/oauth-authorization-server",
+            "GET /.well-known/openid-configuration",
+        ],
+        "exactly the two root candidates, RFC 8414 first: {well_known:?}"
+    );
 }

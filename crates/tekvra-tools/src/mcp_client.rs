@@ -25,6 +25,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::StreamExt;
 use indexmap::IndexMap;
+use serde::Serialize;
 use serde_json::{Value, json};
 use tekvra_config::{AgentSettings, McpServerConfig};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -44,7 +45,154 @@ use crate::web_and_code::{
     McpResourceTemplateDescriptor, McpServerHooks, McpToolDescriptor,
 };
 
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+/// Protocol versions this client can speak, oldest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NegotiatedProtocolVersion {
+    /// MCP revision `2024-11-05`.
+    V2024_11_05,
+    /// MCP revision `2025-03-26`.
+    V2025_03_26,
+    /// MCP revision `2025-06-18`.
+    V2025_06_18,
+    /// MCP revision `2025-11-25`.
+    V2025_11_25,
+}
+
+impl NegotiatedProtocolVersion {
+    /// Version this client offers in `initialize`.
+    pub const LATEST: Self = Self::V2025_11_25;
+    /// Every version this client accepts, oldest first.
+    pub const SUPPORTED: [Self; 4] = [
+        Self::V2024_11_05,
+        Self::V2025_03_26,
+        Self::V2025_06_18,
+        Self::V2025_11_25,
+    ];
+
+    /// Parses a `protocolVersion` answer; `None` for a version this client cannot speak.
+    #[must_use]
+    pub fn parse(answer: &str) -> Option<Self> {
+        match answer {
+            "2024-11-05" => Some(Self::V2024_11_05),
+            "2025-03-26" => Some(Self::V2025_03_26),
+            "2025-06-18" => Some(Self::V2025_06_18),
+            "2025-11-25" => Some(Self::V2025_11_25),
+            _ => None,
+        }
+    }
+
+    /// Wire representation of this version.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::V2024_11_05 => "2024-11-05",
+            Self::V2025_03_26 => "2025-03-26",
+            Self::V2025_06_18 => "2025-06-18",
+            Self::V2025_11_25 => "2025-11-25",
+        }
+    }
+}
+
+/// Char bound on the server `instructions` kept from `initialize`.
+pub const MCP_SERVER_INSTRUCTIONS_MAX_CHARS: usize = 4096;
+/// Char bound on `serverInfo.name` / `serverInfo.version` kept from `initialize`.
+const MCP_SERVER_INFO_MAX_CHARS: usize = 256;
+
+/// What one server answered to `initialize`, validated against this client's versions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerHandshake {
+    /// Version both sides agreed on.
+    pub protocol_version: NegotiatedProtocolVersion,
+    /// `serverInfo.name`, cut to 256 chars.
+    pub server_name: String,
+    /// `serverInfo.version`, cut to 256 chars.
+    pub server_version: String,
+    /// Optional usage instructions, cut to [`MCP_SERVER_INSTRUCTIONS_MAX_CHARS`].
+    pub instructions: Option<String>,
+    /// Capabilities the server advertised.
+    pub capabilities: ServerCapabilities,
+}
+
+impl ServerHandshake {
+    /// Validates an `initialize` result and captures everything the handshake told us.
+    ///
+    /// # Errors
+    /// Returns a diagnostic naming the server and the answered version when the server answers
+    /// a version this client cannot speak (missing, non-string, or unknown).
+    pub fn from_initialize(server_name: &str, init_result: &Value) -> Result<Self, String> {
+        let answered = init_result.get("protocolVersion");
+        let protocol_version = answered
+            .and_then(Value::as_str)
+            .and_then(NegotiatedProtocolVersion::parse)
+            .ok_or_else(|| {
+                let seen = match answered {
+                    Some(Value::String(text)) => text.clone(),
+                    Some(other) => other.to_string(),
+                    None => "null".to_string(),
+                };
+                format!(
+                    "MCP server `{server_name}` answered protocol version `{seen}` to \
+                     `initialize`; tekvra offers {} and supports {}, {}, {}, {}",
+                    NegotiatedProtocolVersion::LATEST.as_str(),
+                    NegotiatedProtocolVersion::SUPPORTED[0].as_str(),
+                    NegotiatedProtocolVersion::SUPPORTED[1].as_str(),
+                    NegotiatedProtocolVersion::SUPPORTED[2].as_str(),
+                    NegotiatedProtocolVersion::SUPPORTED[3].as_str(),
+                )
+            })?;
+        let server_info = init_result.get("serverInfo");
+        let info_str = |key: &str| {
+            server_info
+                .and_then(|info| info.get(key))
+                .and_then(Value::as_str)
+                .map_or_else(String::new, |value| {
+                    truncate_chars(value, MCP_SERVER_INFO_MAX_CHARS)
+                })
+        };
+        Ok(Self {
+            protocol_version,
+            server_name: info_str("name"),
+            server_version: info_str("version"),
+            instructions: init_result
+                .get("instructions")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+                .map(|text| truncate_chars(text, MCP_SERVER_INSTRUCTIONS_MAX_CHARS)),
+            capabilities: ServerCapabilities::advertised(init_result),
+        })
+    }
+}
+
+/// Client capabilities advertised in `initialize`, decided by the host at connect time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpClientCapabilities {
+    /// Whether this host can ask the user to answer `elicitation/create`.
+    pub elicitation: bool,
+}
+
+impl McpClientCapabilities {
+    /// Hosts with a question UI (TUI, app-server).
+    pub const INTERACTIVE: Self = Self { elicitation: true };
+    /// Hosts that can never answer an elicitation (`exec`, `acp`, `mcp test`).
+    pub const HEADLESS: Self = Self { elicitation: false };
+}
+
+/// Version and identity of one connected server, as reported by status surfaces.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerInfo {
+    /// Configured server name.
+    pub server: String,
+    /// Negotiated protocol version.
+    pub protocol_version: String,
+    /// `serverInfo.name` of the server.
+    pub server_name: String,
+    /// `serverInfo.version` of the server.
+    pub server_version: String,
+    /// Server-provided usage instructions, already bounded.
+    pub instructions: Option<String>,
+}
+
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound on the HTTP header phase (request sent → response headers received).
@@ -87,6 +235,7 @@ impl InboundRouter {
     fn route(&self, msg: &Value) {
         if is_catalog_changed_notification(msg) {
             self.catalog_dirty.store(true, Ordering::Release);
+            return;
         }
         if is_progress_notification(msg) {
             // Progress is a notification: never answered, never treated as a server request.
@@ -106,6 +255,12 @@ impl InboundRouter {
         let has_method = msg.get("method").is_some();
         let is_response = msg.get("result").is_some() || msg.get("error").is_some();
         if has_method && !is_response {
+            // JSON-RPC forbids answering a notification (no `id`): only requests are fanned
+            // out. Anything else the server sends (`notifications/message`, unknown
+            // notifications) is dropped without a reply.
+            if msg.get("id").is_none_or(Value::is_null) {
+                return;
+            }
             // Server→client request (sampling / elicitation / ping): fan out to the handler
             // task regardless of id type (string ids are legal).
             let _ = self.server_requests_tx.send(msg.clone());
@@ -328,6 +483,8 @@ struct StdioSession {
 struct HttpSessionState {
     enabled: bool,
     id: std::sync::Mutex<Option<String>>,
+    /// Version negotiated at handshake; sent on the release `DELETE`.
+    protocol_version: std::sync::Mutex<Option<NegotiatedProtocolVersion>>,
     url: String,
     client: reqwest::Client,
 }
@@ -338,6 +495,20 @@ impl HttpSessionState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    fn set_protocol_version(&self, version: NegotiatedProtocolVersion) {
+        *self
+            .protocol_version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(version);
+    }
+
+    fn protocol_version(&self) -> Option<NegotiatedProtocolVersion> {
+        *self
+            .protocol_version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn capture(&self, value: Option<&str>) {
@@ -373,12 +544,13 @@ impl Drop for HttpSessionState {
         };
         let client = self.client.clone();
         let url = self.url.clone();
+        let version = self.protocol_version();
         handle.spawn(async move {
-            let _ = client
-                .delete(&url)
-                .header("Mcp-Session-Id", sid)
-                .send()
-                .await;
+            let mut req = client.delete(&url).header("Mcp-Session-Id", sid);
+            if let Some(version) = version {
+                req = req.header("MCP-Protocol-Version", version.as_str());
+            }
+            let _ = req.send().await;
         });
     }
 }
@@ -411,10 +583,14 @@ impl HttpCredential {
 }
 
 /// One Streamable-HTTP JSON-RPC POST with the session header and the current bearer token.
+///
+/// `protocol_version` is the negotiated version for every frame after `initialize`; the
+/// `initialize` request itself passes `None` (no version exists yet).
 fn build_http_post(
     client: &reqwest::Client,
     url: &str,
     payload: &Value,
+    protocol_version: Option<&str>,
     session_id: Option<String>,
     bearer: Option<&str>,
 ) -> reqwest::RequestBuilder {
@@ -425,6 +601,9 @@ fn build_http_post(
             "application/json, text/event-stream",
         )
         .json(payload);
+    if let Some(version) = protocol_version {
+        req = req.header("MCP-Protocol-Version", version);
+    }
     if let Some(sid) = session_id {
         req = req.header("Mcp-Session-Id", sid);
     }
@@ -488,6 +667,7 @@ struct StdioConnectParams<'a> {
     handshake_timeout: Duration,
     call_timeout: Duration,
     sampling_allowed: bool,
+    client_capabilities: McpClientCapabilities,
     hooks: SharedMcpHooks,
 }
 
@@ -528,14 +708,39 @@ async fn handle_server_request(
                 Err(message) => rpc_error(-32603, message),
             }
         }
+        "ping" => rpc_result(json!({})),
         "elicitation/create" => {
+            if let Some(mode) = params.get("mode").and_then(Value::as_str)
+                && mode != "form"
+            {
+                if let Some(hook) = hooks.as_ref().and_then(|h| h.elicitation.clone()) {
+                    let message = params
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("The MCP server requests input.");
+                    let notice = match params.get("url").and_then(Value::as_str) {
+                        Some(url) if !url.is_empty() => format!("{message} — {url}"),
+                        _ => message.to_string(),
+                    };
+                    hook.notify(server_name, &notice).await;
+                }
+                return rpc_error(
+                    -32602,
+                    format!(
+                        "elicitation mode `{mode}` is not supported by this client (form mode only)"
+                    ),
+                );
+            }
             let Some(hook) = hooks.as_ref().and_then(|h| h.elicitation.clone()) else {
                 // No question host attached (headless): a plain, explicit decline.
                 return rpc_result(json!({ "action": "decline" }));
             };
             match hook.elicit(server_name, &params).await {
                 Ok(result) => rpc_result(result),
-                Err(_) => rpc_result(json!({ "action": "decline" })),
+                Err(reason) => rpc_result(json!({
+                    "action": "decline",
+                    "_meta": { "io.tekvra/declineReason": reason }
+                })),
             }
         }
         other => rpc_error(
@@ -543,6 +748,20 @@ async fn handle_server_request(
             format!("method `{other}` is not supported by this client"),
         ),
     }
+}
+
+/// Client `capabilities` advertised in `initialize`: elicitation only when the host can answer
+/// it, sampling only when the existing per-server gate allows it. Never `roots`,
+/// `elicitation.url`, or `sampling.tools`.
+fn initialize_capabilities(client: McpClientCapabilities, sampling_allowed: bool) -> Value {
+    let mut capabilities = serde_json::Map::new();
+    if client.elicitation {
+        capabilities.insert("elicitation".to_string(), json!({}));
+    }
+    if sampling_allowed {
+        capabilities.insert("sampling".to_string(), json!({}));
+    }
+    Value::Object(capabilities)
 }
 
 /// Spawns the stdio server-request handler task.
@@ -652,7 +871,38 @@ impl McpClientTransport {
         self.catalog()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .capabilities
+            .handshake
+            .as_ref()
+            .map_or_else(ServerCapabilities::default, |handshake| {
+                handshake.capabilities
+            })
+    }
+
+    /// Copies the handshake stored next to the catalog; `None` before `initialize` completes.
+    fn server_handshake(&self) -> Option<ServerHandshake> {
+        self.catalog()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .handshake
+            .clone()
+    }
+
+    /// Records a validated handshake (before the catalog lists exist).
+    fn store_handshake(&self, handshake: ServerHandshake) {
+        self.catalog()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .handshake = Some(handshake);
+    }
+
+    /// Negotiated version; `None` until `initialize` has been answered.
+    fn protocol_version(&self) -> Option<NegotiatedProtocolVersion> {
+        self.catalog()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .handshake
+            .as_ref()
+            .map(|handshake| handshake.protocol_version)
     }
 
     /// Clones one list out of the shared catalog.
@@ -690,6 +940,7 @@ impl McpClientTransport {
             handshake_timeout,
             call_timeout,
             sampling_allowed,
+            client_capabilities,
             hooks,
         } = params;
 
@@ -753,19 +1004,11 @@ impl McpClientTransport {
                 if trimmed.is_empty() {
                     continue;
                 }
-                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
-                let Some(id) = msg.get("id").and_then(Value::as_u64) else {
-                    reader_router.route(&msg);
-                    continue;
-                };
-                let has_method = msg.get("method").is_some();
-                let is_response = msg.get("result").is_some() || msg.get("error").is_some();
-                if has_method && !is_response {
-                    reader_router.route(&msg);
-                } else if is_response {
-                    reader_router.resolve(id, &msg);
+                for msg in frame_elements(&frame) {
+                    reader_router.route(msg);
                 }
             }
             reader_router.fail_all_pending(&format!(
@@ -793,11 +1036,15 @@ impl McpClientTransport {
             call_timeout,
         };
 
-        tokio::time::timeout(handshake_timeout, transport.handshake_and_list(server_name))
-            .await
-            .map_err(|_| ToolsError::CodeSandbox {
-                message: format!("stdio MCP server `{server_name}` timed out during handshake"),
-            })??;
+        let capabilities = initialize_capabilities(client_capabilities, sampling_allowed);
+        tokio::time::timeout(
+            handshake_timeout,
+            transport.handshake_and_list(server_name, &capabilities),
+        )
+        .await
+        .map_err(|_| ToolsError::CodeSandbox {
+            message: format!("stdio MCP server `{server_name}` timed out during handshake"),
+        })??;
 
         Ok(transport)
     }
@@ -809,6 +1056,7 @@ impl McpClientTransport {
         credential: HttpCredential,
         session_enabled: bool,
         sampling_allowed: bool,
+        client_capabilities: McpClientCapabilities,
         hooks: SharedMcpHooks,
         handshake_timeout: Duration,
         call_timeout: Duration,
@@ -852,6 +1100,7 @@ impl McpClientTransport {
         let handler_session = Arc::new(HttpSessionState {
             enabled: session_enabled,
             id: std::sync::Mutex::new(None),
+            protocol_version: std::sync::Mutex::new(None),
             url: raw_url.to_string(),
             client: client.clone(),
         });
@@ -873,6 +1122,9 @@ impl McpClientTransport {
                     &handler_client,
                     &handler_url,
                     &response,
+                    handler_session
+                        .protocol_version()
+                        .map(NegotiatedProtocolVersion::as_str),
                     handler_session.current(),
                     bearer.as_deref(),
                 );
@@ -894,23 +1146,31 @@ impl McpClientTransport {
             session: transport_session,
         };
 
-        tokio::time::timeout(handshake_timeout, transport.handshake_and_list(server_name))
-            .await
-            .map_err(|_| ToolsError::CodeSandbox {
-                message: format!("HTTP MCP server `{server_name}` timed out during handshake"),
-            })??;
+        let capabilities = initialize_capabilities(client_capabilities, sampling_allowed);
+        tokio::time::timeout(
+            handshake_timeout,
+            transport.handshake_and_list(server_name, &capabilities),
+        )
+        .await
+        .map_err(|_| ToolsError::CodeSandbox {
+            message: format!("HTTP MCP server `{server_name}` timed out during handshake"),
+        })??;
 
         Ok(transport)
     }
 
-    async fn handshake_and_list(&self, server_name: &str) -> Result<(), ToolsError> {
+    async fn handshake_and_list(
+        &self,
+        server_name: &str,
+        capabilities: &Value,
+    ) -> Result<(), ToolsError> {
         let init_res = self
             .request(
                 server_name,
                 "initialize",
                 json!({
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {},
+                    "protocolVersion": NegotiatedProtocolVersion::LATEST.as_str(),
+                    "capabilities": capabilities,
                     "clientInfo": {
                         "name": "tekvra",
                         "version": env!("CARGO_PKG_VERSION"),
@@ -918,17 +1178,26 @@ impl McpClientTransport {
                 }),
             )
             .await?;
-        let capabilities = ServerCapabilities::from_initialize(&init_res);
+        let handshake = ServerHandshake::from_initialize(server_name, &init_res)
+            .map_err(|message| ToolsError::CodeSandbox { message })?;
+        // The version exists before `notifications/initialized` is written, so the HTTP path
+        // can send `MCP-Protocol-Version` on every frame after `initialize`.
+        if let Self::Http { session, .. } = self {
+            session.set_protocol_version(handshake.protocol_version);
+        }
+        self.store_handshake(handshake.clone());
 
         self.notify("notifications/initialized", json!({})).await?;
-        self.fill_catalog(server_name, capabilities).await
+        self.fill_catalog(server_name, handshake).await
     }
 
     /// Re-queries every catalog the server advertised at handshake and replaces the shared one;
     /// non-fatal list failures go to stderr (startup reports them instead).
     async fn refresh_catalog(&self, server_name: &str) -> Result<(), ToolsError> {
-        let capabilities = self.capabilities();
-        self.fill_catalog(server_name, capabilities).await?;
+        let Some(handshake) = self.server_handshake() else {
+            return Ok(());
+        };
+        self.fill_catalog(server_name, handshake).await?;
         for warning in self.catalog_warnings() {
             eprintln!("tekvra-mcp: {warning}");
         }
@@ -941,10 +1210,11 @@ impl McpClientTransport {
     async fn fill_catalog(
         &self,
         server_name: &str,
-        capabilities: ServerCapabilities,
+        handshake: ServerHandshake,
     ) -> Result<(), ToolsError> {
+        let capabilities = handshake.capabilities;
         let mut catalog = ServerCatalog {
-            capabilities,
+            handshake: Some(handshake),
             tools: if capabilities.tools {
                 self.list_tools_rpc(server_name).await?
             } else {
@@ -1056,10 +1326,14 @@ impl McpClientTransport {
             } => {
                 // Best-effort notification over HTTP (servers may return 200, 202, or 204).
                 let bearer = credential.bearer().await;
+                let version = self
+                    .protocol_version()
+                    .map(NegotiatedProtocolVersion::as_str);
                 let req = build_http_post(
                     client,
                     url,
                     &payload,
+                    version,
                     session_state.current(),
                     bearer.as_deref(),
                 );
@@ -1153,11 +1427,21 @@ impl McpClientTransport {
                     "params": params,
                 });
                 let bearer = credential.bearer().await;
+                let version = self
+                    .protocol_version()
+                    .map(NegotiatedProtocolVersion::as_str);
 
                 // Header phase: bounded independently of body streaming.
                 let header_deadline = self.http_stream_timeouts().0.min(*call_timeout);
                 let send = |bearer: Option<&str>| {
-                    build_http_post(client, url, &payload, session_state.current(), bearer)
+                    build_http_post(
+                        client,
+                        url,
+                        &payload,
+                        version,
+                        session_state.current(),
+                        bearer,
+                    )
                 };
                 let mut resp = send_http(
                     header_deadline,
@@ -1226,9 +1510,25 @@ impl McpClientTransport {
                     self.drain_sse_response(resp, server_name, method, req_id, router)
                         .await
                 } else {
-                    let msg: Value = resp.json().await.map_err(|e| ToolsError::CodeSandbox {
+                    let body: Value = resp.json().await.map_err(|e| ToolsError::CodeSandbox {
                         message: format!(
                             "HTTP MCP `{server_name}` `{method}` returned invalid JSON: {e}"
+                        ),
+                    })?;
+                    let mut matched = None;
+                    for frame in frame_elements(&body) {
+                        let is_response_frame = frame.get("method").is_none()
+                            && (frame.get("result").is_some() || frame.get("error").is_some())
+                            && frame.get("id").and_then(Value::as_u64) == Some(req_id);
+                        if is_response_frame {
+                            matched = Some(frame.clone());
+                        } else {
+                            router.route(frame);
+                        }
+                    }
+                    let msg = matched.ok_or_else(|| ToolsError::CodeSandbox {
+                        message: format!(
+                            "HTTP MCP `{server_name}` `{method}` JSON body held no matching JSON-RPC response"
                         ),
                     })?;
                     extract_rpc_result(server_name, method, msg)
@@ -1291,14 +1591,16 @@ impl McpClientTransport {
                         ),
                     });
                 };
-                let is_response_frame = msg.get("method").is_none()
-                    && (msg.get("result").is_some() || msg.get("error").is_some())
-                    && msg.get("id").and_then(Value::as_u64) == Some(req_id);
-                if is_response_frame {
-                    matched = Some(msg);
-                    break;
+                for frame in frame_elements(&msg) {
+                    let is_response_frame = frame.get("method").is_none()
+                        && (frame.get("result").is_some() || frame.get("error").is_some())
+                        && frame.get("id").and_then(Value::as_u64) == Some(req_id);
+                    if is_response_frame {
+                        matched = Some(frame.clone());
+                        break;
+                    }
+                    router.route(frame);
                 }
-                router.route(&msg);
             }
             if matched.is_some() {
                 break;
@@ -1377,6 +1679,15 @@ impl SseFrameParser {
     }
 }
 
+/// Splits one inbound frame into the messages it carries: a JSON array is a batch, anything
+/// else is a single message.
+fn frame_elements(msg: &Value) -> Vec<&Value> {
+    match msg {
+        Value::Array(items) => items.iter().collect(),
+        other => vec![other],
+    }
+}
+
 /// `notifications/*/list_changed` from a server: its catalog must be re-queried before next use.
 fn is_catalog_changed_notification(msg: &Value) -> bool {
     matches!(
@@ -1414,6 +1725,12 @@ fn extract_rpc_result(
 }
 
 fn parse_tool_descriptors(server_name: &str, result: &Value) -> Vec<McpToolDescriptor> {
+    /// Char bound on the tool `title` kept from `tools/list`.
+    const TITLE_MAX_CHARS: usize = 256;
+    /// Byte bound on the JSON of kept `annotations` (dropped above, or when not an object).
+    const ANNOTATIONS_MAX_BYTES: usize = 4096;
+    /// Byte bound on the JSON of a kept `outputSchema` (dropped above).
+    const OUTPUT_SCHEMA_MAX_BYTES: usize = 16 * 1024;
     let Some(items) = result.get("tools").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -1432,11 +1749,32 @@ fn parse_tool_descriptors(server_name: &str, result: &Value) -> Vec<McpToolDescr
             .or_else(|| item.get("input_schema"))
             .cloned()
             .unwrap_or_else(|| json!({ "type": "object" }));
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(|text| truncate_chars(text, TITLE_MAX_CHARS));
+        let annotations = item.get("annotations").and_then(|value| {
+            (value.is_object()
+                && serde_json::to_string(value)
+                    .is_ok_and(|text| text.len() <= ANNOTATIONS_MAX_BYTES))
+            .then(|| value.clone())
+        });
+        let output_schema = item
+            .get("outputSchema")
+            .or_else(|| item.get("output_schema"))
+            .filter(|value| {
+                serde_json::to_string(value).is_ok_and(|text| text.len() <= OUTPUT_SCHEMA_MAX_BYTES)
+            })
+            .cloned();
         out.push(McpToolDescriptor {
             server: server_name.to_string(),
             tool: name.to_string(),
             description,
             input_schema,
+            title,
+            annotations,
+            output_schema,
         });
     }
     out
@@ -1445,7 +1783,7 @@ fn parse_tool_descriptors(server_name: &str, result: &Value) -> Vec<McpToolDescr
 /// Catalogs a server advertised, filled at handshake and replaced on refresh.
 #[derive(Debug, Default, Clone)]
 struct ServerCatalog {
-    capabilities: ServerCapabilities,
+    handshake: Option<ServerHandshake>,
     tools: Vec<McpToolDescriptor>,
     resources: Vec<McpResourceDescriptor>,
     resource_templates: Vec<McpResourceTemplateDescriptor>,
@@ -1456,14 +1794,14 @@ struct ServerCatalog {
 
 /// Capabilities a server announced in its `initialize` result.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct ServerCapabilities {
+pub struct ServerCapabilities {
     tools: bool,
     resources: bool,
     prompts: bool,
 }
 
 impl ServerCapabilities {
-    fn from_initialize(init_result: &Value) -> Self {
+    fn advertised(init_result: &Value) -> Self {
         let has = |key: &str| {
             init_result
                 .get("capabilities")
@@ -1498,6 +1836,15 @@ fn capability_name(operation: &str) -> &'static str {
 
 fn optional_string(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+/// Cuts `value` to at most `max` chars on a char boundary (no partial UTF-8 sequences).
+fn truncate_chars(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        value.to_string()
+    } else {
+        value.chars().take(max).collect()
+    }
 }
 
 fn parse_resource_descriptors(server_name: &str, items: &[Value]) -> Vec<McpResourceDescriptor> {
@@ -1631,6 +1978,7 @@ struct ServerRecipe {
     cwd: PathBuf,
     agent_settings: AgentSettings,
     sampling_allowed: bool,
+    client_capabilities: McpClientCapabilities,
     oauth: Option<Arc<McpOAuthStore>>,
 }
 
@@ -1682,6 +2030,7 @@ impl ConfiguredMcpGateway {
         agent_settings: &AgentSettings,
         experimental_mcp_sampling: bool,
         oauth: Option<Arc<McpOAuthStore>>,
+        client_capabilities: McpClientCapabilities,
     ) -> (Arc<Self>, McpStartupReport) {
         let mut transports = BTreeMap::new();
         let mut auth_statuses = BTreeMap::new();
@@ -1698,6 +2047,7 @@ impl ConfiguredMcpGateway {
                 cwd: cwd.to_path_buf(),
                 agent_settings: agent_settings.clone(),
                 sampling_allowed: experimental_mcp_sampling && cfg.sampling,
+                client_capabilities,
                 oauth: oauth.clone(),
             };
             match Self::connect_server(name, &recipe, &hooks).await {
@@ -1751,6 +2101,7 @@ impl ConfiguredMcpGateway {
             cwd,
             agent_settings,
             sampling_allowed,
+            client_capabilities,
             oauth,
         } = recipe;
         let handshake_timeout = cfg
@@ -1774,6 +2125,7 @@ impl ConfiguredMcpGateway {
                 handshake_timeout,
                 call_timeout,
                 sampling_allowed: *sampling_allowed,
+                client_capabilities: *client_capabilities,
                 hooks: Arc::clone(hooks),
             })
             .await
@@ -1806,6 +2158,7 @@ impl ConfiguredMcpGateway {
             credential,
             session_enabled,
             *sampling_allowed,
+            *client_capabilities,
             Arc::clone(hooks),
             handshake_timeout,
             call_timeout,
@@ -2055,6 +2408,26 @@ impl McpGateway for ConfiguredMcpGateway {
                 .flat_map(|transport| transport.catalog_list(|catalog| &catalog.prompts))
                 .collect()
         })
+    }
+
+    /// Version, identity, and bounded instructions of every connected server, sorted by name.
+    fn server_infos(&self) -> Vec<McpServerInfo> {
+        let mut infos: Vec<McpServerInfo> = self.with_transports(|transports| {
+            transports
+                .iter()
+                .filter_map(|(server, transport)| {
+                    transport.server_handshake().map(|handshake| McpServerInfo {
+                        server: server.clone(),
+                        protocol_version: handshake.protocol_version.as_str().to_string(),
+                        server_name: handshake.server_name,
+                        server_version: handshake.server_version,
+                        instructions: handshake.instructions,
+                    })
+                })
+                .collect()
+        });
+        infos.sort_by(|a, b| a.server.cmp(&b.server));
+        infos
     }
 
     /// Authentication state of every configured HTTP server, sorted by name; `stdio` servers

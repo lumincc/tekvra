@@ -73,7 +73,7 @@ sampling = true       # per-server opt-in for sampling/createMessage
 mcp_sampling = true   # global gate; sampling without it answers -32603
 ```
 
-Server→client requests are routed: `sampling/createMessage` uses the session's `fast`-role model binding after an interactive approval prompt (usage lands in the ledger under `<rpc_id>_mcp_sampling`); `elicitation/create` becomes interactive questions; unknown methods answer `-32601`.
+Server→client requests are routed: `sampling/createMessage` uses the session's `fast`-role model binding after an interactive approval prompt (usage lands in the ledger under `<rpc_id>_mcp_sampling`); `elicitation/create` becomes interactive questions — the form builder covers strings (with `email`/`uri`/`date` formats, length or pattern bounds), `number`/`integer`, `boolean`, and single- or multi-select enums with defaults, and a schema it cannot render declines with an `MCP … elicitation declined` notice naming the reason (URL-mode requests are refused with `-32602` and the same notice, never a silent drop); unknown methods answer `-32601`.
 
 ### HTTP Streaming Timeouts (`http_header_timeout_sec` / `http_idle_timeout_sec`)
 
@@ -109,7 +109,7 @@ websearch_base_url = "https://search.internal.corp/search"
 
 The endpoint is authorized through the `webfetch` ladder class; results are capped at 1..=10 (default 8) with duplicate-host collapsing.
 
-Enabled servers are connected at startup via `ConfiguredMcpGateway` (`initialize` -> `notifications/initialized` -> `tools/list`, then `resources/list` / `resources/templates/list` / `prompts/list` for servers that advertise them) and exposed inside Monty `code` (`mcp_list()` / `await mcp_call(...)`, plus `mcp_resources()` / `mcp_prompts()` and `await mcp_read(...)` / `await mcp_get_prompt(...)`) as well as `/mcp` and `mcpServerStatus/list` without mutating top-level LLM tool schemas.
+Enabled servers are connected at startup via `ConfiguredMcpGateway`: each connect negotiates the protocol version in `initialize` (`2025-11-25` offered, falling back to `2025-06-18` / `2025-03-26` / `2024-11-05`; a server answering anything else is refused individually), stores the negotiated version, and — for HTTP servers — sends it as the `MCP-Protocol-Version` header on every subsequent frame; then `notifications/initialized` -> `tools/list`, then `resources/list` / `resources/templates/list` / `prompts/list` for servers that advertise them. They are exposed inside Monty `code` (`mcp_list()` / `await mcp_call(...)`, plus `mcp_servers()`, `mcp_resources()` / `mcp_prompts()` and `await mcp_read(...)` / `await mcp_get_prompt(...)`) as well as `/mcp` and `mcpServerStatus/list` without mutating top-level LLM tool schemas.
 
 ### Managing MCP Servers from the CLI (`tekvra mcp`)
 

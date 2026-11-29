@@ -30,7 +30,8 @@ use tekvra_providers::{
 };
 use tekvra_storage::{RolloutLog, RolloutRecord, StateIndex, WorkspaceSnapshotStore, rollout_path};
 use tekvra_tools::{
-    ConfiguredMcpGateway, McpGateway, format_mcp_status, is_sensitive_credential_path,
+    ConfiguredMcpGateway, McpClientCapabilities, McpGateway, format_mcp_status,
+    is_sensitive_credential_path,
 };
 use tekvra_tui::{McpAuthAction, TuiNotice, TuiNoticeSender, TuiRuntimeHooks};
 use uuid::Uuid;
@@ -678,7 +679,17 @@ async fn try_main() -> Result<()> {
         eprintln!("notice: {notice}");
     }
 
-    // 2. Connect configured MCP servers (stdio + HTTP JSON-RPC) from trusted `tekvra.toml`
+    // 2. Connect configured MCP servers (stdio + HTTP JSON-RPC) from trusted `tekvra.toml`.
+    // Only hosts able to answer `elicitation/create` declare the capability: the interactive
+    // TUI and `app-server` always can; headless `resume` / `fork` only with a `--prompt`.
+    let mcp_client_capabilities = match &cli.command {
+        Some(Commands::Exec(_)) | Some(Commands::Review(_)) | Some(Commands::Acp) => {
+            McpClientCapabilities::HEADLESS
+        }
+        Some(Commands::Resume(args)) if args.prompt.is_some() => McpClientCapabilities::HEADLESS,
+        Some(Commands::Fork(args)) if args.prompt.is_some() => McpClientCapabilities::HEADLESS,
+        _ => McpClientCapabilities::INTERACTIVE,
+    };
     let mcp_gateway_opt: Option<Arc<dyn McpGateway>> =
         if resolved.settings.mcp_servers.values().any(|s| s.enabled) {
             let (gw, mcp_report) = ConfiguredMcpGateway::connect_all(
@@ -687,6 +698,7 @@ async fn try_main() -> Result<()> {
                 &resolved.settings.agent,
                 resolved.settings.experimental.mcp_sampling,
                 load_mcp_oauth_store(&resolved),
+                mcp_client_capabilities,
             )
             .await;
             for warn in &mcp_report.warnings {

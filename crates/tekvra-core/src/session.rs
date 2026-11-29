@@ -20,6 +20,7 @@ use tekvra_providers::{
 use tekvra_storage::{
     RolloutHeader, RolloutLog, RolloutRecord, SessionSummary, StateIndex, WorkspaceSnapshotStore,
 };
+use tekvra_tools::elicit_form::{apply_answers, plan_elicitation};
 use tekvra_tools::{
     ApprovalCallback, LspManager, McpElicitationHook, McpGateway, McpProgressHook, McpSamplingHook,
     McpServerHooks, MontyCodeSandbox, NativeToolRegistry, PermissionEvaluator, PtyCompletionNotice,
@@ -425,97 +426,50 @@ impl McpSamplingHook for SessionMcpServerHooks {
     }
 }
 
+impl SessionMcpServerHooks {
+    /// Reports a declined or unsupported elicitation to the user without interrupting the turn.
+    fn warn_elicitation_declined(&self, server: &str, reason: &str) {
+        let _ = self.event_tx.send(SessionEvent::ConfigWarning {
+            summary: format!("MCP `{server}` elicitation declined"),
+            details: Some(reason.to_string()),
+        });
+    }
+}
+
 #[async_trait]
 impl McpElicitationHook for SessionMcpServerHooks {
     async fn elicit(&self, server: &str, params: &Value) -> Result<Value, String> {
-        let decline = || Ok(json!({ "action": "decline" }));
-        let schema = params.get("requestedSchema");
-        // `requestedSchema` is a JSON Schema object: the flat fields live one level down in
-        // `properties` (fall back to the top level only when it is absent).
-        let props = schema
-            .and_then(|s| s.get("properties"))
-            .and_then(Value::as_object)
-            .filter(|p| !p.is_empty())
-            .or_else(|| schema.and_then(Value::as_object).filter(|p| !p.is_empty()));
-        let Some(props) = props else {
-            return decline();
+        let plan = match plan_elicitation(params) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                self.warn_elicitation_declined(server, &reason);
+                return Err(reason);
+            }
         };
 
-        let intro = params
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("The MCP server requests input.");
-        let mut questions: Vec<(String, String)> = Vec::new();
-        for (key, spec) in props {
-            let ty = spec
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("string")
-                .to_string();
-            if !matches!(ty.as_str(), "string" | "number" | "integer" | "boolean") {
-                // Unsupported schema (nested object/array): decline the whole request.
-                return decline();
-            }
-            let mut q = format!("[{key}] ({ty})");
-            if let Some(enum_vals) = spec.get("enum").and_then(Value::as_array) {
-                let opts: Vec<String> = enum_vals
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect();
-                if !opts.is_empty() {
-                    q.push_str(&format!(" one of: {}", opts.join(" | ")));
-                }
-            }
-            if let Some(desc) = spec.get("description").and_then(Value::as_str) {
-                q.push_str(&format!(" — {desc}"));
-            }
-            questions.push((key.clone(), q));
-        }
+        // One question per declared property, in server order.
+        let questions: Vec<String> = plan.fields.iter().map(|f| f.question.clone()).collect();
+        let answers = self.questions.ask_questions(questions).await;
+        // Align by index; a missing or dismissed answer is an empty string, which
+        // `apply_answers` resolves to the default, omission, or a decline.
+        let answers: Vec<String> = (0..plan.fields.len())
+            .map(|i| answers.get(i).map(|(_, a)| a.clone()).unwrap_or_default())
+            .collect();
 
-        let mut prompt_lines = vec![format!("MCP server `{server}`: {intro}")];
-        for (_, q) in &questions {
-            prompt_lines.push(q.clone());
-        }
-        let answers = self
-            .questions
-            .ask_questions(questions.into_iter().map(|(_, q)| q).collect())
-            .await;
-        // Empty resolution (headless / dismissed) is an explicit decline.
-        if answers.iter().all(|(_, a)| a.trim().is_empty()) {
-            return decline();
-        }
-
-        let mut content = serde_json::Map::new();
-        for ((key, _), (prompt, answer)) in props.iter().zip(answers) {
-            let _ = prompt;
-            let trimmed = answer.trim();
-            if trimmed.is_empty() {
-                continue;
+        match apply_answers(&plan, &answers) {
+            Ok(content) => Ok(json!({ "action": "accept", "content": content })),
+            Err(reason) => {
+                self.warn_elicitation_declined(server, &reason);
+                Err(reason)
             }
-            let ty = props
-                .get(key.as_str())
-                .and_then(|s| s.get("type"))
-                .and_then(Value::as_str)
-                .unwrap_or("string");
-            let value = match ty {
-                "number" | "integer" => match trimmed.parse::<f64>() {
-                    Ok(n) => json!(n),
-                    Err(_) => return Ok(json!({ "action": "decline" })),
-                },
-                "boolean" => match trimmed.to_ascii_lowercase().as_str() {
-                    "true" | "yes" | "y" | "1" => json!(true),
-                    "false" | "no" | "n" | "0" => json!(false),
-                    _ => return Ok(json!({ "action": "decline" })),
-                },
-                _ => Value::String(answer.clone()),
-            };
-            content.insert(key.clone(), value);
         }
-        if content.is_empty() {
-            return decline();
-        }
-        Ok(json!({ "action": "accept", "content": content }))
+    }
+
+    async fn notify(&self, server: &str, notice: &str) {
+        let _ = self.event_tx.send(SessionEvent::ConfigWarning {
+            summary: format!("MCP `{server}` requests URL elicitation (unsupported)"),
+            details: Some(notice.to_string()),
+        });
     }
 }
 

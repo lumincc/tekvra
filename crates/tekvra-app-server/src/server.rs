@@ -1235,14 +1235,20 @@ impl JsonRpcConnection {
         for name in server_names {
             let mut tools_map = serde_json::Map::new();
             for desc in live_tools.iter().filter(|d| d.server == name) {
-                tools_map.insert(
-                    desc.tool.clone(),
-                    json!({
-                        "name": desc.tool,
-                        "description": desc.description,
-                        "inputSchema": desc.input_schema,
-                    }),
-                );
+                let mut tool_json = serde_json::Map::new();
+                tool_json.insert("name".into(), json!(desc.tool));
+                tool_json.insert("description".into(), json!(desc.description));
+                tool_json.insert("inputSchema".into(), desc.input_schema.clone());
+                if let Some(title) = &desc.title {
+                    tool_json.insert("title".into(), json!(title));
+                }
+                if let Some(annotations) = &desc.annotations {
+                    tool_json.insert("annotations".into(), annotations.clone());
+                }
+                if let Some(output_schema) = &desc.output_schema {
+                    tool_json.insert("outputSchema".into(), output_schema.clone());
+                }
+                tools_map.insert(desc.tool.clone(), Value::Object(tool_json));
             }
             // Arrays of the Codex `Resource` / `ResourceTemplate` shapes (sorted by the
             // gateway), plus the additive `prompts` array of the same kind.

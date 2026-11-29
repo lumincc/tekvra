@@ -18,8 +18,8 @@ use tekvra_config::{
 use tekvra_protocol::InputImage;
 use tekvra_storage::{StateIndex, UsageGroupBy, UsageRow};
 use tekvra_tools::{
-    ConfiguredMcpGateway, LoginOptions, McpGateway, McpOAuthStore, mcp_catalog_lines,
-    mcp_oauth::login, sign_in_required,
+    ConfiguredMcpGateway, LoginOptions, McpClientCapabilities, McpGateway, McpOAuthStore,
+    mcp_catalog_lines, mcp_oauth::login, sign_in_required,
 };
 
 /// Maximum accepted image attachment size per file (10 MiB).
@@ -770,6 +770,7 @@ async fn mcp_test(resolved: &ResolvedConfig, name: &str) -> Result<()> {
         &resolved.settings.agent,
         resolved.settings.experimental.mcp_sampling,
         load_mcp_oauth_store(resolved),
+        McpClientCapabilities::HEADLESS,
     )
     .await;
     for warn in &report.warnings {
@@ -791,6 +792,12 @@ async fn mcp_test(resolved: &ResolvedConfig, name: &str) -> Result<()> {
     for (server, line) in mcp_catalog_lines(gw.as_ref()) {
         if server == name {
             println!("  {line}");
+        }
+    }
+    for info in gw.server_infos().into_iter().filter(|i| i.server == name) {
+        println!("  protocol {}", info.protocol_version);
+        if let Some(instructions) = info.instructions.as_deref().filter(|t| !t.is_empty()) {
+            println!("  instructions: {instructions}");
         }
     }
     Ok(())

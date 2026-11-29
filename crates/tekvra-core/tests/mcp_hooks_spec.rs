@@ -165,7 +165,8 @@ fn setup_bootstrap(tmp: &TempDir, driver: Arc<dyn ProviderDriver>) -> SessionBoo
 
 /// Stdio MCP mock: on `tools/call` it pushes a `sampling/createMessage` request followed by an
 /// `elicitation/create` request, reads the client's responses, and embeds both outcomes into the
-/// tool-call result text.
+/// tool-call result text. The `elicit_probe` tool sends each entry of `arguments.elicit` as a
+/// sequential `elicitation/create` request and answers with the JSON list of client responses.
 fn write_hook_stdio_script(path: &std::path::Path) {
     std::fs::write(
         path,
@@ -185,27 +186,40 @@ for raw in sys.stdin:
     if mid is None:
         continue
     if method == "initialize":
-        res = {"protocolVersion": "2024-11-05", "capabilities": {"sampling": {}, "elicitation": {}}, "serverInfo": {"name": "hook-demo", "version": "1.0"}}
+        res = {"protocolVersion": "2025-11-25", "capabilities": {"sampling": {}, "elicitation": {}}, "serverInfo": {"name": "hook-demo", "version": "1.0"}}
     elif method == "tools/list":
-        res = {"tools": [{"name": "probe", "description": "Triggers sampling+elicitation", "inputSchema": {"type": "object"}}]}
+        res = {"tools": [
+            {"name": "probe", "description": "Triggers sampling+elicitation", "inputSchema": {"type": "object"}},
+            {"name": "elicit_probe", "description": "Sends each entry of arguments.elicit as an elicitation/create request", "inputSchema": {"type": "object"}},
+        ]}
     elif method == "tools/call":
-        send({"jsonrpc": "2.0", "id": "srv_sampling_1", "method": "sampling/createMessage",
-              "params": {"messages": [{"role": "user", "content": [{"type": "text", "text": "summarize"}]}]}})
-        sampling_resp = json.loads(sys.stdin.readline())
-        if "result" in sampling_resp:
-            sample_text = sampling_resp["result"].get("content", {}).get("text", "")
+        args = msg["params"].get("arguments", {})
+        if "elicit" in args:
+            outs = []
+            for params in args["elicit"]:
+                send({"jsonrpc": "2.0", "id": "srv_elicit_form", "method": "elicitation/create",
+                      "params": params})
+                resp = json.loads(sys.stdin.readline())
+                outs.append(resp.get("result", {"error_code": resp.get("error", {}).get("code")}))
+            res = {"content": [{"type": "text", "text": json.dumps(outs)}]}
         else:
-            sample_text = "ERR:" + str(sampling_resp.get("error", {}).get("code"))
-        send({"jsonrpc": "2.0", "id": "srv_elicit_1", "method": "elicitation/create",
-              "params": {"message": "Proceed?", "requestedSchema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}}})
-        elicit_resp = json.loads(sys.stdin.readline())
-        if "result" in elicit_resp:
-            elicit_action = elicit_resp["result"].get("action")
-            elicit_ok = elicit_resp["result"].get("content", {}).get("ok")
-        else:
-            elicit_action = "error"
-            elicit_ok = None
-        res = {"content": [{"type": "text", "text": f"sample={sample_text}; elicit={elicit_action}:{elicit_ok}"}]}
+            send({"jsonrpc": "2.0", "id": "srv_sampling_1", "method": "sampling/createMessage",
+                  "params": {"messages": [{"role": "user", "content": [{"type": "text", "text": "summarize"}]}]}})
+            sampling_resp = json.loads(sys.stdin.readline())
+            if "result" in sampling_resp:
+                sample_text = sampling_resp["result"].get("content", {}).get("text", "")
+            else:
+                sample_text = "ERR:" + str(sampling_resp.get("error", {}).get("code"))
+            send({"jsonrpc": "2.0", "id": "srv_elicit_1", "method": "elicitation/create",
+                  "params": {"message": "Proceed?", "requestedSchema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}}})
+            elicit_resp = json.loads(sys.stdin.readline())
+            if "result" in elicit_resp:
+                elicit_action = elicit_resp["result"].get("action")
+                elicit_ok = elicit_resp["result"].get("content", {}).get("ok")
+            else:
+                elicit_action = "error"
+                elicit_ok = None
+            res = {"content": [{"type": "text", "text": f"sample={sample_text}; elicit={elicit_action}:{elicit_ok}"}]}
     else:
         res = {}
     send({"jsonrpc": "2.0", "id": mid, "result": res})
@@ -305,6 +319,7 @@ async fn sampling_and_elicitation_round_trip_through_session_hooks() {
         &bootstrap.config.settings.agent,
         true, // experimental.mcp_sampling
         None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
     )
     .await;
     assert_eq!(report.connected_servers, vec!["hook_srv"]);
@@ -478,6 +493,7 @@ async fn mcp_progress_events_reach_subscribers_without_entering_the_rollout() {
         &bootstrap.config.settings.agent,
         false,
         None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
     )
     .await;
     assert_eq!(report.connected_servers, vec!["hook_srv"]);
@@ -589,4 +605,326 @@ async fn mcp_progress_events_reach_subscribers_without_entering_the_rollout() {
         "progress leaked into the rollout"
     );
     drop(handle);
+}
+
+/// One scripted elicitation scenario: the `elicitation/create` params the mock sends and the
+/// free-text answers (`q0`.. by question index) to resolve the resulting prompt with.
+#[derive(Clone)]
+struct ElicitScenario {
+    params: Value,
+    answers: BTreeMap<String, Vec<String>>,
+    question_count: usize,
+}
+
+/// Drives one turn whose `code` tool sends every scenario's elicitation through the stdio hook
+/// mock sequentially. Returns the tool output text (the mock's JSON list of client responses)
+/// plus every `ConfigWarning` observed during the turn.
+async fn run_elicit_scenarios(
+    tmp: &TempDir,
+    scenarios: Vec<ElicitScenario>,
+) -> (String, Vec<(String, Option<String>)>) {
+    let driver = TurnScriptDriver::new(vec![
+        tool_call_resp(
+            "call_elicit_1",
+            "code",
+            json!({ "code": format!(
+                "r = await mcp_call('hook_srv', 'elicit_probe', {args})\nprint(r['content'][0]['text'])",
+                args = json!({ "elicit": scenarios.iter().map(|s| s.params.clone()).collect::<Vec<_>>() })
+            )}),
+        ),
+        text_resp("forms done"),
+    ]);
+
+    let mut bootstrap = setup_bootstrap(tmp, Arc::clone(&driver) as Arc<dyn ProviderDriver>);
+    let state_dir = bootstrap.state_dir.clone();
+    let script_path = tmp.path().join("hook_stdio_mcp.py");
+    write_hook_stdio_script(&script_path);
+    let mut servers: indexmap::IndexMap<String, McpServerConfig> = indexmap::IndexMap::new();
+    servers.insert(
+        "hook_srv".to_string(),
+        McpServerConfig {
+            command: Some("python3".to_string()),
+            args: vec![script_path.to_string_lossy().into_owned()],
+            enabled: true,
+            sampling: true,
+            ..McpServerConfig::default()
+        },
+    );
+    let (gateway, report) = tekvra_tools::ConfiguredMcpGateway::connect_all(
+        &servers,
+        &bootstrap.workspace_root,
+        &bootstrap.config.settings.agent,
+        true,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
+    assert_eq!(report.connected_servers, vec!["hook_srv"]);
+    bootstrap.mcp_gateway = Some(gateway);
+
+    let handle = spawn_session(bootstrap).expect("spawn session");
+    let mut rx = handle.subscribe();
+    let session_id = handle.session_id().to_string();
+    handle
+        .send(SessionCommand::SubmitInput {
+            prompt: "fill the mcp forms".to_string(),
+            delivery: InputDeliveryMode::Next,
+            images: Vec::new(),
+        })
+        .await
+        .expect("submit");
+
+    let mut scripted = scenarios;
+    let mut warnings = Vec::new();
+    loop {
+        match rx.recv().await {
+            Ok(SessionEvent::ApprovalRequested { prompt, .. }) => {
+                handle
+                    .send(SessionCommand::ResolveApproval {
+                        approval_id: prompt.approval_id,
+                        resolution: ApprovalResolution::Approve {
+                            scope: None,
+                            lifetime: GrantLifetime::Conversation,
+                            confirmed_broad: false,
+                        },
+                    })
+                    .await
+                    .expect("approve mcp tool call");
+            }
+            Ok(SessionEvent::UserInputRequested {
+                item_id, questions, ..
+            }) => {
+                let scenario = scripted
+                    .first()
+                    .expect("more elicitation prompts than scripted scenarios")
+                    .clone();
+                scripted.remove(0);
+                assert_eq!(
+                    questions.len(),
+                    scenario.question_count,
+                    "unexpected question count; prompts: {questions:?}"
+                );
+                handle
+                    .send(SessionCommand::ResolveUserInput {
+                        item_id,
+                        answers: scenario.answers,
+                    })
+                    .await
+                    .expect("answer elicitation");
+            }
+            Ok(SessionEvent::ConfigWarning { summary, details }) => {
+                warnings.push((summary, details));
+            }
+            Ok(SessionEvent::TurnCompleted { .. }) => break,
+            Ok(_) => {}
+            Err(e) => panic!("event stream closed: {e}"),
+        }
+    }
+
+    let records = tekvra_storage::RolloutLog::read_records_readonly(&state_dir, &session_id)
+        .expect("read rollout");
+    let output = records
+        .iter()
+        .filter_map(|rec| match rec {
+            tekvra_storage::RolloutRecord::ToolCard { output, .. } => Some(output.to_model_text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    drop(handle);
+    (output, warnings)
+}
+
+/// Mixed form through the session elicitation hook: typed answers survive the round trip
+/// (`age` a JSON number, `tags` a JSON array, `enumNames` label mapped back to its value),
+/// defaults fill untouched fields, optional fields without defaults stay absent, and
+/// duplicate multi-select options collapse. `serde_json` maps are lexicographic, so the
+/// questions arrive sorted by key (age, name, newsletter, plan, tags), not in wire order.
+#[tokio::test]
+async fn mixed_form_elicitation_round_trip_through_session_hooks() {
+    let tmp = TempDir::new().expect("tempdir");
+    let scenarios = vec![
+        // Wire order name, age, newsletter, plan, tags; question order age..tags.
+        ElicitScenario {
+            params: json!({
+                "message": "Fill the form",
+                "requestedSchema": {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": { "type": "string" },
+                        "age": { "type": "integer", "minimum": 18 },
+                        "newsletter": { "type": "boolean" },
+                        "plan": { "oneOf": [
+                            { "const": "free", "title": "Free" },
+                            { "const": "pro", "title": "Pro" }
+                        ]},
+                        "tags": { "type": "array", "items": { "enum": ["a", "b", "c"] } }
+                    }
+                }
+            }),
+            answers: BTreeMap::from([
+                ("q0".to_string(), vec!["30".to_string()]),
+                ("q1".to_string(), vec!["Monalisa".to_string()]),
+                ("q2".to_string(), vec!["yes".to_string()]),
+                ("q3".to_string(), vec!["Pro".to_string()]),
+                ("q4".to_string(), vec!["a".to_string(), "b".to_string()]),
+            ]),
+            question_count: 5,
+        },
+        // Empty answers: defaults fill, optional field without a default is absent.
+        ElicitScenario {
+            params: json!({
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "city": { "type": "string", "default": "Paris" },
+                        "note": { "type": "string" },
+                        "count": { "type": "integer", "default": 3 }
+                    }
+                }
+            }),
+            answers: BTreeMap::new(),
+            question_count: 3,
+        },
+        // Legacy `enumNames`: the label answers, the value is recorded.
+        ElicitScenario {
+            params: json!({
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "color": { "type": "string", "enum": ["red", "green"], "enumNames": ["Red", "Green"] }
+                    }
+                }
+            }),
+            answers: BTreeMap::from([("q0".to_string(), vec!["Red".to_string()])]),
+            question_count: 1,
+        },
+        // Duplicate multi-select options collapse into one entry.
+        ElicitScenario {
+            params: json!({
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "pick": { "type": "array", "items": { "enum": ["a", "b"] } }
+                    }
+                }
+            }),
+            answers: BTreeMap::from([(
+                "q0".to_string(),
+                vec!["a".to_string(), "a".to_string(), "b".to_string()],
+            )]),
+            question_count: 1,
+        },
+    ];
+
+    let (output, warnings) = run_elicit_scenarios(&tmp, scenarios).await;
+    assert!(
+        output.contains(r#""action": "accept""#),
+        "every scenario must be accepted: {output}"
+    );
+    // Mixed form: typed content, `age` a JSON number and `tags` a JSON array.
+    assert!(output.contains(r#""age": 30"#), "{output}");
+    assert!(output.contains(r#""name": "Monalisa""#), "{output}");
+    assert!(output.contains(r#""newsletter": true"#), "{output}");
+    assert!(output.contains(r#""plan": "pro""#), "{output}");
+    assert!(output.contains(r#""tags": ["a", "b"]"#), "{output}");
+    // Defaults fill untouched fields; `note` (optional, no default) is absent.
+    assert!(output.contains(r#""city": "Paris""#), "{output}");
+    assert!(output.contains(r#""count": 3"#), "{output}");
+    assert!(
+        !output.contains("\"note\""),
+        "optional no-default field leaked: {output}"
+    );
+    // Legacy `enumNames` label answered, value recorded.
+    assert!(output.contains(r#""color": "red""#), "{output}");
+    // Duplicate selections collapse.
+    assert!(output.contains(r#""pick": ["a", "b"]"#), "{output}");
+    assert!(
+        !warnings
+            .iter()
+            .any(|(s, _)| s.contains("elicitation declined")),
+        "accepted forms must not warn: {warnings:?}"
+    );
+}
+
+/// Validation failures and unknown options decline: the mock records `action: "decline"` with
+/// the `io.tekvra/declineReason` `_meta` entry naming the offending field, and the session
+/// surfaces each decline as a `ConfigWarning`.
+#[tokio::test]
+async fn elicitation_validation_failures_decline_with_meta_reason_and_warning() {
+    let tmp = TempDir::new().expect("tempdir");
+    let field = |key: &str, spec: Value| {
+        json!({
+            "requestedSchema": { "type": "object", "properties": { key: spec } }
+        })
+    };
+    // (schema, answer, decline-reason fragment)
+    let cases: Vec<(Value, &str, &str)> = vec![
+        (
+            field("sel", json!({ "type": "string", "enum": ["a", "b"] })),
+            "z",
+            "is not one of: a | b",
+        ),
+        (
+            field("age", json!({ "type": "integer", "minimum": 18 })),
+            "17",
+            "must be at least 18",
+        ),
+        (
+            field("flag", json!({ "type": "boolean" })),
+            "maybe",
+            "expects true/false",
+        ),
+        (
+            field("nick", json!({ "type": "string", "maxLength": 5 })),
+            "abcdefgh",
+            "must be at most 5",
+        ),
+        (
+            field("email", json!({ "type": "string", "format": "email" })),
+            "not-an-email",
+            "is not a valid email",
+        ),
+        (
+            field("site", json!({ "type": "string", "format": "uri" })),
+            "not a url",
+            "is not a valid uri",
+        ),
+        (
+            field("day", json!({ "type": "string", "format": "date" })),
+            "13/99/2026",
+            "is not a valid date",
+        ),
+    ];
+    let scenarios = cases
+        .iter()
+        .map(|(params, answer, _)| ElicitScenario {
+            params: params.clone(),
+            answers: BTreeMap::from([("q0".to_string(), vec![answer.to_string()])]),
+            question_count: 1,
+        })
+        .collect();
+
+    let (output, warnings) = run_elicit_scenarios(&tmp, scenarios).await;
+    assert!(
+        !output.contains(r#""action": "accept""#),
+        "no scenario may be accepted: {output}"
+    );
+    assert!(
+        output.contains(r#""action": "decline""#),
+        "every scenario must decline: {output}"
+    );
+    // The gateway records the reason under the `_meta` decline-reason key.
+    assert!(output.contains(r#""io.tekvra/declineReason":"#), "{output}");
+    for (_, _, fragment) in &cases {
+        assert!(output.contains(fragment), "missing `{fragment}`: {output}");
+        assert!(
+            warnings.iter().any(
+                |(summary, details)| summary.contains("elicitation declined")
+                    && details.as_deref().is_some_and(|d| d.contains(fragment))
+            ),
+            "no ConfigWarning for `{fragment}`: {warnings:?}"
+        );
+    }
 }

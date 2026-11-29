@@ -305,6 +305,7 @@ pub async fn connect(
         &AgentSettings::default(),
         true,
         None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
     )
     .await;
     if !report

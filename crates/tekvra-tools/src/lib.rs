@@ -2,6 +2,7 @@
 //! RTK-inspired output filtering, tree-sitter Bash AST permission decomposition,
 //! SSRF-safe `webfetch`, and isolated Monty Python `code` + MCP gateway.
 
+pub mod elicit_form;
 pub mod fs_tools;
 pub mod lsp_client;
 pub mod mcp_client;
@@ -26,7 +27,11 @@ pub use fs_tools::{
     file_read, file_write, is_sensitive_credential_path, view_image,
 };
 pub use lsp_client::{LspDiagnostic, LspManager};
-pub use mcp_client::{ConfiguredMcpGateway, McpLogout, McpReconnect, McpStartupReport};
+pub use mcp_client::{
+    ConfiguredMcpGateway, MCP_SERVER_INSTRUCTIONS_MAX_CHARS, McpClientCapabilities, McpLogout,
+    McpReconnect, McpServerInfo, McpStartupReport, NegotiatedProtocolVersion, ServerCapabilities,
+    ServerHandshake,
+};
 pub use mcp_oauth::{
     AuthorizationUrlSink, LoginOptions, McpAuthStatus, McpOAuthError, McpOAuthStore,
     OAuthCredential, RegisteredClient, StoredMcpOAuth, canonical_server_uri, login, login_command,
