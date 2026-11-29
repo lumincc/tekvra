@@ -180,7 +180,8 @@ spend_limit_window = "session"        # "session" (default) or "day"
 
 Presence of `[telemetry.otlp]` in the global `tekvra.toml` enables periodic OTLP/HTTP JSON export of
 the spend ledger; a project-level `[telemetry]` table is ignored with a `project_telemetry_ignored`
-notice so a repository can never redirect usage data. See
+notice so a repository can never redirect usage data. Only session-bearing hosts export (the TUI,
+`exec`, `review`); `app-server` and `acp` do not. See
 [usage-and-cost.md](usage-and-cost.md#otlp-metrics-export-telemetryotlp) for the request shape.
 
 ```toml

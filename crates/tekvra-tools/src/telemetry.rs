@@ -13,9 +13,6 @@ use serde_json::{Value, json};
 use tekvra_config::{OtlpConfig, TelemetrySettings};
 use tekvra_storage::{StateIndex, UsageGroupBy, UsageRow};
 
-/// Delay before the first export so short `tekvra exec` runs still export once.
-pub const STARTUP_DELAY: Duration = Duration::from_secs(5);
-
 /// OTLP `AggregationTemporality::CUMULATIVE`.
 const TEMPORALITY_CUMULATIVE: u8 = 2;
 
@@ -189,7 +186,7 @@ pub fn spawn_from_config(
             let index = Arc::clone(index);
             let interval = Duration::from_secs(config.interval_secs);
             Some(OtlpTask {
-                handle: tokio::spawn(run_exports(exporter, index, STARTUP_DELAY, interval)),
+                handle: tokio::spawn(run_exports(exporter, index, interval)),
             })
         }
         Err(message) => {
@@ -199,16 +196,14 @@ pub fn spawn_from_config(
     }
 }
 
-/// Exports after `startup_delay`, then every `interval`; logs each distinct failure message once
-/// per streak and never returns on failure.
+/// Exports immediately, then every `interval`; logs each distinct failure message once per
+/// streak and never returns on failure.
 pub async fn run_exports(
     exporter: OtlpExporter,
     index: Arc<Mutex<StateIndex>>,
-    startup_delay: Duration,
     interval: Duration,
 ) {
     let mut seen = HashSet::new();
-    tokio::time::sleep(startup_delay).await;
     loop {
         match exporter.export_once(&index).await {
             Ok(_) => seen.clear(),

@@ -417,6 +417,17 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Session-bearing CLI hosts export usage metrics; the `app-server` and `acp` protocol hosts
+/// never do.
+fn exports_usage_metrics(command: Option<&Commands>) -> bool {
+    matches!(
+        command,
+        None | Some(
+            Commands::Exec(_) | Commands::Resume(_) | Commands::Fork(_) | Commands::Review(_)
+        )
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 async fn try_main() -> Result<()> {
     let cli = Cli::parse();
@@ -698,12 +709,17 @@ async fn try_main() -> Result<()> {
     let account_pool = build_account_pool(&resolved, &registry, cli.account.as_deref()).await?;
     let driver: Arc<dyn ProviderDriver> = Arc::new(HttpProviderDriver::new(account_pool));
     let state_index = Arc::new(Mutex::new(StateIndex::open(&resolved.paths.state_dir)?));
-    // Opt-in usage-metrics export; `None` (and no task) when `[telemetry.otlp]` is unset.
-    let _otlp_task = tekvra_tools::telemetry::spawn_from_config(
-        &resolved.settings.telemetry,
-        &resolved.paths.state_dir,
-        &state_index,
-    );
+    // Opt-in usage-metrics export for session-bearing hosts only: `None` (and no task) when
+    // `[telemetry.otlp]` is unset or invalid, or the host is `app-server`/`acp`.
+    let _otlp_task = exports_usage_metrics(cli.command.as_ref())
+        .then(|| {
+            tekvra_tools::telemetry::spawn_from_config(
+                &resolved.settings.telemetry,
+                &resolved.paths.state_dir,
+                &state_index,
+            )
+        })
+        .flatten();
     let snapshots = WorkspaceSnapshotStore::new(&resolved.paths.state_dir);
 
     let plugin_exec_opt: Option<Arc<dyn PluginToolExecutor>> = plugin_host

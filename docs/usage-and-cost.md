@@ -30,7 +30,7 @@ until configured:
 ```toml
 [telemetry.otlp]
 endpoint = "https://otel.example:4318/v1/metrics"   # presence enables the export
-interval_secs = 300        # export cadence after a 5 s startup delay (default 300)
+interval_secs = 300        # first export at session start, then every interval (default 300)
 timeout_secs = 10          # per-request budget (default 10)
 headers = { "x-tenant" = "acme" }                   # extra HTTP headers (optional)
 auth_token_env_var = "OTLP_TOKEN"                   # Authorization: Bearer <env value> (optional)
@@ -46,6 +46,8 @@ auth_token_env_var = "OTLP_TOKEN"                   # Authorization: Bearer <env
 - Nothing is sent for an empty ledger; redirects are not followed; failures (transport or non-2xx)
   are logged once per distinct message and never affect the session; an invalid `[telemetry.otlp]`
   disables the export with a warning instead of failing startup.
+- Runs in session-bearing hosts only: the TUI (`resume`/`fork` included), `exec`, and `review`.
+  The `app-server` and `acp` protocol hosts never export.
 - `tekvra usage --json` rows include `turns` (ledger rows per group) alongside the token/cost totals.
 
 ## `tekvra memory` — project memory panel
