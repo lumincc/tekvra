@@ -465,6 +465,38 @@ while True:
         else:
             result = {"changes": changes}
         send({"jsonrpc": "2.0", "id": mid, "result": result})
+    elif m == "workspace/symbol":
+        p = msg["params"]
+        log("workspaceSymbol query=" + p["query"] + " doc=" + str("textDocument" in p))
+        send({"jsonrpc": "2.0", "id": mid, "result": [
+            {"name": "sample", "kind": 12, "containerName": "crate::a",
+             "location": {"uri": ws_uri + "/broken.rs",
+                          "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}}}},
+            {"name": "Sample", "kind": 23,
+             "location": {"uri": "file:///usr/lib/rust/stdlib.rs",
+                          "range": {"start": {"line": 41, "character": 2}, "end": {"line": 41, "character": 8}}}}]})
+    elif m == "textDocument/prepareCallHierarchy":
+        pos = msg["params"]["position"]
+        log("prepareCallHierarchy pos=" + json.dumps(pos, sort_keys=False))
+        item = {"name": "sample", "kind": 12, "uri": msg["params"]["textDocument"]["uri"],
+                "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}},
+                "detail": "fn sample()"}
+        send({"jsonrpc": "2.0", "id": mid, "result": [] if pos["line"] == 0 else [item]})
+    elif m in ("callHierarchy/incomingCalls", "callHierarchy/outgoingCalls"):
+        side = "from" if m.endswith("incomingCalls") else "to"
+        log(m + " item=" + msg["params"]["item"]["name"] + " keys=" + ",".join(sorted(msg["params"].keys())))
+        send({"jsonrpc": "2.0", "id": mid, "result": [
+            {side: {"name": "host", "kind": 12, "uri": ws_uri + "/src/other.rs",
+                    "range": {"start": {"line": 9, "character": 3}, "end": {"line": 9, "character": 7}}},
+             "fromRanges": [{"start": {"line": 10, "character": 4}, "end": {"line": 10, "character": 10}}]},
+            {side: {"name": "std::fmt::Display", "kind": 23, "uri": "file:///usr/lib/rust/stdlib.rs",
+                    "range": {"start": {"line": 41, "character": 2}, "end": {"line": 41, "character": 8}}}}]})
+    elif m == "completionItem/resolve":
+        item = msg["params"]
+        log("resolve item=" + item["label"])
+        item["documentation"] = {"kind": "markdown", "value": "Line one\nLine two"}
+        item["detail"] = "resolved detail"
+        send({"jsonrpc": "2.0", "id": mid, "result": item})
 "#,
     )
     .expect("write mock feature server");
@@ -1177,4 +1209,167 @@ async fn lsp_apply_refuses_before_writing_when_unauthorized_or_unsafe() {
         "{err}"
     );
     assert_eq!(read(&ws.join("broken.rs")), before);
+}
+
+#[tokio::test]
+async fn lsp_request_answers_workspace_symbols_call_hierarchy_and_resolved_completions() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(ws.join(".git")).expect("mkdir ws/.git");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+    std::fs::write(ws.join("broken.rs"), "fn a() {\n    sample();\n}\n").expect("write file");
+    let ws_canon = std::fs::canonicalize(&ws).expect("canonicalize ws");
+    let log = ws.join("lsp_workspace_log");
+    let config = feature_config(&write_feature_server(&tmp), &log, &ws_canon);
+    let ctx = make_ctx(
+        ws.clone(),
+        state,
+        PermissionMode::Build,
+        Vec::new(),
+        Some(LspManager::new(
+            [("mock".to_string(), config)].into_iter().collect(),
+            ws_canon.clone(),
+        )),
+    );
+    let reg = NativeToolRegistry::new();
+    let native = |path: &str| path.replace('/', std::path::MAIN_SEPARATOR_STR);
+
+    // `workspaceSymbol`: the query is forwarded without a `textDocument`; locations are
+    // workspace-relative inside the workspace, absolute outside, and 1-based.
+    let symbols = request_text(
+        &reg,
+        &ctx,
+        "lspw_1",
+        json!({ "action": "workspaceSymbol", "path": "broken.rs", "query": "sample" }),
+    )
+    .await
+    .expect("workspaceSymbol");
+    assert_eq!(
+        symbols,
+        format!(
+            "sample — Function — crate::a — {}\nSample — Struct — {}",
+            native("broken.rs:2:5"),
+            native("/usr/lib/rust/stdlib.rs:42:3")
+        )
+    );
+    assert!(
+        logged(&log).contains(&"workspaceSymbol query=sample doc=False".to_string()),
+        "{:?}",
+        logged(&log)
+    );
+
+    // `callHierarchy`: `prepareCallHierarchy` at the 0-based position, then the direction
+    // request carrying only the prepared item.
+    let incoming = request_text(
+        &reg,
+        &ctx,
+        "lspw_2",
+        json!({ "action": "callHierarchy", "path": "broken.rs", "line": 2, "column": 5, "direction": "incoming" }),
+    )
+    .await
+    .expect("incoming calls");
+    assert_eq!(
+        incoming,
+        format!(
+            "host — Function — {}\nstd::fmt::Display — Struct — {}",
+            native("src/other.rs:10:4"),
+            native("/usr/lib/rust/stdlib.rs:42:3")
+        )
+    );
+    let outgoing = request_text(
+        &reg,
+        &ctx,
+        "lspw_3",
+        json!({ "action": "callHierarchy", "path": "broken.rs", "line": 2, "column": 5, "direction": "outgoing" }),
+    )
+    .await
+    .expect("outgoing calls");
+    assert_eq!(outgoing, incoming);
+    let lines = logged(&log);
+    let hierarchy: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.starts_with("prepareCallHierarchy") || l.starts_with("callHierarchy/"))
+        .collect();
+    assert_eq!(
+        hierarchy,
+        [
+            r#"prepareCallHierarchy pos={"character": 4, "line": 1}"#,
+            "callHierarchy/incomingCalls item=sample keys=item",
+            r#"prepareCallHierarchy pos={"character": 4, "line": 1}"#,
+            "callHierarchy/outgoingCalls item=sample keys=item",
+        ]
+    );
+
+    // `resolveCompletion`: re-runs `completion`, resolves the third item, shows its documentation.
+    let resolved = request_text(
+        &reg,
+        &ctx,
+        "lspw_4",
+        json!({ "action": "resolveCompletion", "path": "broken.rs", "line": 2, "column": 5, "index": 2 }),
+    )
+    .await
+    .expect("resolveCompletion");
+    assert_eq!(
+        resolved,
+        "item2 — Function — resolved detail\n\nLine one\nLine two"
+    );
+    assert!(
+        logged(&log).contains(&"resolve item=item2".to_string()),
+        "{:?}",
+        logged(&log)
+    );
+
+    // Bounded errors: an empty prepare, bad direction, out-of-range or missing index, missing query.
+    let err = |call_id: &str, args: serde_json::Value| {
+        let call_id = call_id.to_string();
+        let reg = &reg;
+        let ctx = &ctx;
+        async move {
+            request_text(reg, ctx, &call_id, args)
+                .await
+                .expect_err(call_id.as_str())
+                .to_string()
+        }
+    };
+    assert!(
+        err(
+            "lspw_5",
+            json!({ "action": "callHierarchy", "path": "broken.rs", "line": 1, "column": 1, "direction": "incoming" })
+        )
+        .await
+        .contains("no call hierarchy item at `broken.rs:1:1`")
+    );
+    assert!(
+        err(
+            "lspw_6",
+            json!({ "action": "callHierarchy", "path": "broken.rs", "line": 2, "column": 5 })
+        )
+        .await
+        .contains("`direction` must be `incoming` or `outgoing`")
+    );
+    assert!(
+        err(
+            "lspw_7",
+            json!({ "action": "resolveCompletion", "path": "broken.rs", "line": 2, "column": 5, "index": 60 })
+        )
+        .await
+        .contains("`completion` returned 60 items; `index` 60 is out of range")
+    );
+    assert!(
+        err(
+            "lspw_8",
+            json!({ "action": "resolveCompletion", "path": "broken.rs", "line": 2, "column": 5 })
+        )
+        .await
+        .contains("`index` must be")
+    );
+    assert!(
+        err(
+            "lspw_9",
+            json!({ "action": "workspaceSymbol", "path": "broken.rs" })
+        )
+        .await
+        .contains("`query` must be a non-empty string")
+    );
 }
