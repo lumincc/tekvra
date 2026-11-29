@@ -320,11 +320,22 @@ impl LspManager {
                 "capabilities": {},
             }
         });
-        write_frame(stdin, &msg, "initialize").await?;
-        if !matches!(
-            tokio::time::timeout(INITIALIZE_TIMEOUT, rx).await.ok(),
-            Some(Ok(_))
-        ) {
+        // A server that exits before reading `initialize` fails the write (broken pipe);
+        // one that reads it and dies without replying only fails the reply. Both are the
+        // same bounded startup failure, with the write error kept as detail.
+        let reply = match write_frame(stdin, &msg, "initialize").await {
+            Ok(()) => tokio::time::timeout(INITIALIZE_TIMEOUT, rx).await.ok(),
+            Err(e) => {
+                let text = e.to_string();
+                let detail = text.strip_prefix("`lsp_diagnostics`: ").unwrap_or(&text);
+                return Err(ToolsError::CodeSandbox {
+                    message: format!(
+                        "`lsp_diagnostics`: initialize failed or timed out ({detail})"
+                    ),
+                });
+            }
+        };
+        if !matches!(reply, Some(Ok(_))) {
             return Err(ToolsError::CodeSandbox {
                 message: "`lsp_diagnostics`: initialize failed or timed out".to_string(),
             });
