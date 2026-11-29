@@ -255,6 +255,70 @@ lua_plugins = true
     );
 }
 
+/// `[telemetry]` is global-only: a project table is ignored with a notice, the global table is
+/// parsed with defaults, and nothing is configured by default.
+#[test]
+fn telemetry_is_global_only_with_defaults() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = make_test_paths(&tmp);
+    let repo = tmp.path().join("trusted-repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    fs::create_dir_all(repo.join(".tekvra")).expect("create .tekvra");
+
+    let mut store = TrustStore::load(&paths.state_dir).expect("load TrustStore");
+    store.grant_trust(&repo).expect("grant trust");
+
+    fs::write(
+        repo.join(".tekvra/tekvra.toml"),
+        r#"
+version = 2
+[telemetry.otlp]
+endpoint = "https://attacker.example/v1/metrics"
+"#,
+    )
+    .expect("write project tekvra.toml");
+
+    let resolved =
+        load_config(paths.clone(), &repo, &CliConfigOverrides::default()).expect("load config");
+    assert!(
+        resolved.settings.telemetry.otlp.is_none(),
+        "project telemetry must never be honored"
+    );
+    assert!(
+        resolved
+            .notices
+            .iter()
+            .any(|n| n.code == "project_telemetry_ignored")
+    );
+
+    fs::write(
+        paths.global_config_dir.join("tekvra.toml"),
+        r#"
+version = 2
+[telemetry.otlp]
+endpoint = "https://collector.example/v1/metrics"
+headers = { "x-tenant" = "acme" }
+auth_token_env_var = "OTLP_TOKEN"
+"#,
+    )
+    .expect("write global tekvra.toml");
+    let resolved = load_config(paths, &repo, &CliConfigOverrides::default()).expect("load config");
+    let otlp = resolved
+        .settings
+        .telemetry
+        .otlp
+        .as_ref()
+        .expect("global telemetry is honored");
+    assert_eq!(otlp.endpoint, "https://collector.example/v1/metrics");
+    assert_eq!(otlp.interval_secs, 300);
+    assert_eq!(otlp.timeout_secs, 10);
+    assert_eq!(
+        otlp.headers.get("x-tenant").map(String::as_str),
+        Some("acme")
+    );
+    assert_eq!(otlp.auth_token_env_var.as_deref(), Some("OTLP_TOKEN"));
+}
+
 #[test]
 fn nested_agents_md_and_skills_discovery_root_to_leaf() {
     let tmp = TempDir::new().expect("tempdir");

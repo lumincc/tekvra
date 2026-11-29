@@ -1658,6 +1658,9 @@ async fn usage_subcommand_reports_table_json_and_csv_from_seeded_ledger() {
     assert_eq!(rows[0]["key"], "prov/model-b");
     assert_eq!(rows[0]["input_tokens"], 400);
     assert!((rows[0]["cost_usd"].as_f64().expect("cost") - 0.020).abs() < 1e-9);
+    assert_eq!(rows[0]["turns"], 1);
+    assert_eq!(rows[1]["key"], "prov/model-a");
+    assert_eq!(rows[1]["turns"], 2);
 
     // Session grouping surfaces both sessions.
     let sess = run(&["usage", "--by", "session"])
