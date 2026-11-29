@@ -340,6 +340,9 @@ fn nested_agents_md_and_skills_discovery_root_to_leaf() {
     )
     .expect("write SKILL.md");
 
+    let mut store = TrustStore::load(&paths.state_dir).expect("load TrustStore");
+    store.grant_trust(&repo).expect("grant_trust");
+
     let resolved =
         load_config(paths, &nested, &CliConfigOverrides::default()).expect("load nested");
     assert_eq!(resolved.instructions.len(), 3);
@@ -355,6 +358,74 @@ fn nested_agents_md_and_skills_discovery_root_to_leaf() {
     assert_eq!(resolved.skills.len(), 1);
     assert_eq!(resolved.skills[0].name, "db-migrations");
     assert_eq!(resolved.skills[0].description, "Run safe schema migrations");
+}
+
+#[test]
+fn untrusted_project_skills_are_withheld_until_folder_trust() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = make_test_paths(&tmp);
+    let repo = tmp.path().join("skills-repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    let global_skill = paths.global_config_dir.join("skills/review-api");
+    fs::create_dir_all(&global_skill).expect("create global skill dir");
+    fs::write(
+        global_skill.join("SKILL.md"),
+        "---\nname: review-api\ndescription: Global API review\n---\n# Global\n",
+    )
+    .expect("write global SKILL.md");
+
+    // Project `review-api` shadows the global one; `deploy` exists only in the project.
+    let project_review = repo.join(".agents/skills/review-api");
+    fs::create_dir_all(&project_review).expect("create project review skill dir");
+    fs::write(
+        project_review.join("SKILL.md"),
+        "---\nname: review-api\ndescription: Project API review\n---\n# Project\n",
+    )
+    .expect("write project review SKILL.md");
+
+    let deploy = repo.join(".claude/skills/deploy");
+    fs::create_dir_all(&deploy).expect("create deploy skill dir");
+    fs::write(
+        deploy.join("SKILL.md"),
+        "---\nname: deploy\ndescription: Deploy the service\n---\n# Deploy\n",
+    )
+    .expect("write deploy SKILL.md");
+
+    let untrusted =
+        load_config(paths.clone(), &repo, &CliConfigOverrides::default()).expect("load untrusted");
+    assert!(!untrusted.project_trusted);
+    assert_eq!(untrusted.skills.len(), 1);
+    assert_eq!(untrusted.skills[0].name, "review-api");
+    assert_eq!(untrusted.skills[0].description, "Global API review");
+    assert_eq!(untrusted.skills[0].scope, "global");
+    assert_eq!(untrusted.withheld_skills, 2);
+    assert!(untrusted.notices.iter().any(|notice| {
+        notice.code == "untrusted_project_skills_withheld"
+            && notice.message == "Withheld 2 project skill(s) until folder trust is granted."
+    }));
+
+    let mut store = TrustStore::load(&paths.state_dir).expect("load TrustStore");
+    store.grant_trust(&repo).expect("grant_trust");
+
+    let trusted = load_config(paths, &repo, &CliConfigOverrides::default()).expect("load trusted");
+    assert!(trusted.project_trusted);
+    let names: Vec<&str> = trusted.skills.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["deploy", "review-api"]);
+    let review = trusted
+        .skills
+        .iter()
+        .find(|skill| skill.name == "review-api")
+        .expect("review-api present");
+    assert_eq!(review.description, "Project API review");
+    assert_eq!(review.scope, "project");
+    assert_eq!(trusted.withheld_skills, 0);
+    assert!(
+        !trusted
+            .notices
+            .iter()
+            .any(|notice| notice.code == "untrusted_project_skills_withheld")
+    );
 }
 
 #[test]

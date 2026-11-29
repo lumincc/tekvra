@@ -546,6 +546,116 @@ fn skill_name_completion_fuzzy_filters_discovered_skills() {
 }
 
 #[test]
+fn reload_skills_dispatches_reload_and_emits_refresh_command_with_or_without_hook() {
+    let mut app = TuiApp::new(
+        "thr_ui_reload_skills_01",
+        "openai/gpt-5.4-codex",
+        PermissionMode::Build,
+    );
+
+    // `/reload` is still dispatched as the plugin-reload command.
+    assert_eq!(
+        submit_text(&mut app, "/reload", KeyModifiers::NONE),
+        TuiCommand::ReloadPlugins
+    );
+
+    // Skills refresh whether or not a plugin hook exists; without one no banner is pushed.
+    let mut hooks = TuiRuntimeHooks::default();
+    assert_eq!(
+        hooks.reload_plugins(&mut app),
+        SessionCommand::RefreshSkills
+    );
+    assert_eq!(last_banner(&app), None);
+
+    // With a hook the plugin report is pushed first and the refresh still follows.
+    let mut hooks = TuiRuntimeHooks {
+        on_reload_plugins: Some(Box::new(|| {
+            Ok("Reloaded 1 plugin(s) (vm_active=true)".to_string())
+        })),
+        ..TuiRuntimeHooks::default()
+    };
+    assert_eq!(
+        hooks.reload_plugins(&mut app),
+        SessionCommand::RefreshSkills
+    );
+    assert_eq!(
+        last_banner(&app),
+        Some("Reloaded 1 plugin(s) (vm_active=true)")
+    );
+}
+
+#[test]
+fn reload_skills_event_refreshes_completion_and_banners_the_diff() {
+    let thread = "thr_ui_reload_skills_02";
+    let mut app = TuiApp::new(thread, "openai/gpt-5.4-codex", PermissionMode::Build);
+    app.set_discovered_skills(vec![
+        ("alpha".to_string(), "Alpha".to_string()),
+        ("beta".to_string(), "Beta".to_string()),
+    ]);
+
+    // A changed roster: the banner names the added and removed skills.
+    app.apply_session_event(SessionEvent::SkillRosterUpdated {
+        thread_id: thread.to_string(),
+        skills: vec![
+            ("alpha".to_string(), "Alpha".to_string()),
+            ("gamma".to_string(), "Gamma".to_string()),
+        ],
+        added: vec!["gamma".to_string()],
+        removed: vec!["beta".to_string()],
+        withheld: 0,
+    });
+    assert_eq!(
+        last_banner(&app),
+        Some("Reloaded skills: 2 available (added: gamma; removed: beta)")
+    );
+    assert_eq!(app.skills.len(), 2);
+
+    // `/skill gam` now completes the newly added skill.
+    type_text(&mut app, "/skill gam");
+    assert!(app.completion.is_some(), "expected /skill argument popup");
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        TuiCommand::Noop
+    );
+    assert_eq!(app.input_buffer, "/skill gamma");
+
+    app.input_buffer.clear();
+    app.cursor_byte_pos = 0;
+    app.refresh_completions();
+
+    // An unchanged roster with withheld project skills.
+    app.apply_session_event(SessionEvent::SkillRosterUpdated {
+        thread_id: thread.to_string(),
+        skills: vec![
+            ("alpha".to_string(), "Alpha".to_string()),
+            ("gamma".to_string(), "Gamma".to_string()),
+        ],
+        added: Vec::new(),
+        removed: Vec::new(),
+        withheld: 2,
+    });
+    assert_eq!(
+        last_banner(&app),
+        Some(
+            "Skills unchanged (2 available); 2 project skill(s) withheld until the folder is trusted"
+        )
+    );
+}
+
+#[test]
+fn reload_skills_help_text_mentions_rediscovering_skills() {
+    let reload = BUILTIN_SLASH_COMMANDS
+        .iter()
+        .find(|(name, _, _)| *name == "reload")
+        .expect("reload help entry");
+    assert!(
+        reload.2.contains("rediscover skills"),
+        "help text must mention skills: {}",
+        reload.2
+    );
+}
+
+#[test]
 fn bare_model_command_opens_fuzzy_picker_modal() {
     let mut app = TuiApp::new("thr_ui_12", "openai/gpt-5.4-codex", PermissionMode::Build);
     app.set_model_catalog(

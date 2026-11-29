@@ -454,7 +454,11 @@ pub const BUILTIN_SLASH_COMMANDS: &[BuiltinSlashCommand] = &[
         "<turn_id>",
         "Preview and revert conversation/files to turn",
     ),
-    ("reload", "", "Hot-reload opt-in Luau plugins"),
+    (
+        "reload",
+        "",
+        "Hot-reload Luau plugins and rediscover skills",
+    ),
     ("quit", "", "Exit Tekvra TUI"),
 ];
 

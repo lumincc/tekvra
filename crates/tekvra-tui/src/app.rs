@@ -261,6 +261,27 @@ impl TuiRuntimeHooks {
             app.set_plugin_keymaps(provider());
         }
     }
+
+    /// Runs the `/reload` plugin step when a hook is configured (pushing the host report or the
+    /// failure as a `plugins` banner) and returns the session command that always follows,
+    /// [`SessionCommand::RefreshSkills`], so skills refresh whether or not plugins are enabled.
+    pub fn reload_plugins(&mut self, app: &mut TuiApp) -> SessionCommand {
+        if let Some(mut cb) = self.on_reload_plugins.take() {
+            let msg = match cb() {
+                Ok(ok) => {
+                    self.sync_plugin_registrations(app);
+                    ok
+                }
+                Err(err) => format!("Plugin reload failed: {err}"),
+            };
+            self.on_reload_plugins = Some(cb);
+            app.main_transcript.push(TranscriptEntry::SystemBanner {
+                tag: "plugins".to_string(),
+                text: msg,
+            });
+        }
+        SessionCommand::RefreshSkills
+    }
 }
 
 /// Pure, deterministic full-screen TUI state machine (testable headlessly with `ratatui::backend::TestBackend`).
@@ -751,6 +772,15 @@ impl TuiApp {
             } if !is_subagent => {
                 self.apply_compaction_banner(generation, before_tokens, after_tokens);
             }
+            SessionEvent::SkillRosterUpdated {
+                skills,
+                added,
+                removed,
+                withheld,
+                ..
+            } if !is_subagent => {
+                self.apply_skill_roster_updated(skills, &added, &removed, withheld);
+            }
             SessionEvent::ConfigWarning { summary, details } => {
                 let msg = match details {
                     Some(d) => format!("{summary}: {d}"),
@@ -777,6 +807,43 @@ impl TuiApp {
             }
             _ => {}
         }
+    }
+
+    /// Applies a [`SessionEvent::SkillRosterUpdated`]: replaces the `/skill` completion roster and
+    /// appends a `skills` banner with the name diff and any trust-withheld count.
+    pub fn apply_skill_roster_updated(
+        &mut self,
+        skills: Vec<(String, String)>,
+        added: &[String],
+        removed: &[String],
+        withheld: usize,
+    ) {
+        self.set_discovered_skills(skills);
+        let available = self.skills.len();
+        let mut changes = Vec::new();
+        if !added.is_empty() {
+            changes.push(format!("added: {}", added.join(", ")));
+        }
+        if !removed.is_empty() {
+            changes.push(format!("removed: {}", removed.join(", ")));
+        }
+        let mut text = if changes.is_empty() {
+            format!("Skills unchanged ({available} available)")
+        } else {
+            format!(
+                "Reloaded skills: {available} available ({})",
+                changes.join("; ")
+            )
+        };
+        if withheld > 0 {
+            text.push_str(&format!(
+                "; {withheld} project skill(s) withheld until the folder is trusted"
+            ));
+        }
+        self.main_transcript.push(TranscriptEntry::SystemBanner {
+            tag: "skills".to_string(),
+            text,
+        });
     }
 
     fn transcript_for_thread_mut(&mut self, thread_id: Option<&str>) -> &mut Vec<TranscriptEntry> {
@@ -2375,19 +2442,8 @@ pub async fn run_fullscreen_tui(
                             ));
                         }
                         TuiCommand::ReloadPlugins => {
-                            if let Some(cb) = &mut hooks.on_reload_plugins {
-                                let msg = match cb() {
-                                    Ok(ok) => {
-                                        hooks.sync_plugin_registrations(&mut app);
-                                        ok
-                                    }
-                                    Err(err) => format!("Plugin reload failed: {err}"),
-                                };
-                                app.main_transcript.push(TranscriptEntry::SystemBanner {
-                                    tag: "plugins".to_string(),
-                                    text: msg,
-                                });
-                            }
+                            let cmd = hooks.reload_plugins(&mut app);
+                            handle.send(cmd).await?;
                         }
                         TuiCommand::ShowMcpStatus => {
                             let msg = hooks
@@ -2637,6 +2693,7 @@ fn event_thread_id(ev: &SessionEvent) -> Option<&str> {
         | SessionEvent::TokenUsageUpdated { thread_id, .. }
         | SessionEvent::CompactionCompleted { thread_id, .. }
         | SessionEvent::McpProgress { thread_id, .. }
+        | SessionEvent::SkillRosterUpdated { thread_id, .. }
         | SessionEvent::TurnCompleted { thread_id, .. } => Some(thread_id.as_str()),
         SessionEvent::ConfigWarning { .. } => None,
     }

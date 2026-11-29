@@ -304,12 +304,7 @@ pub fn expand_skill_invocation(prompt: &str, skills: &[SkillMetadata]) -> SkillI
         }
     };
 
-    let mut expanded = format!(
-        "<skill_instructions name=\"{}\" path=\"{}\">\n{}\n</skill_instructions>",
-        skill.name,
-        skill.path.display(),
-        instructions.trim()
-    );
+    let mut expanded = crate::skills::render_skill_instructions(skill, &instructions);
     if !remaining.is_empty() {
         expanded.push_str("\n\n");
         expanded.push_str(remaining);

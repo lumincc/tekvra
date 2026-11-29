@@ -37,6 +37,7 @@ use crate::context::{SkillInvocation, expand_prompt_attachments, expand_skill_in
 use crate::frame::{CompactionConfig, Frame, extract_assistant_text};
 use crate::goal_and_review::{accumulate_usage, evaluate_goal};
 use crate::hooks::{HookEvent, HookEventPayload, HookOutcome};
+use crate::skills::{loaded_skills_in_frame, render_roster, resolve_skill_call};
 use crate::steering::{SteeringDetector, ToolFailureTracker};
 use crate::subagents::{
     BackgroundSubagentNotice, SubagentManager, SubagentManagerDeps, SubagentSpawnRequest,
@@ -196,6 +197,7 @@ enum RunnerWork {
         scope: RevertScope,
     },
     Compact,
+    RefreshSkills,
     SetGoal(Option<String>),
     SetMode(PermissionMode),
     SwitchModel(String),
@@ -791,6 +793,9 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
                     SessionCommand::Compact => {
                         let _ = router_work_tx.send(RunnerWork::Compact);
                     }
+                    SessionCommand::RefreshSkills => {
+                        let _ = router_work_tx.send(RunnerWork::RefreshSkills);
+                    }
                     SessionCommand::SetGoal { condition } => {
                         let _ = router_work_tx.send(RunnerWork::SetGoal(condition));
                     }
@@ -815,6 +820,8 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
     tokio::spawn(async move {
         // Build once so every per-turn `ToolExecutionContext` reuses the same servers.
         let lsp_manager = build_lsp_manager(&bootstrap.config, &bootstrap.workspace_root);
+        let spawn_skills = bootstrap.config.skills.clone();
+        let withheld_skills = bootstrap.config.withheld_skills;
 
         let mut actor = SessionActor {
             session_id: runner_session_id.clone(),
@@ -839,6 +846,8 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
             subagents: runner_subagents,
             lsp_manager,
             memory_store: Some(Arc::new(memory_store)),
+            spawn_skills,
+            withheld_skills,
             frame,
             mode,
             active_goal: None,
@@ -969,6 +978,10 @@ struct SessionActor {
     subagents: Option<SubagentManager>,
     lsp_manager: Option<Arc<LspManager>>,
     memory_store: Option<Arc<tekvra_tools::MemoryStore>>,
+    /// Skill roster as rendered into the cached developer prefix at spawn (never refreshed).
+    spawn_skills: Vec<tekvra_config::SkillMetadata>,
+    /// Project skill packages withheld by the folder trust gate.
+    withheld_skills: usize,
     frame: Frame,
     mode: PermissionMode,
     active_goal: Option<String>,
@@ -1103,6 +1116,7 @@ impl SessionActor {
                         {
                             Ok(summary) => {
                                 let after_tokens = self.frame.estimated_tokens();
+                                self.ensure_roster_visible();
                                 let _ = self.event_tx.send(SessionEvent::CompactionCompleted {
                                     thread_id: self.session_id.clone(),
                                     generation: self.frame.generation(),
@@ -1137,7 +1151,120 @@ impl SessionActor {
                 }
                 self.sync_shared_state();
             }
+            RunnerWork::RefreshSkills => self.refresh_skill_roster(),
         }
+    }
+
+    /// Rediscover skills against the current folder trust, diff by name, and publish the roster.
+    ///
+    /// A trust-store read failure is non-fatal: the current roster is kept and a
+    /// `ConfigWarning` is emitted. The frame only changes when the roster bytes actually did.
+    fn refresh_skill_roster(&mut self) {
+        let trust = match tekvra_config::TrustStore::load(&self.config.paths.state_dir) {
+            Ok(store) => store,
+            Err(err) => {
+                let _ = self.event_tx.send(SessionEvent::ConfigWarning {
+                    summary: format!("Skill refresh skipped: trust store unreadable: {err}"),
+                    details: None,
+                });
+                // The roster is kept; still publish it so `/reload` hosts get a banner.
+                let _ = self.event_tx.send(SessionEvent::SkillRosterUpdated {
+                    thread_id: self.session_id.clone(),
+                    skills: self
+                        .config
+                        .skills
+                        .iter()
+                        .map(|s| (s.name.clone(), s.description.clone()))
+                        .collect(),
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                    withheld: self.withheld_skills,
+                });
+                return;
+            }
+        };
+        let discovery = tekvra_config::discover_skills(
+            &self.config.paths.global_config_dir,
+            self.config.paths.home_dir.as_deref(),
+            &self.config.project_root,
+            trust.is_trusted(&self.config.project_root),
+        );
+        let old_names: std::collections::BTreeSet<String> =
+            self.config.skills.iter().map(|s| s.name.clone()).collect();
+        let new_names: std::collections::BTreeSet<String> =
+            discovery.skills.iter().map(|s| s.name.clone()).collect();
+        let added: Vec<String> = new_names.difference(&old_names).cloned().collect();
+        let removed: Vec<String> = old_names.difference(&new_names).cloned().collect();
+        let changed =
+            self.config.skills != discovery.skills || self.withheld_skills != discovery.withheld;
+        self.config.skills = discovery.skills;
+        self.withheld_skills = discovery.withheld;
+        self.ensure_roster_visible();
+        if changed {
+            let mut note = format!(
+                "Skills rediscovered: {} available",
+                self.config.skills.len()
+            );
+            if !added.is_empty() {
+                note.push_str(&format!(" (added: {})", added.join(", ")));
+            }
+            if !removed.is_empty() {
+                note.push_str(&format!(" (removed: {})", removed.join(", ")));
+            }
+            if self.withheld_skills > 0 {
+                note.push_str(&format!(
+                    " ({} project skill(s) withheld until the folder is trusted)",
+                    self.withheld_skills
+                ));
+            }
+            let _ = self.append_rollout(RolloutRecord::SteeringNote {
+                turn_id: "skill_reload".to_string(),
+                kind: "skills".to_string(),
+                text: note,
+            });
+        }
+        let _ = self.event_tx.send(SessionEvent::SkillRosterUpdated {
+            thread_id: self.session_id.clone(),
+            skills: self
+                .config
+                .skills
+                .iter()
+                .map(|s| (s.name.clone(), s.description.clone()))
+                .collect(),
+            added,
+            removed,
+            withheld: self.withheld_skills,
+        });
+    }
+
+    /// Ensures the superseding roster section is present after a generation rebuild.
+    ///
+    /// Writes nothing when the active roster matches the spawn prefix roster (already in the
+    /// cached developer instructions) or when the exact section is already in the frame. The
+    /// message is in-memory only and never becomes a rollout `Message` record.
+    fn ensure_roster_visible(&mut self) {
+        let active = render_roster(&self.config.skills);
+        let spawn = render_roster(&self.spawn_skills);
+        if active == spawn {
+            return;
+        }
+        let roster = active
+            .clone()
+            .unwrap_or_else(|| "No skills are currently available.".to_string());
+        let body = format!(
+            "The available skills changed after `/reload`. The list below replaces the `<available_skills>` list in the developer instructions.\n{roster}"
+        );
+        let section = format!("<system-reminder>\n{body}\n</system-reminder>");
+        let already_present = self.frame.messages().iter().any(|message| {
+            message.parts.iter().any(|part| match part {
+                MessagePart::Text { text, .. } => text.contains(&section),
+                _ => false,
+            })
+        });
+        if already_present {
+            return;
+        }
+        self.frame.append_system_reminder(&body);
     }
 
     /// Shared revert pipeline used by `RevertTo` and `UndoLastTurn`.
@@ -1185,6 +1312,7 @@ impl SessionActor {
                             tools,
                             caps.uses_apply_patch,
                         );
+                        self.ensure_roster_visible();
                     }
                     // Rewind the todo list to the last one stored before the reverted turns.
                     *self
@@ -1439,7 +1567,7 @@ impl SessionActor {
                 self.router.route(tekvra_providers::JobRole::Compact)
             {
                 let c_prov = compact_prov.clone();
-                let _ = self
+                let compacted = self
                     .frame
                     .compact_if_needed(
                         &self.session_id,
@@ -1450,6 +1578,10 @@ impl SessionActor {
                         self.compaction,
                     )
                     .await;
+                if matches!(compacted, Ok(Some(_))) {
+                    // Generation bumped: restore the superseding roster section once.
+                    self.ensure_roster_visible();
+                }
             }
 
             // Fallback dispatch loop: on a hard provider failure (exhausted accounts /
@@ -2364,16 +2496,20 @@ impl SessionActor {
             &self.workspace_root,
             &self.session_id,
         );
-        let result = match registry.execute(&ctx, call_id, tool_name, &args).await {
-            Ok(out) => Ok(out),
-            Err(tekvra_tools::ToolsError::UnknownTool { .. }) => {
-                if let Some(plugin_exec) = &self.plugin_executor {
-                    plugin_exec.execute_plugin_tool(tool_name, &args).await
-                } else {
-                    Err(format!("unknown tool `{tool_name}`"))
+        let result = if tool_name == "skill" {
+            self.execute_skill_tool(call_id, &args).await
+        } else {
+            match registry.execute(&ctx, call_id, tool_name, &args).await {
+                Ok(out) => Ok(out),
+                Err(tekvra_tools::ToolsError::UnknownTool { .. }) => {
+                    if let Some(plugin_exec) = &self.plugin_executor {
+                        plugin_exec.execute_plugin_tool(tool_name, &args).await
+                    } else {
+                        Err(format!("unknown tool `{tool_name}`"))
+                    }
                 }
+                Err(err) => Err(err.to_string()),
             }
-            Err(err) => Err(err.to_string()),
         };
         if let Some(span) = span {
             span.end(
@@ -2389,6 +2525,28 @@ impl SessionActor {
             );
         }
         result
+    }
+
+    /// Executes the native `skill { name }` tool: deny-only permission ladder, then resolution
+    /// against the active roster and the live frame (never a path built from model input).
+    async fn execute_skill_tool(&self, call_id: &str, args: &Value) -> Result<ToolOutput, String> {
+        let name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "`skill` requires `name`".to_string())?
+            .to_string();
+        tekvra_tools::run_permission_ladder(
+            &self.permissions,
+            Some(&(Arc::clone(&self.bridge) as Arc<dyn ApprovalCallback>)),
+            Some(&self.state_index),
+            call_id,
+            &tekvra_tools::ToolAction::LoadSkill { name: name.clone() },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let loaded = loaded_skills_in_frame(&self.frame);
+        resolve_skill_call(&self.config.skills, &name, &loaded, self.withheld_skills)
+            .map(|text| ToolOutput::Text { text })
     }
 
     /// Dispatches the `turn_started` hook with the turn id and routed model spec.
@@ -2613,17 +2771,11 @@ fn build_developer_instructions(
         out.push_str(memory.trim_end());
         out.push('\n');
     }
-    // Deterministic skill metadata: dedupe by name, sort by name so the
+    // Deterministic skill metadata: name-sorted and deduped with bounded descriptions so the
     // developer-instruction prefix stays byte-stable for prompt caching.
-    if !config.skills.is_empty() {
-        let mut skills = config.skills.clone();
-        skills.sort_by(|a, b| a.name.cmp(&b.name));
-        skills.dedup_by(|a, b| a.name == b.name);
-        out.push_str("\n\n<available_skills>\n");
-        for skill in &skills {
-            out.push_str(&format!("- {}: {}\n", skill.name, skill.description));
-        }
-        out.push_str("</available_skills>");
+    if let Some(roster) = render_roster(&config.skills) {
+        out.push_str("\n\n");
+        out.push_str(&roster);
     }
     out
 }

@@ -19,7 +19,7 @@ use tekvra_tools::{
     PtySessionManager, SafeWebFetcher, ShellSyntax, ToolAction, ToolExecutionContext,
     WorkspacePathLocks, active_shell_syntax, build_tool_definitions_for_model,
     decompose_bash_command, decompose_powershell_command, decompose_shell_command_for, memory_slug,
-    validate_todo_list,
+    run_permission_ladder, validate_todo_list,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -7090,11 +7090,16 @@ fn todo_schema_entry_is_static_lands_after_plan_and_has_no_list_state() {
         let plan_at = names.iter().position(|n| *n == "plan").expect("plan tool");
         assert_eq!(
             names.get(plan_at + 1).copied(),
+            Some("skill"),
+            "`skill` must be the entry directly after `plan`: {names:?}"
+        );
+        assert_eq!(
+            names.get(plan_at + 2).copied(),
             Some("todo_write"),
-            "`todo_write` must be the entry directly after `plan`: {names:?}"
+            "`todo_write` must follow `skill` immediately after `plan`: {names:?}"
         );
 
-        let entry = &tools[plan_at + 1];
+        let entry = &tools[plan_at + 2];
         assert_eq!(
             entry.parameters,
             json!({
@@ -7403,4 +7408,190 @@ async fn todo_permission_allow_and_ask_rules_are_ignored_and_every_mode_allows_w
         assert_eq!(cleared.to_model_text(), "Todo list cleared.");
         assert!(ctx.todos.lock().expect("todos lock").is_empty());
     }
+}
+
+// ---------------------------------------------------------------------------
+// `phase9-skill-tool`: `LoadSkill` permission class and the static `skill` tool.
+// ---------------------------------------------------------------------------
+
+const ALL_PERMISSION_MODES: [PermissionMode; 5] = [
+    PermissionMode::Plan,
+    PermissionMode::ReadOnly,
+    PermissionMode::Build,
+    PermissionMode::Auto,
+    PermissionMode::Yolo,
+];
+
+fn load_skill_evaluator(mode: PermissionMode, rules: Vec<PermissionRule>) -> PermissionEvaluator {
+    PermissionEvaluator::new(mode, PathBuf::from("/workspace"), None, rules, Vec::new())
+}
+
+async fn assert_load_skill_allowed(mode: PermissionMode, rules: Vec<PermissionRule>) {
+    let evaluator = load_skill_evaluator(mode, rules);
+    let action = ToolAction::LoadSkill {
+        name: "review-api".to_string(),
+    };
+    assert_eq!(
+        evaluator.evaluate("c_skill", &action),
+        PermissionDecision::Allow,
+        "{mode:?} must allow `skill` without prompting"
+    );
+
+    // Headless `exec` and app-server sessions run the ladder with no approval callback; an
+    // `Allow` decision must succeed without ever asking for one.
+    let permissions = Arc::new(Mutex::new(evaluator));
+    run_permission_ladder(&permissions, None, None, "c_skill", &action)
+        .await
+        .unwrap_or_else(|err| {
+            panic!("{mode:?} must load a skill without an approval callback: {err}")
+        });
+}
+
+#[tokio::test]
+async fn load_skill_is_allowed_in_every_mode_without_approval() {
+    for mode in ALL_PERMISSION_MODES {
+        assert_load_skill_allowed(mode, Vec::new()).await;
+    }
+}
+
+#[tokio::test]
+async fn load_skill_deny_rule_wins_in_every_mode_and_ask_rules_are_ignored() {
+    for (pattern, name) in [("*", "review-api"), ("deploy*", "deploy-api")] {
+        let rules = vec![PermissionRule {
+            tool: "skill".to_string(),
+            pattern: pattern.to_string(),
+            action: RuleAction::Deny,
+        }];
+        for mode in ALL_PERMISSION_MODES {
+            let evaluator = load_skill_evaluator(mode, rules.clone());
+            assert_eq!(
+                evaluator.evaluate(
+                    "c_skill_denied",
+                    &ToolAction::LoadSkill {
+                        name: name.to_string(),
+                    },
+                ),
+                PermissionDecision::Deny {
+                    reason: format!("`skill` on `{name}` blocked by explicit `deny` rule"),
+                },
+                "`deny skill = [\"{pattern}\"]` must win in {mode:?}"
+            );
+        }
+    }
+
+    let ask_rules = vec![
+        PermissionRule {
+            tool: "skill".to_string(),
+            pattern: "*".to_string(),
+            action: RuleAction::Ask,
+        },
+        PermissionRule {
+            tool: "skill".to_string(),
+            pattern: "review-*".to_string(),
+            action: RuleAction::Allow,
+        },
+    ];
+    for mode in ALL_PERMISSION_MODES {
+        assert_load_skill_allowed(mode, ask_rules.clone()).await;
+    }
+}
+
+#[test]
+fn skill_tool_definition_is_static_after_plan_and_identical_across_editor_families() {
+    let codex = ModelCapabilities::resolve("openai", "gpt-5.4-codex", None);
+    let claude = ModelCapabilities::resolve("anthropic", "claude-sonnet-4-5", None);
+
+    let mut serialized = Vec::new();
+    for caps in [&codex, &claude] {
+        let tools = build_tool_definitions_for_model(caps);
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        let plan_at = names.iter().position(|n| *n == "plan").expect("plan tool");
+        assert_eq!(
+            names.get(plan_at + 1).copied(),
+            Some("skill"),
+            "`skill` must be the entry directly after `plan`: {names:?}"
+        );
+
+        let entry = &tools[plan_at + 1];
+        assert_eq!(
+            entry.parameters,
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Exact skill name from the `<available_skills>` list."
+                    }
+                },
+                "required": ["name"]
+            }),
+            "static `skill` schema"
+        );
+        assert!(
+            entry.description.starts_with(
+                "Load a discovered SKILL.md by name and add its instructions to this conversation."
+            ),
+            "description must open with the load contract: {}",
+            entry.description
+        );
+        assert!(
+            entry
+                .description
+                .contains("`<available_skills>` section of the developer instructions"),
+            "description must point at the roster section: {}",
+            entry.description
+        );
+        for name in [
+            "review-api",
+            "deploy",
+            "alpha",
+            "beta",
+            "gamma",
+            "<available_skills>\n-",
+        ] {
+            assert!(
+                !entry.description.contains(name) && !entry.parameters.to_string().contains(name),
+                "definition must not embed roster content (`{name}`): {entry:?}"
+            );
+        }
+        assert_eq!(
+            tools,
+            build_tool_definitions_for_model(caps),
+            "tool roster must stay stable across builds (prompt cache)"
+        );
+        serialized.push(serde_json::to_string(entry).expect("serialize skill definition"));
+    }
+    assert_eq!(
+        serialized[0], serialized[1],
+        "`skill` must serialize byte-identically for both editor families"
+    );
+}
+
+#[tokio::test]
+async fn skill_tool_batch_subcall_is_rejected_by_allowlist() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(&ws).expect("mkdir");
+    let ctx = make_ctx(ws, state, PermissionMode::Yolo, Vec::new());
+    let err = NativeToolRegistry::new()
+        .execute(
+            &ctx,
+            "c_skill_batch",
+            "batch",
+            &json!({ "calls": [{ "tool": "skill", "arguments": { "name": "review-api" } }] }),
+        )
+        .await
+        .expect_err("`skill` must not be batch-eligible");
+    let tekvra_tools::ToolsError::InvalidInput { message } = err else {
+        panic!("expected the batch allowlist rejection, got {err:?}");
+    };
+    assert!(
+        message.contains("`batch` only accepts read/search/index tools"),
+        "allowlist error must name the accepted families: {message}"
+    );
+    assert!(
+        message.contains("`skill` must run standalone"),
+        "allowlist error must name the rejected tool: {message}"
+    );
 }

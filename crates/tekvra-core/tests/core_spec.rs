@@ -144,21 +144,36 @@ fn setup_bootstrap(
     driver: Arc<dyn ProviderDriver>,
     mode: PermissionMode,
 ) -> SessionBootstrap {
+    setup_bootstrap_opts(tmp, driver, mode, true)
+}
+
+/// Same as [`setup_bootstrap`], with control over the folder-trust grant so skill discovery
+/// can be exercised against an untrusted project.
+fn setup_bootstrap_opts(
+    tmp: &TempDir,
+    driver: Arc<dyn ProviderDriver>,
+    mode: PermissionMode,
+    grant_trust: bool,
+) -> SessionBootstrap {
     let ws = tmp.path().join("repo");
+    let home = tmp.path().join("home");
     let cfg_dir = tmp.path().join("cfg");
     let state_dir = tmp.path().join("state");
     std::fs::create_dir_all(&ws).expect("mkdir ws");
+    std::fs::create_dir_all(&home).expect("mkdir home");
     std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
     std::fs::create_dir_all(&state_dir).expect("mkdir state");
 
-    let mut trust = TrustStore::load(&state_dir).expect("load trust");
-    trust.grant_trust(&ws).expect("grant trust");
+    if grant_trust {
+        let mut trust = TrustStore::load(&state_dir).expect("load trust");
+        trust.grant_trust(&ws).expect("grant trust");
+    }
 
     let mut resolved = load_config(
         ConfigPaths {
             global_config_dir: cfg_dir,
             state_dir: state_dir.clone(),
-            home_dir: Some(ws.clone()),
+            home_dir: Some(home),
         },
         &ws,
         &CliConfigOverrides::default(),
@@ -987,6 +1002,9 @@ async fn at_file_mention_expands_bounded_attachment_blocks_and_blocks_secrets() 
 async fn skill_invocation_injects_instructions_without_mutating_developer_prefix() {
     let tmp = TempDir::new().expect("tempdir");
     let ws = tmp.path().join("repo");
+    // Pin the project root at the workspace (the host `/tmp` may itself contain a `.git`)
+    // so the project-scope skill is discovered under the granted folder trust.
+    std::fs::create_dir_all(ws.join(".git")).expect("mkdir .git");
     let skill_dir = ws.join(".claude").join("skills").join("review-api");
     std::fs::create_dir_all(&skill_dir).expect("mkdir skill");
     std::fs::write(
@@ -2528,4 +2546,646 @@ async fn todo_reminder_is_bounded_to_twenty_items_and_120_chars() {
         text.contains("(+ 5 more open item(s) not listed)"),
         "not-listed trailer must report the remainder"
     );
+}
+
+// ==== Phase 9 skill tool (`skill { name }`) and roster refresh ==============================
+
+const ROSTER_REPLACED_MARKER: &str = "The available skills changed after `/reload`.";
+
+fn write_skill_file(dir: &std::path::Path, name: &str, description: &str, body: &str) {
+    let path = dir.join(name).join("SKILL.md");
+    std::fs::create_dir_all(path.parent().expect("skill parent")).expect("mkdir skill");
+    std::fs::write(
+        &path,
+        format!("---\nname: {name}\ndescription: {description}\n---\n{body}\n"),
+    )
+    .expect("write skill");
+}
+
+fn global_skills_dir(tmp: &TempDir) -> PathBuf {
+    tmp.path().join("cfg").join("skills")
+}
+
+fn project_skills_dir(tmp: &TempDir) -> PathBuf {
+    tmp.path().join("repo").join(".claude").join("skills")
+}
+
+fn tool_result_texts(request: &CompletionRequest, call_id: &str) -> Vec<String> {
+    request
+        .messages
+        .iter()
+        .flat_map(|m| m.parts.iter())
+        .filter_map(|p| match p {
+            MessagePart::ToolResult {
+                call_id: id,
+                output,
+                ..
+            } if id == call_id => Some(output.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn message_bytes(message: &ProviderMessage) -> String {
+    serde_json::to_string(message).expect("serialize message")
+}
+
+fn tools_bytes(request: &CompletionRequest) -> String {
+    serde_json::to_string(&request.tools).expect("serialize tools")
+}
+
+async fn next_roster_event(
+    rx: &mut tokio::sync::broadcast::Receiver<SessionEvent>,
+) -> (Vec<(String, String)>, Vec<String>, Vec<String>, usize) {
+    loop {
+        if let Ok(SessionEvent::SkillRosterUpdated {
+            skills,
+            added,
+            removed,
+            withheld,
+            ..
+        }) = rx.recv().await
+        {
+            return (skills, added, removed, withheld);
+        }
+    }
+}
+
+async fn collect_until_turn_complete(
+    rx: &mut tokio::sync::broadcast::Receiver<SessionEvent>,
+) -> Vec<SessionEvent> {
+    let mut events = Vec::new();
+    loop {
+        match rx.recv().await.expect("event") {
+            SessionEvent::TurnCompleted { status, .. } => {
+                assert_eq!(status, "completed");
+                return events;
+            }
+            other => events.push(other),
+        }
+    }
+}
+
+#[tokio::test]
+async fn skill_tool_loads_body_once_and_rederives_already_loaded_from_frame() {
+    let tmp = TempDir::new().expect("tempdir");
+    let body = "Review the API changes carefully.";
+    write_skill_file(
+        &global_skills_dir(&tmp),
+        "review-api",
+        "Review API changes",
+        body,
+    );
+    let driver = ScriptedDriver::from_queue(vec![
+        tool_call_resp("c1", "skill", json!({ "name": "review-api" })),
+        text_resp("Loaded and applied."),
+        // (c) the same name again after a `/skill` user turn: already loaded.
+        text_resp("User-loaded turn."),
+        tool_call_resp("c2", "skill", json!({ "name": "review-api" })),
+        text_resp("Second call answered."),
+    ]);
+    let bootstrap = setup_bootstrap(&tmp, driver.clone(), PermissionMode::Build);
+    let handle = spawn_session(bootstrap).expect("spawn session");
+    let mut rx = handle.subscribe();
+
+    submit_prompt(&handle, "Load the review skill").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    let requests = driver.recorded_requests();
+    let first = &requests[0].1;
+    let after_tool = &requests[1].1;
+
+    let expected = format!(
+        "Loaded skill `review-api` ({} bytes). Apply its instructions to the current task; do not load it again in this conversation.",
+        body.len()
+    );
+    let results = tool_result_texts(after_tool, "c1");
+    assert_eq!(results.len(), 1, "one tool result recorded");
+    assert!(results[0].starts_with(&expected), "{}", results[0]);
+    assert!(results[0].contains(body), "body injected");
+    assert!(results[0].contains("<skill_instructions name=\"review-api\""));
+    assert!(
+        !results[0].contains("description: Review API changes"),
+        "frontmatter stripped"
+    );
+    // Cached prefix + the prior user message are byte-identical across the tool round-trip.
+    assert_eq!(
+        message_bytes(&first.messages[0]),
+        message_bytes(&after_tool.messages[0])
+    );
+    assert_eq!(
+        message_bytes(&first.messages[1]),
+        message_bytes(&after_tool.messages[1])
+    );
+
+    // (c) `/skill review-api …` in a user turn marks the skill loaded for the tool.
+    submit_prompt(&handle, "/skill review-api Apply it now").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    submit_prompt(&handle, "Load it again with the tool").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+
+    let requests = driver.recorded_requests();
+    let last = &requests.last().expect("request").1;
+    let results = tool_result_texts(last, "c2");
+    assert_eq!(results.len(), 1);
+    assert!(
+        results[0].starts_with("Skill `review-api` is already loaded;"),
+        "{}",
+        results[0]
+    );
+    assert!(!results[0].contains(body), "no second body injection");
+}
+
+#[tokio::test]
+async fn skill_tool_unknown_names_are_path_free_and_list_fifty_names() {
+    let tmp = TempDir::new().expect("tempdir");
+    let driver = ScriptedDriver::from_queue(vec![
+        tool_call_resp("u1", "skill", json!({ "name": "../../etc/passwd" })),
+        text_resp("one"),
+        tool_call_resp("u2", "skill", json!({ "name": "/etc/passwd" })),
+        text_resp("two"),
+        tool_call_resp("u3", "skill", json!({ "name": "REVIEW-API" })),
+        text_resp("three"),
+    ]);
+    let mut bootstrap = setup_bootstrap(&tmp, driver.clone(), PermissionMode::Build);
+    // 53 roster entries with deliberately non-existent paths: any attempted read would
+    // surface an unreadable-file error instead of the unknown-name error.
+    for i in 0..53 {
+        bootstrap.config.skills.push(tekvra_config::SkillMetadata {
+            name: format!("s{i:02}"),
+            description: "fixture".to_string(),
+            path: tmp
+                .path()
+                .join("missing")
+                .join(format!("s{i:02}"))
+                .join("SKILL.md"),
+            scope: "global".to_string(),
+        });
+    }
+    let handle = spawn_session(bootstrap).expect("spawn session");
+    let mut rx = handle.subscribe();
+
+    for prompt in ["one", "two", "three"] {
+        submit_prompt(&handle, prompt).await;
+        assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    }
+
+    let requests = driver.recorded_requests();
+    let last = &requests.last().expect("request").1;
+    for (call_id, name) in [
+        ("u1", "../../etc/passwd"),
+        ("u2", "/etc/passwd"),
+        ("u3", "REVIEW-API"),
+    ] {
+        let results = tool_result_texts(last, call_id);
+        assert_eq!(results.len(), 1, "{name} result");
+        assert!(
+            results[0].starts_with(&format!("Unknown skill `{name}`. Available skills: ")),
+            "{}",
+            results[0]
+        );
+    }
+    let results = tool_result_texts(last, "u1");
+    assert!(results[0].contains("s00, s01"), "sorted names listed");
+    assert!(
+        results[0].contains("s49, … 3 more."),
+        "50-name cap + remainder"
+    );
+    assert!(
+        !results[0].contains("s50"),
+        "names past the cap are omitted"
+    );
+}
+
+#[tokio::test]
+async fn skill_tool_refuses_oversized_body_naming_sizes() {
+    let tmp = TempDir::new().expect("tempdir");
+    write_skill_file(
+        &global_skills_dir(&tmp),
+        "big",
+        "Too large",
+        &"x".repeat(70_000),
+    );
+    let driver = ScriptedDriver::from_queue(vec![
+        tool_call_resp("b1", "skill", json!({ "name": "big" })),
+        text_resp("done"),
+    ]);
+    let bootstrap = setup_bootstrap(&tmp, driver.clone(), PermissionMode::Build);
+    let handle = spawn_session(bootstrap).expect("spawn session");
+    let mut rx = handle.subscribe();
+
+    submit_prompt(&handle, "Load big").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+
+    let requests = driver.recorded_requests();
+    let results = tool_result_texts(&requests.last().expect("request").1, "b1");
+    assert_eq!(results.len(), 1);
+    assert!(results[0].contains("70000"), "{}", results[0]);
+    assert!(results[0].contains("65536"), "{}", results[0]);
+    assert!(
+        !results[0].contains("<skill_instructions"),
+        "no block injected"
+    );
+}
+
+#[tokio::test]
+async fn skill_tool_loads_in_plan_and_read_only_without_approval_prompts() {
+    for mode in [PermissionMode::Plan, PermissionMode::ReadOnly] {
+        let tmp = TempDir::new().expect("tempdir");
+        write_skill_file(
+            &global_skills_dir(&tmp),
+            "review-api",
+            "Review API",
+            "PLAN_READONLY_BODY",
+        );
+        let driver = ScriptedDriver::from_queue(vec![
+            tool_call_resp("m1", "skill", json!({ "name": "review-api" })),
+            text_resp("done"),
+        ]);
+        let bootstrap = setup_bootstrap(&tmp, driver.clone(), mode);
+        let handle = spawn_session(bootstrap).expect("spawn session");
+        let mut rx = handle.subscribe();
+
+        submit_prompt(&handle, "Load the skill").await;
+        let events = collect_until_turn_complete(&mut rx).await;
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SessionEvent::ApprovalRequested { .. })),
+            "no approval prompt in {mode:?}"
+        );
+        let requests = driver.recorded_requests();
+        let results = tool_result_texts(&requests.last().expect("request").1, "m1");
+        assert!(
+            results[0].contains("PLAN_READONLY_BODY"),
+            "{mode:?} must load the body"
+        );
+    }
+}
+
+#[tokio::test]
+async fn skill_tool_honors_explicit_deny_before_reading_the_body() {
+    for mode in [PermissionMode::Build, PermissionMode::Yolo] {
+        let tmp = TempDir::new().expect("tempdir");
+        let driver = ScriptedDriver::from_queue(vec![
+            tool_call_resp("d1", "skill", json!({ "name": "review-api" })),
+            text_resp("done"),
+        ]);
+        let mut bootstrap = setup_bootstrap_opts(&tmp, driver.clone(), mode, true);
+        // Metadata points at a missing file: only the deny check can produce this error.
+        bootstrap.config.skills.push(tekvra_config::SkillMetadata {
+            name: "review-api".to_string(),
+            description: "Review API".to_string(),
+            path: tmp.path().join("missing").join("SKILL.md"),
+            scope: "global".to_string(),
+        });
+        bootstrap.config.permission_rules.push(PermissionRule {
+            tool: "skill".to_string(),
+            pattern: "review-api".to_string(),
+            action: RuleAction::Deny,
+        });
+        let handle = spawn_session(bootstrap).expect("spawn session");
+        let mut rx = handle.subscribe();
+
+        submit_prompt(&handle, "Load it").await;
+        assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+        let requests = driver.recorded_requests();
+        let results = tool_result_texts(&requests.last().expect("request").1, "d1");
+        assert!(
+            results[0].contains("`skill` on `review-api` blocked by explicit `deny` rule"),
+            "{mode:?}: {}",
+            results[0]
+        );
+        assert!(
+            !results[0].contains("could not be read"),
+            "deny precedes file reads"
+        );
+    }
+}
+
+#[tokio::test]
+async fn skill_tool_definitions_are_identical_across_different_rosters() {
+    let mut serialized = Vec::new();
+    for with_skills in [false, true] {
+        let tmp = TempDir::new().expect("tempdir");
+        if with_skills {
+            write_skill_file(&global_skills_dir(&tmp), "alpha", "A", "alpha body");
+            write_skill_file(&global_skills_dir(&tmp), "beta", "B", "beta body");
+        }
+        let driver = ScriptedDriver::from_queue(vec![text_resp("ok")]);
+        let bootstrap = setup_bootstrap(&tmp, driver.clone(), PermissionMode::Build);
+        let handle = spawn_session(bootstrap).expect("spawn session");
+        let mut rx = handle.subscribe();
+        submit_prompt(&handle, "hello").await;
+        assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+        let requests = driver.recorded_requests();
+        serialized.push(tools_bytes(&requests.last().expect("request").1));
+    }
+    assert_eq!(serialized[0], serialized[1]);
+    assert!(
+        serialized[0].contains("\"skill\""),
+        "the static skill tool is always defined"
+    );
+}
+
+#[tokio::test]
+async fn skill_roster_refresh_appends_one_superseding_section_then_stays_quiet() {
+    let tmp = TempDir::new().expect("tempdir");
+    write_skill_file(
+        &global_skills_dir(&tmp),
+        "alpha",
+        "Alpha skill",
+        "alpha body",
+    );
+    write_skill_file(&global_skills_dir(&tmp), "beta", "Beta skill", "beta body");
+    let driver = ScriptedDriver::from_queue(vec![
+        text_resp("initial"),
+        text_resp("after refresh"),
+        text_resp("after second refresh"),
+    ]);
+    let bootstrap = setup_bootstrap(&tmp, driver.clone(), PermissionMode::Build);
+    assert_eq!(
+        bootstrap
+            .config
+            .skills
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha", "beta"]
+    );
+    let handle = spawn_session(bootstrap).expect("spawn session");
+    let mut rx = handle.subscribe();
+
+    submit_prompt(&handle, "initial").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    let prefix_before = message_bytes(
+        &driver
+            .recorded_requests()
+            .last()
+            .expect("request")
+            .1
+            .messages[0],
+    );
+
+    write_skill_file(
+        &global_skills_dir(&tmp),
+        "gamma",
+        "Gamma skill",
+        "gamma body",
+    );
+    handle
+        .send(SessionCommand::RefreshSkills)
+        .await
+        .expect("refresh");
+    let (skills, added, removed, withheld) = next_roster_event(&mut rx).await;
+    assert_eq!(added, vec!["gamma".to_string()]);
+    assert!(removed.is_empty());
+    assert_eq!(withheld, 0);
+    assert_eq!(
+        skills.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        vec!["alpha", "beta", "gamma"]
+    );
+
+    submit_prompt(&handle, "after refresh").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    let requests = driver.recorded_requests();
+    let request = &requests.last().expect("request").1;
+    assert_eq!(
+        message_bytes(&request.messages[0]),
+        prefix_before,
+        "prefix unchanged"
+    );
+    let text = flat_text(request);
+    assert_eq!(text.matches(ROSTER_REPLACED_MARKER).count(), 1);
+    assert!(text.contains("- alpha: Alpha skill"));
+    assert!(text.contains("- beta: Beta skill"));
+    assert!(text.contains("- gamma: Gamma skill"));
+    assert!(text.contains("<system-reminder>\nThe available skills changed after `/reload`."));
+
+    // A second refresh with an unchanged roster writes nothing.
+    handle
+        .send(SessionCommand::RefreshSkills)
+        .await
+        .expect("refresh again");
+    let (_, added, removed, _) = next_roster_event(&mut rx).await;
+    assert!(added.is_empty() && removed.is_empty());
+    submit_prompt(&handle, "after second refresh").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    let requests = driver.recorded_requests();
+    let text = flat_text(&requests.last().expect("request").1);
+    assert_eq!(text.matches(ROSTER_REPLACED_MARKER).count(), 1);
+}
+
+#[tokio::test]
+async fn skill_roster_refresh_removing_every_skill_says_none_available() {
+    let tmp = TempDir::new().expect("tempdir");
+    write_skill_file(
+        &global_skills_dir(&tmp),
+        "alpha",
+        "Alpha skill",
+        "alpha body",
+    );
+    let driver = ScriptedDriver::from_queue(vec![text_resp("initial"), text_resp("after removal")]);
+    let bootstrap = setup_bootstrap(&tmp, driver.clone(), PermissionMode::Build);
+    let handle = spawn_session(bootstrap).expect("spawn session");
+    let mut rx = handle.subscribe();
+
+    submit_prompt(&handle, "initial").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+
+    std::fs::remove_dir_all(global_skills_dir(&tmp).join("alpha")).expect("remove alpha");
+    handle
+        .send(SessionCommand::RefreshSkills)
+        .await
+        .expect("refresh");
+    let (skills, added, removed, _) = next_roster_event(&mut rx).await;
+    assert!(skills.is_empty());
+    assert!(added.is_empty());
+    assert_eq!(removed, vec!["alpha".to_string()]);
+
+    submit_prompt(&handle, "after removal").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    let requests = driver.recorded_requests();
+    let text = flat_text(&requests.last().expect("request").1);
+    assert_eq!(text.matches(ROSTER_REPLACED_MARKER).count(), 1);
+    assert!(text.contains("No skills are currently available."));
+}
+
+#[tokio::test]
+async fn skill_roster_section_survives_compaction_exactly_once() {
+    let tmp = TempDir::new().expect("tempdir");
+    write_skill_file(
+        &global_skills_dir(&tmp),
+        "alpha",
+        "Alpha skill",
+        "alpha body",
+    );
+    let driver = ScriptedDriver::from_fn(|_, _, req| {
+        if req.conversation_id.ends_with(":compact") {
+            text_resp("COMPACT_SUMMARY")
+        } else {
+            text_resp("Turn answer.")
+        }
+    });
+    let bootstrap = setup_bootstrap(&tmp, driver.clone(), PermissionMode::Build);
+    let handle = spawn_session(bootstrap).expect("spawn session");
+    let mut rx = handle.subscribe();
+
+    submit_prompt(&handle, "turn 0").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+
+    write_skill_file(
+        &global_skills_dir(&tmp),
+        "gamma",
+        "Gamma skill",
+        "gamma body",
+    );
+    handle
+        .send(SessionCommand::RefreshSkills)
+        .await
+        .expect("refresh");
+    let _ = next_roster_event(&mut rx).await;
+
+    // Push the superseding section out of the preserved tail, then compact.
+    for i in 1..=5 {
+        submit_prompt(&handle, &format!("turn {i}")).await;
+        assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    }
+    handle.send(SessionCommand::Compact).await.expect("compact");
+    loop {
+        if let Ok(SessionEvent::CompactionCompleted { .. }) = rx.recv().await {
+            break;
+        }
+    }
+    submit_prompt(&handle, "turn 6").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+
+    let requests = driver.recorded_requests();
+    let text = flat_text(&requests.last().expect("request").1);
+    assert_eq!(
+        text.matches(ROSTER_REPLACED_MARKER).count(),
+        1,
+        "roster restored exactly once after compaction"
+    );
+    assert!(text.contains("- gamma: Gamma skill"));
+}
+
+#[tokio::test]
+async fn untrusted_project_skills_are_withheld_until_trusted_and_refreshed() {
+    let tmp = TempDir::new().expect("tempdir");
+    write_skill_file(
+        &global_skills_dir(&tmp),
+        "review-api",
+        "Global review",
+        "GLOBAL_BODY_MARKER",
+    );
+    write_skill_file(
+        &project_skills_dir(&tmp),
+        "review-api",
+        "Project review",
+        "PROJECT_BODY_MARKER",
+    );
+    write_skill_file(
+        &project_skills_dir(&tmp),
+        "deploy",
+        "Deploy it",
+        "DEPLOY_BODY_MARKER",
+    );
+    let driver = ScriptedDriver::from_queue(vec![
+        text_resp("initial"),
+        tool_call_resp("w1", "skill", json!({ "name": "deploy" })),
+        text_resp("withheld answer"),
+        tool_call_resp("w2", "skill", json!({ "name": "review-api" })),
+        text_resp("project review loaded"),
+        tool_call_resp("w3", "skill", json!({ "name": "deploy" })),
+        text_resp("deploy loaded"),
+    ]);
+    // Pin the project root at the workspace (the host `/tmp` may itself contain a `.git`).
+    std::fs::create_dir_all(tmp.path().join("repo").join(".git")).expect("mkdir .git");
+    let bootstrap = setup_bootstrap_opts(&tmp, driver.clone(), PermissionMode::Build, false);
+    assert_eq!(bootstrap.config.project_root, tmp.path().join("repo"));
+    assert!(!bootstrap.config.project_trusted);
+    assert_eq!(bootstrap.config.withheld_skills, 2);
+    assert_eq!(
+        bootstrap
+            .config
+            .skills
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["review-api"],
+        "only the global skill is visible"
+    );
+    assert_eq!(bootstrap.config.skills[0].description, "Global review");
+    let handle = spawn_session(bootstrap).expect("spawn session");
+    let mut rx = handle.subscribe();
+
+    submit_prompt(&handle, "initial").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    let requests = driver.recorded_requests();
+    let initial_request = &requests.last().expect("request").1;
+    let prefix = flat_text(initial_request);
+    assert!(prefix.contains("- review-api: Global review"));
+    assert!(
+        !prefix.contains("deploy"),
+        "project skills withheld from the roster"
+    );
+    let tools_before = tools_bytes(initial_request);
+
+    submit_prompt(&handle, "load deploy").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    let requests = driver.recorded_requests();
+    let results = tool_result_texts(&requests.last().expect("request").1, "w1");
+    assert!(
+        results[0].contains("Unknown skill `deploy`"),
+        "withheld names are unknown: {}",
+        results[0]
+    );
+    assert!(
+        results[0].contains("2 project skill(s) are withheld until the folder is trusted"),
+        "{}",
+        results[0]
+    );
+
+    TrustStore::load(&tmp.path().join("state"))
+        .expect("load trust")
+        .grant_trust(&tmp.path().join("repo"))
+        .expect("grant trust");
+    handle
+        .send(SessionCommand::RefreshSkills)
+        .await
+        .expect("refresh");
+    let (skills, added, removed, withheld) = next_roster_event(&mut rx).await;
+    assert_eq!(withheld, 0);
+    assert_eq!(added, vec!["deploy".to_string()]);
+    assert!(removed.is_empty());
+    assert_eq!(
+        skills
+            .iter()
+            .map(|(n, d)| format!("{n}:{d}"))
+            .collect::<Vec<_>>(),
+        vec![
+            "deploy:Deploy it".to_string(),
+            "review-api:Project review".to_string()
+        ],
+        "the project skill overrides the global one"
+    );
+
+    submit_prompt(&handle, "load project review").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    let requests = driver.recorded_requests();
+    let request = &requests.last().expect("request").1;
+    assert_eq!(
+        tools_bytes(request),
+        tools_before,
+        "tool definitions unchanged"
+    );
+    let results = tool_result_texts(request, "w2");
+    assert!(results[0].contains("PROJECT_BODY_MARKER"), "{}", results[0]);
+    assert!(!results[0].contains("GLOBAL_BODY_MARKER"));
+
+    submit_prompt(&handle, "load deploy now").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    let requests = driver.recorded_requests();
+    let results = tool_result_texts(&requests.last().expect("request").1, "w3");
+    assert!(results[0].contains("DEPLOY_BODY_MARKER"), "{}", results[0]);
 }

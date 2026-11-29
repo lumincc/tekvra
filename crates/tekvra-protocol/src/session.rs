@@ -134,6 +134,9 @@ pub enum SessionCommand {
         /// New `provider/model` identifier.
         model: String,
     },
+    /// Rediscover the skill roster under the current folder trust and report the diff via
+    /// [`SessionEvent::SkillRosterUpdated`].
+    RefreshSkills,
 }
 
 /// Events broadcast by a `SessionHandle` to `tekvra-tui`, `tekvra-app-server`, and `tekvra-acp`.
@@ -292,6 +295,19 @@ pub enum SessionEvent {
         total: Option<f64>,
         /// Optional human-readable status.
         message: Option<String>,
+    },
+    /// The skill roster changed after a [`SessionCommand::RefreshSkills`] rediscovery.
+    SkillRosterUpdated {
+        /// Session/thread id.
+        thread_id: String,
+        /// Active roster as `(name, description-first-line)` pairs, name-sorted.
+        skills: Vec<(String, String)>,
+        /// Names added since the previous roster, name-sorted.
+        added: Vec<String>,
+        /// Names removed since the previous roster, name-sorted.
+        removed: Vec<String>,
+        /// Project-scope skill count withheld until the folder is trusted.
+        withheld: usize,
     },
     /// Turn finished (`completed`, `interrupted`, `failed`).
     TurnCompleted {

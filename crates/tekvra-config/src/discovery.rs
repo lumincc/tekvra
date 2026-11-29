@@ -107,16 +107,31 @@ pub fn merge_instructions_markdown(docs: &[InstructionDoc]) -> String {
     sections.join("\n\n")
 }
 
+/// Result of `SKILL.md` discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SkillDiscovery {
+    /// Available skills, name-sorted (later roots override earlier ones).
+    pub skills: Vec<SkillMetadata>,
+    /// Number of project skill packages withheld because the project is untrusted.
+    pub withheld: usize,
+}
+
 /// Discovers `SKILL.md` files from global (`<config>/skills`, `<home>/.agents/skills`,
 /// `<home>/.claude/skills`) and project (`<project_root>/.agents/skills`, `<project_root>/.claude/skills`)
 /// directories. Later entries with the same skill `name` override earlier ones cleanly.
+///
+/// When `project_trusted` is `false`, project roots are still scanned so their package count is
+/// reported in [`SkillDiscovery::withheld`], but their entries never enter the name map; a global
+/// skill shadowed by a withheld project skill therefore stays available.
 #[must_use]
 pub fn discover_skills(
     global_config_dir: &Path,
     home_dir: Option<&Path>,
     project_root: &Path,
-) -> Vec<SkillMetadata> {
+    project_trusted: bool,
+) -> SkillDiscovery {
     let mut by_name: BTreeMap<String, SkillMetadata> = BTreeMap::new();
+    let mut withheld = 0usize;
 
     let mut roots: Vec<(PathBuf, &str)> = vec![(global_config_dir.join("skills"), "global")];
     if let Some(home) = home_dir {
@@ -144,6 +159,10 @@ pub fn discover_skills(
             if !skill_md.is_file() {
                 continue;
             }
+            if scope == "project" && !project_trusted {
+                withheld += 1;
+                continue;
+            }
             let Ok(raw) = fs::read_to_string(&skill_md) else {
                 continue;
             };
@@ -165,7 +184,10 @@ pub fn discover_skills(
         }
     }
 
-    by_name.into_values().collect()
+    SkillDiscovery {
+        skills: by_name.into_values().collect(),
+        withheld,
+    }
 }
 
 fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> (String, String) {

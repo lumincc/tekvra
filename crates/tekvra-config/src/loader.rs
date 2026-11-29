@@ -115,6 +115,8 @@ pub struct ResolvedConfig {
     pub instructions: Vec<InstructionDoc>,
     /// Discovered `SKILL.md` metadata entries.
     pub skills: Vec<SkillMetadata>,
+    /// Number of project skill packages withheld because `project_root` is untrusted.
+    pub withheld_skills: usize,
     /// Candidate Lua entrypoints eligible to load ONLY when `lua_plugins_active()` is true.
     pub eligible_lua_entrypoints: Vec<PathBuf>,
     /// Diagnostic notices emitted during loading, migration, or trust filtering.
@@ -459,11 +461,24 @@ pub fn load_config(
 
     // 7. Discover hierarchical `AGENTS.md` and `SKILL.md`
     let instructions = discover_instructions(&paths.global_config_dir, &canonical_cwd);
-    let skills = discover_skills(
+    let skill_discovery = discover_skills(
         &paths.global_config_dir,
         paths.home_dir.as_deref(),
         &project_root,
+        project_trusted,
     );
+    if skill_discovery.withheld > 0 {
+        notices.push(ConfigNotice {
+            code: "untrusted_project_skills_withheld".to_string(),
+            message: format!(
+                "Withheld {} project skill(s) until folder trust is granted.",
+                skill_discovery.withheld
+            ),
+            path: None,
+        });
+    }
+    let skills = skill_discovery.skills;
+    let withheld_skills = skill_discovery.withheld;
 
     // 8. Per-server MCP timeout sanity: `0` would make the streaming budget fire
     //    instantly, so keep the built-in default and tell the user.
@@ -495,6 +510,7 @@ pub fn load_config(
         project_dotenv,
         instructions,
         skills,
+        withheld_skills,
         eligible_lua_entrypoints,
         notices,
     })

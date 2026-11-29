@@ -7,6 +7,7 @@ pub mod frame;
 pub mod goal_and_review;
 pub mod hooks;
 pub mod session;
+pub mod skills;
 pub mod steering;
 pub mod subagents;
 pub mod worktree;
@@ -24,6 +25,10 @@ pub use goal_and_review::{
 pub use hooks::{HookEvent, HookEventPayload, HookOutcome};
 pub use session::{
     PluginToolExecutor, SessionBootstrap, SessionHandle, SessionRuntimeState, spawn_session,
+};
+pub use skills::{
+    MAX_SKILL_BODY_BYTES, MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_ERROR_NAMES,
+    loaded_skills_in_frame, render_roster, render_skill_instructions, resolve_skill_call,
 };
 pub use steering::{
     SteeringAction, SteeringDetector, ToolFailureTracker, detect_abandoned_turn_intent,

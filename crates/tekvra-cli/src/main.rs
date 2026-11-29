@@ -1044,14 +1044,13 @@ async fn launch_interactive_tui(
     available_models: Vec<(String, String)>,
 ) -> Result<()> {
     let workspace_files = scan_workspace_mention_files(&resolved.cwd, 4_000);
-    let discovered_skills: Vec<(String, String)> = tekvra_config::discover_skills(
-        &resolved.paths.global_config_dir,
-        resolved.paths.home_dir.as_deref(),
-        &resolved.cwd,
-    )
-    .into_iter()
-    .map(|s| (s.name, s.description))
-    .collect();
+    // The loader's roster is already trust-gated and name-sorted; re-discovering here against
+    // `cwd` would bypass the gate and disagree with `/skill` in nested checkout roots.
+    let discovered_skills: Vec<(String, String)> = resolved
+        .skills
+        .iter()
+        .map(|s| (s.name.clone(), s.description.clone()))
+        .collect();
     let trust_state_dir = resolved.paths.state_dir.clone();
     let trust_cwd = resolved.cwd.clone();
 

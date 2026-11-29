@@ -335,6 +335,17 @@ pub fn build_tool_definitions_for_model(model: &ModelCapabilities) -> Vec<ToolDe
             }),
         ),
         (
+            "skill",
+            "Load a discovered SKILL.md by name and add its instructions to this conversation. Available skills are listed in the `<available_skills>` section of the developer instructions; load one only when the current task matches its description.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Exact skill name from the `<available_skills>` list." }
+                },
+                "required": ["name"]
+            }),
+        ),
+        (
             "todo_write",
             "Replace the session todo list with the complete list of steps. Every call replaces the previous list, so always send all items; `[]` clears it. Accepts at most 50 items with at most one `in_progress`; at most 200 characters per `content` and 80 per `activeForm`. The result is a short count summary, never an echo of the list.",
             json!({

@@ -428,6 +428,12 @@ pub enum ToolAction {
     },
     /// Appending a project-memory entry (`memory_save`).
     UpdateMemory,
+    /// Loading a discovered `SKILL.md` body by name (`skill`): a read of user-consented
+    /// content that is allowed in every mode and never prompts.
+    LoadSkill {
+        /// Exact skill name from the `<available_skills>` roster.
+        name: String,
+    },
 }
 
 /// Outcome of evaluating a [`ToolAction`] against modes, rules, and remembered grants.
@@ -521,6 +527,7 @@ impl PermissionEvaluator {
             }
             ToolAction::UpdateTodo => PermissionDecision::Allow,
             ToolAction::ReadWorkspace { .. } => PermissionDecision::Allow,
+            ToolAction::LoadSkill { .. } => PermissionDecision::Allow,
             ToolAction::WriteWorkspace { tool_name, .. } => {
                 if !self.mode.allows_workspace_writes() {
                     PermissionDecision::Deny {
@@ -871,6 +878,9 @@ impl PermissionEvaluator {
             ToolAction::UpdateMemory => self
                 .matches_rule("memory_save", "*", RuleAction::Deny)
                 .then(|| "`memory_save` blocked by explicit `deny` rule".to_string()),
+            ToolAction::LoadSkill { name } => self
+                .matches_rule("skill", name, RuleAction::Deny)
+                .then(|| format!("`skill` on `{name}` blocked by explicit `deny` rule")),
         }
     }
 

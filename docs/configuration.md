@@ -41,6 +41,8 @@ Inside the TUI, `/trust <status|allow|revoke>` dispatches the same operations ag
 
 - `AGENTS.md` and `AGENTS.override.md` are discovered from `~/.config/tekvra/` first, then in deterministic root-to-leaf order from the Git repository root down to the current working directory.
 - `SKILL.md` packages are discovered from `~/.config/tekvra/skills/`, `~/.agents/skills/`, `~/.claude/skills/`, `<repo>/.agents/skills/`, and `<repo>/.claude/skills/`.
+- Project-scope packages (`<repo>/.agents/skills/`, `<repo>/.claude/skills/`) are withheld until the folder is trusted: the loader emits `untrusted_project_skills_withheld` ("Withheld {n} project skill(s) until folder trust is granted.") and `/skill`, `--skill`, the `<available_skills>` roster, TUI completion, `skills/list`, and the model's `skill` tool all see one trusted roster. `/trust allow` followed by `/reload` makes them available in-session without a restart; a global skill shadowed by a withheld project skill stays visible.
+- The model loads a skill itself with the `skill { name }` tool (the exact `<skill_instructions>` block `/skill` injects, bounded at 64 KiB); `/reload` re-runs discovery, re-evaluates folder trust, and refreshes `/skill` completion (see `docs/tools-and-permissions.md`).
 
 ## External MCP Servers (`[mcp_servers.<name>]`)
 
