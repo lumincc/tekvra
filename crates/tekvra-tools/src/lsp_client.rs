@@ -1063,8 +1063,9 @@ fn completion_kind_name(kind: u64) -> &'static str {
 mod tests {
     use super::*;
 
-    fn native(relative: &str) -> String {
-        Path::new(relative).display().to_string()
+    /// The product prints native separators; build the expectation the same way.
+    fn native(path: &str) -> String {
+        path.replace('/', std::path::MAIN_SEPARATOR_STR)
     }
 
     #[test]
@@ -1077,7 +1078,7 @@ mod tests {
         // Outside the workspace: the whole path, never the bare URI.
         assert_eq!(
             uri_to_path("file:///usr/lib/rust/stdlib.rs", root),
-            Path::new("/usr/lib/rust/stdlib.rs").display().to_string()
+            native("/usr/lib/rust/stdlib.rs")
         );
         // Not a `file://` URI: verbatim.
         assert_eq!(

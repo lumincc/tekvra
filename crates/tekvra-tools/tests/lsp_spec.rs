@@ -522,8 +522,9 @@ async fn lsp_request_answers_features_with_one_based_positions_and_capped_lists(
     );
     let reg = NativeToolRegistry::new();
 
-    // Hover: the server's configuration request was answered with `null` before features ran,
-    // and the 1-based input reached the server 0-based.
+    // Hover: the server's configuration request was answered with `null` (the reply is written
+    // from a side task, so only its presence is asserted), and the 1-based input reached the
+    // server 0-based.
     let hover = request_text(
         &reg,
         &ctx,
@@ -533,14 +534,20 @@ async fn lsp_request_answers_features_with_one_based_positions_and_capped_lists(
     .await
     .expect("hover");
     assert_eq!(hover, "```rust\nfn sample() -> u8\n```");
+    let mut sequence = logged(&log);
+    sequence.retain(|l| l.as_str() != "cfg_reply=[null]");
     assert_eq!(
-        logged(&log),
+        sequence,
         [
             "initialize",
-            "cfg_reply=[null]",
             "textDocument/didOpen",
             "hover pos={\"character\": 4, \"line\": 2}",
         ]
+    );
+    assert!(
+        logged(&log).iter().any(|l| l == "cfg_reply=[null]"),
+        "configuration request answered: {:?}",
+        logged(&log)
     );
 
     // Definitions: workspace-relative inside the workspace, absolute outside; one server process.
@@ -553,12 +560,10 @@ async fn lsp_request_answers_features_with_one_based_positions_and_capped_lists(
     .await
     .expect("definition");
     let other = std::path::Path::new("src").join("other.rs");
+    let stdlib = "/usr/lib/rust/stdlib.rs".replace('/', std::path::MAIN_SEPARATOR_STR);
     assert_eq!(
         definitions,
-        format!(
-            "{other}:10:1\n/usr/lib/rust/stdlib.rs:42:3",
-            other = other.display()
-        )
+        format!("{other}:10:1\n{stdlib}:42:3", other = other.display())
     );
     let references = request_text(
         &reg,
