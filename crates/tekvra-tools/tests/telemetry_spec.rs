@@ -329,12 +329,7 @@ async fn otlp_export_failures_are_bounded_and_the_loop_keeps_running() {
     let (endpoint, mut requests) = spawn_collector(vec![SERVER_ERROR, OK]).await;
     let exporter = OtlpExporter::new(&config(&endpoint), tmp.path()).expect("exporter");
     let task_index = Arc::clone(&index);
-    let task = tokio::spawn(run_exports(
-        exporter,
-        task_index,
-        Duration::ZERO,
-        Duration::from_millis(50),
-    ));
+    let task = tokio::spawn(run_exports(exporter, task_index, Duration::from_millis(50)));
     for _ in 0..2 {
         tokio::time::timeout(Duration::from_secs(5), requests.recv())
             .await

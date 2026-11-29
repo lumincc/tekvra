@@ -4,13 +4,16 @@
 //!   and `init.lua` throws an unconditional error
 
 use std::collections::VecDeque;
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::State;
 use axum::routing::post;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 #[derive(Clone)]
@@ -1708,6 +1711,120 @@ async fn usage_subcommand_reports_table_json_and_csv_from_seeded_ledger() {
         empty_out.contains("no usage recorded"),
         "empty body: {empty_out}"
     );
+}
+
+/// Usage-metrics export runs in session-bearing CLI hosts only: `exec` posts the ledger at
+/// startup, the `acp` protocol host never contacts the collector.
+#[tokio::test]
+async fn telemetry_export_runs_for_exec_but_not_for_protocol_hosts() {
+    let base_url = spawn_mock_openai_server(vec!["TELEMETRY_EXPORT_OK"]).await;
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("repo");
+    let cfg_dir = tmp.path().join("cfg");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(ws.join(".git")).expect("mkdir .git");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+    std::fs::create_dir_all(&state_dir).expect("mkdir state");
+
+    // Collector: every connection is recorded and answered `200`.
+    let collector = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind collector");
+    let collector_port = collector.local_addr().expect("addr").port();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = collector.accept().await {
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+
+    std::fs::write(
+        cfg_dir.join("tekvra.toml"),
+        format!(
+            "version = 2\nmodel = \"openai/gpt-5.4-codex\"\n\n[telemetry.otlp]\nendpoint = \"http://127.0.0.1:{collector_port}/v1/metrics\"\n"
+        ),
+    )
+    .expect("write tekvra.toml");
+    std::fs::write(
+        cfg_dir.join("providers.toml"),
+        format!("version = 2\n\n[providers.openai]\nbase_url = \"{base_url}\"\n"),
+    )
+    .expect("write providers.toml");
+    // A non-empty ledger: nothing is exported for an empty one.
+    let index = tekvra_storage::StateIndex::open(&state_dir).expect("open state");
+    index
+        .record_usage(
+            "thr_seed",
+            "turn_1",
+            "prov/model-a",
+            &tekvra_protocol::TokenUsage {
+                input_tokens: 100,
+                cached_input_tokens: 0,
+                output_tokens: 10,
+                reasoning_tokens: 0,
+                cost_usd: 0.001,
+            },
+            1_700_000_000,
+        )
+        .expect("seed");
+
+    let bin = env!("CARGO_BIN_EXE_tekvra");
+    let out = Command::new(bin)
+        .current_dir(&ws)
+        .env("TEKVRA_CONFIG_DIR", &cfg_dir)
+        .env("TEKVRA_STATE_DIR", &state_dir)
+        .env("OPENAI_API_KEY", "sk-test-cli")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .args(["--no-plugins", "exec", "Export check"])
+        .output()
+        .await
+        .expect("run exec");
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let request = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("exec exports at startup")
+        .expect("channel");
+    assert!(
+        request.starts_with("POST /v1/metrics HTTP/1.1\r\n"),
+        "{request}"
+    );
+
+    // The protocol host serves (waiting for stdin) without contacting the collector.
+    let mut acp = Command::new(bin)
+        .current_dir(&ws)
+        .env("TEKVRA_CONFIG_DIR", &cfg_dir)
+        .env("TEKVRA_STATE_DIR", &state_dir)
+        .env("OPENAI_API_KEY", "sk-test-cli")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .args(["acp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn acp");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        acp.try_wait().expect("acp status").is_none(),
+        "acp must be serving, not exited"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), rx.recv())
+            .await
+            .is_err(),
+        "the acp host must not export usage metrics"
+    );
+    acp.kill().await.expect("kill acp");
+    let _ = acp.wait().await;
 }
 
 /// `tekvra doctor` reports parseable JSON checks (healthy state) and exits non-zero with a
