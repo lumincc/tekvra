@@ -43,6 +43,10 @@ pub struct OtlpConfig {
     pub auth_token_env_var: Option<String>,
     /// Per-request timeout in seconds.
     pub timeout_secs: u64,
+    /// Also export turn / tool-call trace spans (default `true`).
+    pub traces: bool,
+    /// Trace endpoint; defaults to `endpoint` with `/v1/metrics` swapped for `/v1/traces`.
+    pub traces_endpoint: Option<String>,
 }
 
 impl Default for OtlpConfig {
@@ -53,6 +57,8 @@ impl Default for OtlpConfig {
             headers: BTreeMap::new(),
             auth_token_env_var: None,
             timeout_secs: 10,
+            traces: true,
+            traces_endpoint: None,
         }
     }
 }

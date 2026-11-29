@@ -895,6 +895,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
             shared_state: runner_shared_state,
             is_turn_running,
             current_cancel,
+            trace_parent: Mutex::new(None),
             guide_inbox,
             replace_slot,
             title_done: false,
@@ -1015,6 +1016,8 @@ struct SessionActor {
     shared_state: Arc<Mutex<SessionRuntimeState>>,
     is_turn_running: Arc<AtomicBool>,
     current_cancel: Arc<Mutex<CancellationToken>>,
+    /// Parent of the running turn's tool spans; `None` between turns or with telemetry off.
+    trace_parent: Mutex<Option<tekvra_tools::telemetry::SpanContext>>,
     guide_inbox: Arc<Mutex<VecDeque<PendingUserInput>>>,
     replace_slot: Arc<Mutex<Option<PendingUserInput>>>,
     /// Set once the opt-in `JobRole::Title` background session title has run.
@@ -1414,10 +1417,24 @@ impl SessionActor {
         let mut turn_diffs: Vec<FileDiffEntry> = Vec::new();
         let mut final_status = "completed".to_string();
         let mut final_error: Option<String> = None;
+        let mut step_count: u32 = 0;
+        let turn_span = tekvra_tools::telemetry::trace_span(
+            None,
+            "turn",
+            &self.workspace_root,
+            &self.session_id,
+        );
+        *self
+            .trace_parent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = turn_span
+            .as_ref()
+            .map(tekvra_tools::telemetry::SpanHandle::context);
 
         let registry = NativeToolRegistry::new();
 
         'agent_loop: loop {
+            step_count += 1;
             if cancel_token.is_cancelled() {
                 final_status = "interrupted".to_string();
                 break;
@@ -1975,7 +1992,7 @@ impl SessionActor {
             HookEventPayload {
                 turn_id: Some(turn_id.clone()),
                 status: Some(final_status.clone()),
-                model: Some(active_model_for_hook),
+                model: Some(active_model_for_hook.clone()),
                 ..HookEventPayload::default()
             },
         );
@@ -1994,6 +2011,39 @@ impl SessionActor {
             .turn_id
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = String::new();
+        *self
+            .trace_parent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        if let Some(span) = turn_span {
+            span.end(
+                vec![
+                    ("tekvra.turn.id", turn_id.clone()),
+                    ("tekvra.turn.status", final_status.clone()),
+                    ("tekvra.turn.model", active_model_for_hook),
+                    ("tekvra.turn.steps", step_count.to_string()),
+                    ("tekvra.turn.used_tools", had_tool_execution.to_string()),
+                    (
+                        "tekvra.turn.input_tokens",
+                        turn_usage.input_tokens.to_string(),
+                    ),
+                    (
+                        "tekvra.turn.cached_input_tokens",
+                        turn_usage.cached_input_tokens.to_string(),
+                    ),
+                    (
+                        "tekvra.turn.output_tokens",
+                        turn_usage.output_tokens.to_string(),
+                    ),
+                    (
+                        "tekvra.turn.reasoning_tokens",
+                        turn_usage.reasoning_tokens.to_string(),
+                    ),
+                    ("tekvra.turn.cost_usd", turn_usage.cost_usd.to_string()),
+                ],
+                final_status != "completed" && final_status != "interrupted",
+            );
+        }
         let _ = self.event_tx.send(SessionEvent::TurnCompleted {
             thread_id: self.session_id.clone(),
             turn_id,
@@ -2299,7 +2349,16 @@ impl SessionActor {
             plan_markdown: Arc::clone(&self.plan_markdown),
         };
 
-        match registry.execute(&ctx, call_id, tool_name, &args).await {
+        let span = tekvra_tools::telemetry::trace_span(
+            *self
+                .trace_parent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            &format!("tool {tool_name}"),
+            &self.workspace_root,
+            &self.session_id,
+        );
+        let result = match registry.execute(&ctx, call_id, tool_name, &args).await {
             Ok(out) => Ok(out),
             Err(tekvra_tools::ToolsError::UnknownTool { .. }) => {
                 if let Some(plugin_exec) = &self.plugin_executor {
@@ -2309,7 +2368,21 @@ impl SessionActor {
                 }
             }
             Err(err) => Err(err.to_string()),
+        };
+        if let Some(span) = span {
+            span.end(
+                vec![
+                    ("tekvra.tool.name", tool_name.to_string()),
+                    ("tekvra.tool.call_id", call_id.to_string()),
+                    (
+                        "tekvra.tool.status",
+                        if result.is_ok() { "ok" } else { "error" }.to_string(),
+                    ),
+                ],
+                result.is_err(),
+            );
         }
+        result
     }
 
     /// Dispatches the `turn_started` hook with the turn id and routed model spec.
