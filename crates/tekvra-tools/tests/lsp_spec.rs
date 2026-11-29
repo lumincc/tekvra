@@ -505,8 +505,11 @@ async fn lsp_request_answers_features_with_one_based_positions_and_capped_lists(
     std::fs::create_dir_all(ws.join(".git")).expect("mkdir ws/.git");
     std::fs::create_dir_all(&state).expect("mkdir state");
     std::fs::write(ws.join("broken.rs"), "fn a() {\n    sample();\n}\n").expect("write file");
+    // The registry's `workspace_root` is canonical; hand the mock the same root so the URIs it
+    // echoes resolve back to workspace-relative paths on every platform.
+    let ws_canon = std::fs::canonicalize(&ws).expect("canonicalize ws");
     let log = ws.join("lsp_feature_log");
-    let config = feature_config(&write_feature_server(&tmp), &log, &ws);
+    let config = feature_config(&write_feature_server(&tmp), &log, &ws_canon);
     let ctx = make_ctx(
         ws.clone(),
         state,
@@ -514,7 +517,7 @@ async fn lsp_request_answers_features_with_one_based_positions_and_capped_lists(
         Vec::new(),
         Some(LspManager::new(
             [("mock".to_string(), config)].into_iter().collect(),
-            ws.clone(),
+            ws_canon.clone(),
         )),
     );
     let reg = NativeToolRegistry::new();
@@ -549,9 +552,13 @@ async fn lsp_request_answers_features_with_one_based_positions_and_capped_lists(
     )
     .await
     .expect("definition");
+    let other = std::path::Path::new("src").join("other.rs");
     assert_eq!(
         definitions,
-        "src/other.rs:10:1\n/usr/lib/rust/stdlib.rs:42:3"
+        format!(
+            "{other}:10:1\n/usr/lib/rust/stdlib.rs:42:3",
+            other = other.display()
+        )
     );
     let references = request_text(
         &reg,
