@@ -195,12 +195,13 @@ async fn otlp_export_posts_cumulative_totals_with_configured_headers() {
     // OTLP/JSON body: resource identity, cumulative monotonic sums, per-model data points.
     let body: Value =
         serde_json::from_str(request.split("\r\n\r\n").nth(1).expect("body")).expect("json body");
-    let resource = attributes(&json!({ "attributes": body["resource"]["attributes"] }));
+    let resource =
+        attributes(&json!({ "attributes": body["resourceMetrics"][0]["resource"]["attributes"] }));
     assert_eq!(resource["service.name"], "tekvra");
     assert_eq!(resource["service.version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(resource["service.instance.id"], exporter.instance_id());
     assert_eq!(exporter.instance_id().len(), 16);
-    let scope = &body["scopeMetrics"][0];
+    let scope = &body["resourceMetrics"][0]["scopeMetrics"][0];
     assert_eq!(scope["scope"]["name"], "tekvra.usage");
     let metrics = scope["metrics"].as_array().expect("metrics");
     let names = metrics
@@ -299,10 +300,10 @@ async fn otlp_export_skips_empty_ledgers_and_identifies_installations_stably() {
 
     let empty = build_otlp_metrics(&[], 7, "9.9.9", "instance");
     assert_eq!(
-        empty["resource"]["attributes"][1]["value"]["stringValue"],
+        empty["resourceMetrics"][0]["resource"]["attributes"][1]["value"]["stringValue"],
         "9.9.9"
     );
-    let metrics = empty["scopeMetrics"][0]["metrics"]
+    let metrics = empty["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
         .as_array()
         .expect("metrics");
     assert_eq!(metrics.len(), 3);

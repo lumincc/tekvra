@@ -428,7 +428,7 @@ while True:
     elif m == "textDocument/formatting":
         opts = msg["params"]["options"]
         log("formatting opts=" + json.dumps(opts, sort_keys=False))
-        if msg["params"]["textDocument"]["uri"].endswith("/clean.rs"):
+        if msg["params"]["textDocument"]["uri"].replace("\\", "/").endswith("/clean.rs"):
             send({"jsonrpc": "2.0", "id": mid, "result": None})
             continue
         lines = doc_text.split("\n")

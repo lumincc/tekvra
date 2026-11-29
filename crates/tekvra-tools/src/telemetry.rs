@@ -572,20 +572,22 @@ pub fn build_otlp_metrics(
         })
     };
     json!({
-        "resource": {
-            "attributes": [
-                attr("service.name", "tekvra"),
-                attr("service.version", version),
-                attr("service.instance.id", instance_id),
-            ],
-        },
-        "scopeMetrics": [{
-            "scope": { "name": "tekvra.usage" },
-            "metrics": [
-                sum("tekvra.llm.tokens", "Tokens recorded in the usage ledger, by kind and model.", "{token}", tokens),
-                sum("tekvra.llm.cost", "Estimated USD cost recorded in the usage ledger, by model.", "USD", cost),
-                sum("tekvra.llm.turns", "Turns recorded in the usage ledger, by model.", "{turn}", turns),
-            ],
+        "resourceMetrics": [{
+            "resource": {
+                "attributes": [
+                    attr("service.name", "tekvra"),
+                    attr("service.version", version),
+                    attr("service.instance.id", instance_id),
+                ],
+            },
+            "scopeMetrics": [{
+                "scope": { "name": "tekvra.usage" },
+                "metrics": [
+                    sum("tekvra.llm.tokens", "Tokens recorded in the usage ledger, by kind and model.", "{token}", tokens),
+                    sum("tekvra.llm.cost", "Estimated USD cost recorded in the usage ledger, by model.", "USD", cost),
+                    sum("tekvra.llm.turns", "Turns recorded in the usage ledger, by model.", "{turn}", turns),
+                ],
+            }],
         }],
     })
 }
