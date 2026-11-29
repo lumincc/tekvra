@@ -34,6 +34,8 @@ interval_secs = 300        # first export at session start, then every interval 
 timeout_secs = 10          # per-request budget (default 10)
 headers = { "x-tenant" = "acme" }                   # extra HTTP headers (optional)
 auth_token_env_var = "OTLP_TOKEN"                   # Authorization: Bearer <env value> (optional)
+traces = true                                      # also export turn / tool-call spans (default true)
+traces_endpoint = "https://otel.example:4318/v1/traces"  # optional; derived from `endpoint` when unset
 ```
 
 - Every export POSTs one `ExportMetricsServiceRequest` (`Content-Type: application/json`) with the
@@ -48,6 +50,16 @@ auth_token_env_var = "OTLP_TOKEN"                   # Authorization: Bearer <env
   disables the export with a warning instead of failing startup.
 - Runs in session-bearing hosts only: the TUI (`resume`/`fork` included), `exec`, and `review`.
   The `app-server` and `acp` protocol hosts never export.
+- Traces (default on; `traces = false` turns them off): each export also POSTs one
+  `ExportTraceServiceRequest` with the spans finished since the last export — a root `turn` span per
+  agent turn (`tekvra.turn.status|model|steps|used_tools|input_tokens|cached_input_tokens|output_tokens|reasoning_tokens|cost_usd`)
+  and one `tool <name>` child per model-initiated tool call (`tekvra.tool.name|call_id|status`). Every
+  span carries `tekvra.workspace` (`owner/repo` parsed from the `origin` remote in `.git/config`,
+  else the workspace directory name) and `tekvra.session.id`; tool arguments, paths, prompts, and
+  error text are never sent (failed spans set `status.code = 2` without a message). Spans are
+  buffered in memory (4096 max, oldest dropped) and sent 1024 per export to `traces_endpoint` — by
+  default the metrics endpoint with `/v1/metrics` replaced by `/v1/traces` (any other path gets
+  `/v1/traces` appended); a rejected trace export keeps its spans for the next interval.
 - `tekvra usage --json` rows include `turns` (ledger rows per group) alongside the token/cost totals.
 
 ## `tekvra memory` — project memory panel

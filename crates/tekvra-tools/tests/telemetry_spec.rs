@@ -12,7 +12,8 @@ use tekvra_config::{OtlpConfig, TelemetrySettings};
 use tekvra_protocol::TokenUsage;
 use tekvra_storage::StateIndex;
 use tekvra_tools::telemetry::{
-    ExportReport, OtlpExporter, build_otlp_metrics, run_exports, spawn_from_config,
+    ExportReport, OtlpExporter, build_otlp_metrics, install_trace_collector, run_exports,
+    spawn_from_config, trace_span,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -104,6 +105,8 @@ fn config(endpoint: &str) -> OtlpConfig {
         ]),
         auth_token_env_var: Some("TEKVRA_SPEC_UNSET_TOKEN".to_string()),
         timeout_secs: 5,
+        traces: true,
+        traces_endpoint: None,
     }
 }
 
@@ -141,6 +144,7 @@ fn point<'a>(metric: &'a Value, attrs: &[(&str, &str)]) -> &'a Value {
 
 #[tokio::test]
 async fn otlp_export_posts_cumulative_totals_with_configured_headers() {
+    let _trace_lock = trace_tests_lock().await;
     let tmp = TempDir::new().expect("tempdir");
     let index = open_index(&tmp);
     record(&index, "openai/gpt-a", "t1", &usage(100, 40, 20, 5, 0.01));
@@ -159,7 +163,8 @@ async fn otlp_export_posts_cumulative_totals_with_configured_headers() {
         report,
         ExportReport {
             models: 2,
-            data_points: 12
+            data_points: 12,
+            spans: 0
         }
     );
 
@@ -266,6 +271,7 @@ async fn otlp_export_posts_cumulative_totals_with_configured_headers() {
 /// elsewhere; an empty body still has the three metric families.
 #[tokio::test]
 async fn otlp_export_skips_empty_ledgers_and_identifies_installations_stably() {
+    let _trace_lock = trace_tests_lock().await;
     let tmp = TempDir::new().expect("tempdir");
     let index = open_index(&tmp);
     let (endpoint, mut requests) = spawn_collector(vec![OK]).await;
@@ -274,7 +280,8 @@ async fn otlp_export_skips_empty_ledgers_and_identifies_installations_stably() {
         exporter.export_once(&index).await.expect("export"),
         ExportReport {
             models: 0,
-            data_points: 0
+            data_points: 0,
+            spans: 0
         }
     );
     assert!(
@@ -311,6 +318,7 @@ async fn otlp_export_skips_empty_ledgers_and_identifies_installations_stably() {
 /// after a failure, and invalid or missing configuration starts nothing.
 #[tokio::test]
 async fn otlp_export_failures_are_bounded_and_the_loop_keeps_running() {
+    let _trace_lock = trace_tests_lock().await;
     let tmp = TempDir::new().expect("tempdir");
     let index = open_index(&tmp);
     record(&index, "openai/gpt-a", "t1", &usage(10, 0, 1, 0, 0.001));
@@ -383,4 +391,160 @@ async fn otlp_export_failures_are_bounded_and_the_loop_keeps_running() {
         otlp: Some(OtlpConfig::default()),
     };
     assert!(spawn_from_config(&invalid, tmp.path(), &index).is_none());
+}
+
+/// Every exporter drains the process-wide span sink, so the tests take turns.
+async fn trace_tests_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    LOCK.lock().await
+}
+
+fn body_of(raw: &str) -> Value {
+    serde_json::from_str(raw.split("\r\n\r\n").nth(1).expect("body")).expect("json body")
+}
+
+#[tokio::test]
+async fn otlp_export_posts_turn_and_tool_spans_to_the_derived_traces_endpoint() {
+    let _trace_lock = trace_tests_lock().await;
+    let tmp = TempDir::new().expect("tempdir");
+    let index = open_index(&tmp);
+    let collector = install_trace_collector();
+    collector.drain();
+    let (endpoint, mut requests) = spawn_collector(vec![OK]).await;
+    let workspace = tmp.path();
+    let turn = trace_span(None, "turn", workspace, "sess_trace").expect("collector");
+    let tool = trace_span(
+        Some(turn.context()),
+        "tool file_read",
+        workspace,
+        "sess_trace",
+    )
+    .expect("collector");
+    tool.end(
+        vec![
+            ("tekvra.tool.name", "file_read".to_string()),
+            ("tekvra.tool.call_id", "call_1".to_string()),
+            ("tekvra.tool.status", "ok".to_string()),
+        ],
+        false,
+    );
+    turn.end(vec![("tekvra.turn.status", "completed".to_string())], false);
+
+    // The ledger is empty: metrics are skipped, the spans still go out.
+    let exporter = OtlpExporter::new(&config(&endpoint), tmp.path()).expect("exporter");
+    assert_eq!(exporter.export_once(&index).await.expect("export").spans, 2);
+    let raw = requests.recv().await.expect("trace request");
+    assert!(raw.starts_with("POST /v1/traces HTTP/1.1\r\n"), "{raw}");
+    let lower = raw.to_ascii_lowercase();
+    assert!(lower.contains("content-type: application/json"), "{raw}");
+    assert!(lower.contains("x-tenant: acme"), "{raw}");
+    assert!(
+        lower.contains("authorization: bearer static-token"),
+        "{raw}"
+    );
+    let body = body_of(&raw);
+    assert_eq!(
+        body["resourceSpans"][0]["scopeSpans"][0]["scope"]["name"],
+        "tekvra.traces"
+    );
+    assert_eq!(
+        body["resourceSpans"][0]["resource"]["attributes"][0]["value"]["stringValue"],
+        "tekvra"
+    );
+    let spans = body["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .expect("spans");
+    assert_eq!(spans.len(), 2);
+    let slug = workspace.file_name().unwrap().to_string_lossy().to_string();
+    let tool_attrs = attributes(&spans[0]);
+    let turn_attrs = attributes(&spans[1]);
+    assert_eq!(spans[0]["name"], "tool file_read");
+    assert_eq!(spans[1]["name"], "turn");
+    assert_eq!(spans[0]["parentSpanId"], spans[1]["spanId"]);
+    assert_eq!(spans[0]["traceId"], spans[1]["traceId"]);
+    assert!(spans[1].get("parentSpanId").is_none());
+    assert_eq!(spans[0]["status"]["code"], 1);
+    assert_eq!(tool_attrs["tekvra.workspace"], slug);
+    assert_eq!(turn_attrs["tekvra.workspace"], slug);
+    assert_eq!(tool_attrs["tekvra.session.id"], "sess_trace");
+    assert_eq!(tool_attrs["tekvra.tool.call_id"], "call_1");
+    assert_eq!(tool_attrs["tekvra.tool.status"], "ok");
+    assert_eq!(turn_attrs["tekvra.turn.status"], "completed");
+
+    // Drained once: the next export has nothing to send and never connects.
+    assert_eq!(exporter.export_once(&index).await.expect("export").spans, 0);
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn otlp_export_buffers_spans_while_disabled_or_rejected_and_honors_a_custom_endpoint() {
+    let _trace_lock = trace_tests_lock().await;
+    let tmp = TempDir::new().expect("tempdir");
+    let index = open_index(&tmp);
+    let collector = install_trace_collector();
+    collector.drain();
+    let workspace = tmp.path();
+    trace_span(None, "turn", workspace, "sess_trace")
+        .expect("collector")
+        .end(vec![], false);
+
+    // `traces = false`: no trace request, the span stays buffered.
+    let (endpoint, mut requests) = spawn_collector(vec![OK]).await;
+    let mut disabled = config(&endpoint);
+    disabled.traces = false;
+    let exporter = OtlpExporter::new(&disabled, tmp.path()).expect("exporter");
+    assert_eq!(
+        exporter.export_once(&index).await.expect("export"),
+        ExportReport {
+            models: 0,
+            data_points: 0,
+            spans: 0
+        }
+    );
+    assert!(requests.try_recv().is_err());
+    assert_eq!(collector.pending(usize::MAX).len(), 1);
+
+    // A rejected export is a bounded error naming the traces endpoint; the span is kept.
+    let (endpoint, _rejected) = spawn_collector(vec![SERVER_ERROR]).await;
+    let exporter = OtlpExporter::new(&config(&endpoint), tmp.path()).expect("exporter");
+    let err = exporter
+        .export_once(&index)
+        .await
+        .expect_err("500 must fail");
+    assert!(
+        err.contains("/v1/traces") && err.contains("HTTP 500"),
+        "{err}"
+    );
+    assert!(!err.contains("static-token"), "{err}");
+    assert_eq!(collector.pending(usize::MAX).len(), 1);
+
+    // `traces_endpoint` is used verbatim, independently of the metrics endpoint.
+    let (traces, mut requests) = spawn_collector(vec![OK]).await;
+    let mut custom = config("http://127.0.0.1:9/v1/metrics");
+    custom.traces_endpoint = Some(traces.replace("/v1/metrics", "/v1/traces"));
+    let exporter = OtlpExporter::new(&custom, tmp.path()).expect("exporter");
+    assert_eq!(exporter.export_once(&index).await.expect("export").spans, 1);
+    assert!(
+        requests
+            .recv()
+            .await
+            .expect("trace request")
+            .starts_with("POST /v1/traces HTTP/1.1\r\n")
+    );
+    assert!(collector.pending(usize::MAX).is_empty());
+
+    // A malformed custom endpoint disables the export with a message naming the setting.
+    let mut bad = config("https://collector.example/v1/metrics");
+    bad.traces_endpoint = Some("ftp://collector.example/v1/traces".to_string());
+    let err = OtlpExporter::new(&bad, tmp.path()).expect_err("scheme");
+    assert!(
+        err.contains("traces_endpoint") && err.contains("http://"),
+        "{err}"
+    );
+    bad.traces_endpoint = Some("not a url".to_string());
+    assert!(
+        OtlpExporter::new(&bad, tmp.path())
+            .expect_err("url")
+            .contains("not a valid URL")
+    );
 }

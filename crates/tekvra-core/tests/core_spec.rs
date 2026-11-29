@@ -1949,3 +1949,77 @@ async fn fallback_chain_walks_on_hard_failure_and_exhaustion_fails_named() {
     );
     drop(bootstrap3);
 }
+
+#[tokio::test]
+async fn turns_and_tool_calls_emit_trace_spans_attributed_to_the_workspace() {
+    let collector = tekvra_tools::telemetry::install_trace_collector();
+    collector.drain();
+    let tmp = TempDir::new().expect("tempdir");
+    let driver = ScriptedDriver::from_queue(vec![
+        tool_call_resp("trace_t1", "file_read", json!({ "path": "notes.txt" })),
+        text_resp("read it"),
+    ]);
+    let bootstrap = setup_bootstrap(&tmp, driver, PermissionMode::Auto);
+    let workspace = bootstrap.workspace_root.clone();
+    std::fs::create_dir_all(workspace.join(".git")).expect("mkdir .git");
+    std::fs::write(
+        workspace.join(".git").join("config"),
+        "[remote \"origin\"]\n\turl = https://github.com/acme/widgets.git\n",
+    )
+    .expect("git config");
+    std::fs::write(workspace.join("notes.txt"), "hello\n").expect("notes");
+    let handle = spawn_session(bootstrap).expect("spawn session");
+    let mut rx = handle.subscribe();
+    handle
+        .send(SessionCommand::SubmitInput {
+            prompt: "read notes.txt".to_string(),
+            delivery: InputDeliveryMode::Next,
+            images: Vec::new(),
+        })
+        .await
+        .expect("submit");
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+
+    let spans = collector.drain();
+    let tool = spans
+        .iter()
+        .find(|span| {
+            span.attributes
+                .iter()
+                .any(|(key, value)| *key == "tekvra.tool.call_id" && value == "trace_t1")
+        })
+        .expect("tool span");
+    let turn = spans
+        .iter()
+        .find(|span| Some(span.context) == tool.parent)
+        .expect("turn span");
+    fn attrs(span: &tekvra_tools::telemetry::TraceSpan) -> std::collections::BTreeMap<&str, &str> {
+        span.attributes
+            .iter()
+            .map(|(key, value)| (*key, value.as_str()))
+            .collect()
+    }
+    assert_eq!(tool.name, "tool file_read");
+    assert!(!tool.error);
+    assert!(turn.parent.is_none());
+    assert!(turn.end_nanos >= tool.end_nanos);
+    let tool_attrs = attrs(tool);
+    let turn_attrs = attrs(turn);
+    assert_eq!(tool_attrs["tekvra.tool.name"], "file_read");
+    assert_eq!(tool_attrs["tekvra.tool.status"], "ok");
+    assert_eq!(tool_attrs["tekvra.workspace"], "acme/widgets");
+    assert_eq!(turn_attrs["tekvra.workspace"], "acme/widgets");
+    assert_eq!(tool_attrs["tekvra.session.id"], handle.session_id());
+    assert_eq!(turn_attrs["tekvra.session.id"], handle.session_id());
+    assert_eq!(turn_attrs["tekvra.turn.status"], "completed");
+    assert_eq!(turn_attrs["tekvra.turn.used_tools"], "true");
+    assert_eq!(turn_attrs["tekvra.turn.steps"], "2");
+    assert!(
+        turn_attrs["tekvra.turn.input_tokens"]
+            .parse::<u64>()
+            .expect("tokens")
+            > 0
+    );
+    assert!(!turn_attrs.contains_key("tekvra.turn.error"));
+    assert!(!tool_attrs.values().any(|value| value.contains("notes.txt")));
+}

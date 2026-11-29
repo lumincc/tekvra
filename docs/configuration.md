@@ -181,7 +181,8 @@ spend_limit_window = "session"        # "session" (default) or "day"
 Presence of `[telemetry.otlp]` in the global `tekvra.toml` enables periodic OTLP/HTTP JSON export of
 the spend ledger; a project-level `[telemetry]` table is ignored with a `project_telemetry_ignored`
 notice so a repository can never redirect usage data. Only session-bearing hosts export (the TUI,
-`exec`, `review`); `app-server` and `acp` do not. See
+`exec`, `review`); `app-server` and `acp` do not. Trace spans (per turn and per tool call, attributed
+by repository slug) ride the same export unless `traces = false`. See
 [usage-and-cost.md](usage-and-cost.md#otlp-metrics-export-telemetryotlp) for the request shape.
 
 ```toml
@@ -191,6 +192,8 @@ interval_secs = 300                               # default 300; must be >= 1
 timeout_secs = 10                                 # default 10; must be >= 1
 headers = { "x-tenant" = "acme" }                 # optional extra headers
 auth_token_env_var = "OTLP_TOKEN"                 # optional; sends Authorization: Bearer <value>
+traces = true                                    # default true; per-turn / per-tool-call spans
+traces_endpoint = "https://otel.example:4318/v1/traces"  # optional; derived from `endpoint` when unset
 ```
 
 ## Task Auto-Merge Gate (`agent.allow_task_auto_merge`)
