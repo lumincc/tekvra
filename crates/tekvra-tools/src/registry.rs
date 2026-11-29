@@ -1,6 +1,7 @@
 //! Zero-Lua native built-in tool registry (`NativeToolRegistry`) and model-aligned
 //! single-editor tool schema roster (`apply_patch` vs `file_edit` + `file_write`).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -13,8 +14,8 @@ use tekvra_storage::{StateIndex, WorkspaceSnapshotStore};
 
 use crate::ToolsError;
 use crate::fs_tools::{
-    FileEditSpec, WorkspacePathLocks, extract_file_outline, file_edit, file_glob, file_grep,
-    file_read, file_write, view_image,
+    FileEditSpec, ReadStamps, WorkspacePathLocks, extract_file_outline, file_edit, file_glob,
+    file_grep, file_read, file_write, view_image,
 };
 use crate::lsp_client::{
     ApplyPlan, LspManager, build_apply_request, build_feature_request, format_feature_result,
@@ -34,6 +35,79 @@ pub const MAX_TODO_ITEMS: usize = 50;
 pub const MAX_TODO_CONTENT_CHARS: usize = 200;
 /// Maximum character count of one `todo_write` item `activeForm`.
 pub const MAX_TODO_ACTIVE_FORM_CHARS: usize = 80;
+
+/// Run-scoped tool allowlist/denylist (`--allowed-tools` / `--disallowed-tools`).
+///
+/// Enforced at dispatch, before the permission ladder and before any approval prompt, so
+/// neither `permissions.toml` `ask`/`allow` rules, remembered grants, nor the active
+/// [`PermissionMode`](tekvra_protocol::PermissionMode) can widen it. `deny` wins over `allow`,
+/// and `permissions.toml` `deny` rules keep winning over both. An empty scope
+/// ([`ToolScope::default`]) changes nothing.
+///
+/// `batch` is scoped as one tool and each of its sub-calls is scoped again under the same
+/// context; `code` is one tool — MCP calls made inside it keep their own permission ladder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolScope {
+    /// When `Some`, only these tool names are callable.
+    pub allow: Option<BTreeSet<String>>,
+    /// Tool names that are always denied, even when also present in `allow`.
+    pub deny: BTreeSet<String>,
+}
+
+impl ToolScope {
+    /// Builds a scope from an optional allowlist and a denylist.
+    #[must_use]
+    pub fn new(allow: Option<BTreeSet<String>>, deny: BTreeSet<String>) -> Self {
+        Self { allow, deny }
+    }
+
+    /// Returns `true` when neither an allowlist nor a denylist is configured.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.allow.is_none() && self.deny.is_empty()
+    }
+
+    /// Returns `true` when `tool_name` may be dispatched under this scope.
+    #[must_use]
+    pub fn allows(&self, tool_name: &str) -> bool {
+        self.check(tool_name).is_ok()
+    }
+
+    /// Rejects `tool_name` when it is outside this scope.
+    ///
+    /// # Errors
+    /// [`ToolsError::PermissionDenied`] naming the tool and, for an allowlist miss, the
+    /// sorted allowed set.
+    pub fn check(&self, tool_name: &str) -> Result<(), ToolsError> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        if self.deny.contains(tool_name) {
+            return Err(ToolsError::PermissionDenied {
+                message: format!("`{tool_name}` blocked by --disallowed-tools"),
+            });
+        }
+        if let Some(allow) = &self.allow
+            && !allow.contains(tool_name)
+        {
+            let listed = if allow.is_empty() {
+                "<none>".to_string()
+            } else {
+                allow
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            return Err(ToolsError::PermissionDenied {
+                message: format!(
+                    "tool `{tool_name}` is not enabled by --allowed-tools (allowed: {listed})"
+                ),
+            });
+        }
+        Ok(())
+    }
+}
 
 /// Host callback invoked when a tool call requires interactive user approval (`ApprovalPrompt`).
 #[async_trait]
@@ -87,6 +161,20 @@ pub struct ToolExecutionContext {
     pub plan_markdown: Arc<Mutex<String>>,
     /// Latest session todo list stored via `todo_write` (replace-all).
     pub todos: Arc<Mutex<Vec<TodoItem>>>,
+    /// Run-scoped tool allowlist/denylist checked before the permission ladder.
+    pub tool_scope: ToolScope,
+    /// Session-owned read stamps for `file_read`/mutation stale-read protection, shared with
+    /// every subagent session.
+    pub read_stamps: ReadStamps,
+}
+
+impl ToolExecutionContext {
+    /// Read-stamp map in force for this call, or `None` when `[agent].stale_read_check` is off
+    /// (both the pre-write check and the stamp update are skipped).
+    #[must_use]
+    pub fn active_read_stamps(&self) -> Option<&ReadStamps> {
+        self.settings.stale_read_check.then_some(&self.read_stamps)
+    }
 }
 
 /// Builds the prompt-cache-stable LLM [`ToolDefinition`] roster for `model`.
@@ -460,6 +548,9 @@ impl NativeToolRegistry {
         tool_name: &str,
         args: &Value,
     ) -> Result<ToolOutput, ToolsError> {
+        // Run-scoped allow/deny list first: no argument parsing, no permission prompt, and no
+        // permission-ladder rule or mode can widen it.
+        ctx.tool_scope.check(tool_name)?;
         match tool_name {
             "file_read" => {
                 let path = req_str(args, "path")?;
@@ -480,7 +571,13 @@ impl NativeToolRegistry {
                     .get("max_lines")
                     .and_then(Value::as_u64)
                     .map(|v| v as usize);
-                file_read(&ctx.workspace_root, Path::new(path), start, max)
+                file_read(
+                    &ctx.workspace_root,
+                    Path::new(path),
+                    start,
+                    max,
+                    ctx.active_read_stamps(),
+                )
             }
             "file_write" => {
                 let path = req_str(args, "path")?;
@@ -502,6 +599,7 @@ impl NativeToolRegistry {
                     content,
                     &ctx.path_locks,
                     ctx.snapshots.as_ref(),
+                    ctx.active_read_stamps(),
                 )
                 .await
             }
@@ -534,6 +632,7 @@ impl NativeToolRegistry {
                     },
                     &ctx.path_locks,
                     ctx.snapshots.as_ref(),
+                    ctx.active_read_stamps(),
                 )
                 .await
             }
@@ -572,6 +671,7 @@ impl NativeToolRegistry {
                     patch_text,
                     &ctx.path_locks,
                     ctx.snapshots.as_ref(),
+                    ctx.active_read_stamps(),
                 )
                 .await
             }

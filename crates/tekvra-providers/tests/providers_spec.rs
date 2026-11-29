@@ -9,10 +9,11 @@ use tekvra_config::{CliConfigOverrides, ConfigPaths, load_config};
 use tekvra_protocol::PermissionMode;
 use tekvra_providers::{
     AccountCandidate, AccountPin, AccountPool, CompletionRequest, CredentialStore,
-    HttpProviderDriver, JobRole, LoopbackOAuthListener, MessagePart, MessageRole, ModelRouter,
-    ProviderDefinition, ProviderDriver, ProviderMessage, ProviderRegistry, SecretToken,
-    ToolDefinition, WireProtocol, build_anthropic_messages_payload, build_chat_completions_payload,
-    build_gemini_payload, build_openai_responses_payload, exchange_oauth_token, generate_pkce_pair,
+    HttpProviderDriver, IssuerCheck, JobRole, LoopbackOAuthListener, MessagePart, MessageRole,
+    ModelRouter, ProviderDefinition, ProviderDriver, ProviderMessage, ProviderRegistry,
+    SecretToken, ToolDefinition, WireProtocol, build_anthropic_messages_payload,
+    build_chat_completions_payload, build_gemini_payload, build_openai_responses_payload,
+    exchange_oauth_token, generate_pkce_pair,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -552,6 +553,129 @@ fast = "openai/gpt-5.4-mini"
 
     let (_, fast_model) = router.route(JobRole::Fast).expect("route Fast");
     assert_eq!(fast_model.spec, "openai/gpt-5.4-mini");
+}
+
+#[tokio::test]
+async fn oauth_loopback_issuer_check_and_pinned_port_bind() {
+    async fn accept_with(
+        listener: LoopbackOAuthListener,
+        callback: String,
+        expected: &str,
+        required: bool,
+    ) -> (Result<String, tekvra_providers::ProviderError>, u16) {
+        let client = tokio::spawn(async move {
+            reqwest::Client::new()
+                .get(callback)
+                .send()
+                .await
+                .expect("callback GET")
+                .status()
+                .as_u16()
+        });
+        let result = listener
+            .accept_authorization_code_checked(Some(IssuerCheck { expected, required }))
+            .await;
+        let status = client.await.expect("callback client");
+        (result, status)
+    }
+
+    fn callback(listener: &LoopbackOAuthListener, auth_url: &str, iss: Option<&str>) -> String {
+        let state = tekvra_providers_url_query(auth_url)
+            .remove("state")
+            .expect("state");
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        serializer
+            .append_pair("code", "code-1")
+            .append_pair("state", &state);
+        if let Some(iss) = iss {
+            serializer.append_pair("iss", iss);
+        }
+        format!("{}?{}", listener.redirect_uri(), serializer.finish())
+    }
+
+    async fn bind_new() -> (LoopbackOAuthListener, String) {
+        LoopbackOAuthListener::bind(
+            "https://as.example.com/authorize",
+            "client-1",
+            &generate_pkce_pair().1,
+            None,
+            &[],
+        )
+        .await
+        .expect("bind loopback")
+    }
+
+    let issuer = "https://as.example.com";
+    let wrong = "https://evil.example.com";
+
+    // Required (`authorization_response_iss_parameter_supported: true`) and missing: refused.
+    let (listener, auth_url) = bind_new().await;
+    let url = callback(&listener, &auth_url, None);
+    let (result, status) = accept_with(listener, url, issuer, true).await;
+    let err = result.expect_err("a required missing `iss` is refused");
+    assert!(err.to_string().contains("`iss`"), "{err}");
+    assert!((400..500).contains(&status), "{status}");
+
+    // Present but different: refused before the code is returned (required or not).
+    for required in [true, false] {
+        let (listener, auth_url) = bind_new().await;
+        let url = callback(&listener, &auth_url, Some(wrong));
+        let (result, status) = accept_with(listener, url, issuer, required).await;
+        let err = result.expect_err("a mismatched `iss` is refused");
+        assert!(err.to_string().contains("mismatch"), "{err}");
+        assert!((400..500).contains(&status), "{status}");
+    }
+
+    // Not required and absent: accepted; present and equal: accepted.
+    let (listener, auth_url) = bind_new().await;
+    let url = callback(&listener, &auth_url, None);
+    let (result, status) = accept_with(listener, url, issuer, false).await;
+    assert_eq!(result.expect("absent optional `iss` is accepted"), "code-1");
+    assert_eq!(status, 200);
+    let (listener, auth_url) = bind_new().await;
+    let url = callback(&listener, &auth_url, Some(issuer));
+    let (result, status) = accept_with(listener, url, issuer, true).await;
+    assert_eq!(result.expect("matching `iss` is accepted"), "code-1");
+    assert_eq!(status, 200);
+
+    // `state` is still checked first: its mismatch wins over a missing `iss`.
+    let (listener, auth_url) = bind_new().await;
+    let mut parsed = url::Url::parse(&callback(&listener, &auth_url, None)).expect("callback url");
+    parsed.set_query(Some("code=code-1&state=not-the-issued-state"));
+    let (result, status) = accept_with(listener, parsed.to_string(), issuer, true).await;
+    let err = result.expect_err("state mismatch must fail");
+    assert!(err.to_string().contains("state mismatch"), "{err}");
+    assert!((400..500).contains(&status), "{status}");
+
+    // `bind_at` uses the requested port and errors naming `host:port` when it is busy.
+    let busy = TcpListener::bind("127.0.0.1:0").await.expect("busy port");
+    let busy_port = busy.local_addr().expect("addr").port();
+    let err = LoopbackOAuthListener::bind_at("127.0.0.1", busy_port)
+        .await
+        .expect_err("a busy pinned port must fail");
+    let message = err.to_string();
+    assert!(
+        message.contains(&format!("127.0.0.1:{busy_port}")),
+        "{message}"
+    );
+    drop(busy);
+    let probe = TcpListener::bind("127.0.0.1:0").await.expect("free port");
+    let free_port = probe.local_addr().expect("addr").port();
+    drop(probe);
+    let pinned = LoopbackOAuthListener::bind_at("127.0.0.1", free_port)
+        .await
+        .expect("pinned bind");
+    assert_eq!(
+        pinned.redirect_uri(),
+        format!("http://127.0.0.1:{free_port}/auth/callback")
+    );
+    // `bind` keeps the ephemeral port.
+    let (ephemeral, _) = bind_new().await;
+    assert!(
+        ephemeral.redirect_uri().starts_with("http://127.0.0.1:"),
+        "{}",
+        ephemeral.redirect_uri()
+    );
 }
 
 #[tokio::test]

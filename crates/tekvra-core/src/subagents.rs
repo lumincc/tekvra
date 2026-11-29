@@ -13,6 +13,7 @@ use tekvra_protocol::{
 };
 use tekvra_providers::{JobRole, ModelRouter, ProviderDriver};
 use tekvra_storage::{RolloutLog, RolloutRecord, StateIndex};
+use tekvra_tools::{ReadStamps, ToolScope};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -103,6 +104,12 @@ pub struct SubagentManager {
     tasks: Arc<Mutex<BTreeMap<String, LiveSubagent>>>,
     /// Nesting depth of THIS session (`0` = top-level); children spawn at `depth + 1`.
     depth: u32,
+    /// Per-turn agent-turn cap inherited by every child (`--max-turns`).
+    max_agent_turns: Option<u32>,
+    /// Run-scoped tool allow/deny list inherited by every child.
+    tool_scope: ToolScope,
+    /// Parent's read-stamp map, shared with every child session.
+    read_stamps: ReadStamps,
 }
 
 /// Construction dependencies for [`SubagentManager`].
@@ -125,6 +132,12 @@ pub struct SubagentManagerDeps {
     pub parent_wakeup_tx: mpsc::UnboundedSender<BackgroundSubagentNotice>,
     /// Nesting depth of the parent session (`0` = top-level session).
     pub depth: u32,
+    /// Per-turn agent-turn cap inherited by spawned children (`--max-turns`).
+    pub max_agent_turns: Option<u32>,
+    /// Run-scoped tool allow/deny list inherited by spawned children.
+    pub tool_scope: ToolScope,
+    /// Parent session's read-stamp map, shared with spawned children.
+    pub read_stamps: ReadStamps,
 }
 
 impl SubagentManager {
@@ -142,6 +155,9 @@ impl SubagentManager {
             parent_wakeup_tx: deps.parent_wakeup_tx,
             tasks: Arc::new(Mutex::new(BTreeMap::new())),
             depth: deps.depth,
+            max_agent_turns: deps.max_agent_turns,
+            tool_scope: deps.tool_scope,
+            read_stamps: deps.read_stamps,
         }
     }
 
@@ -223,6 +239,9 @@ impl SubagentManager {
             extra_plugin_tools: Vec::new(),
             allow_subagents,
             subagent_depth: child_depth,
+            max_agent_turns: self.max_agent_turns,
+            tool_scope: self.tool_scope.clone(),
+            read_stamps: Some(Arc::clone(&self.read_stamps)),
         };
 
         let handle = spawn_session(bootstrap)?;

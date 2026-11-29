@@ -21,8 +21,12 @@ use tekvra_tools::mcp_client::ConfiguredMcpGateway;
 use tekvra_tools::{McpElicitationHook, McpGateway, McpSamplingHook, McpServerHooks};
 use url::Url;
 
-/// Pinned npm version of `@modelcontextprotocol/server-everything`.
+/// Pinned npm version of `@modelcontextprotocol/server-everything` for the dual-era suites.
 pub const SERVER_EVERYTHING_VERSION: &str = "2.4.0";
+
+/// Newest pinned release that still answers the `server/discover` probe with `-32601` (the
+/// republished 2.x line is dual-era, so a 2025-era contract run must launch this one).
+pub const LEGACY_SERVER_EVERYTHING_VERSION: &str = "2026.8.31";
 /// Pinned npm package name.
 pub const SERVER_EVERYTHING_PACKAGE: &str = "@modelcontextprotocol/server-everything";
 /// Fixed sampling completion text the harness answers `sampling/createMessage` with.
@@ -78,6 +82,7 @@ impl std::error::Error for Unsupported {}
 /// and the live child process (HTTP mode only).
 pub struct EverythingServer {
     mode: EverythingMode,
+    version: String,
     server_info: Option<Value>,
     protocol_version: Option<String>,
     base_url: Option<Url>,
@@ -89,6 +94,7 @@ impl std::fmt::Debug for EverythingServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EverythingServer")
             .field("mode", &self.mode)
+            .field("version", &self.version)
             .field("protocol_version", &self.protocol_version)
             .field("base_url", &self.base_url)
             .finish_non_exhaustive()
@@ -137,13 +143,25 @@ impl EverythingServer {
 /// Returns [`Unsupported`] when `npx` is missing, the package cannot be launched (for example no
 /// network and an empty npm cache), or the server does not become ready in time.
 pub fn spawn_everything(mode: EverythingMode) -> Result<EverythingServer, Unsupported> {
+    spawn_everything_versioned(mode, SERVER_EVERYTHING_VERSION)
+}
+
+/// Spawns a specific `server-everything` release in `mode` (see
+/// [`LEGACY_SERVER_EVERYTHING_VERSION`]).
+///
+/// # Errors
+/// Same conditions as [`spawn_everything`].
+pub fn spawn_everything_versioned(
+    mode: EverythingMode,
+    version: &str,
+) -> Result<EverythingServer, Unsupported> {
     let temp = tempfile::TempDir::new().map_err(|err| Unsupported {
         mode,
         reason: format!("cannot create temp dir: {err}"),
     })?;
     match mode {
-        EverythingMode::Stdio => spawn_stdio(mode, temp),
-        EverythingMode::StreamableHttp => spawn_http(mode, temp),
+        EverythingMode::Stdio => spawn_stdio(mode, version.to_string(), temp),
+        EverythingMode::StreamableHttp => spawn_http(mode, version.to_string(), temp),
     }
 }
 
@@ -162,7 +180,7 @@ pub fn server_config(server: &EverythingServer) -> Value {
             config["command"] = json!("npx");
             config["args"] = json!([
                 "-y",
-                format!("{SERVER_EVERYTHING_PACKAGE}@{SERVER_EVERYTHING_VERSION}"),
+                format!("{SERVER_EVERYTHING_PACKAGE}@{}", server.version),
                 EverythingMode::Stdio.argv(),
             ]);
         }
@@ -335,10 +353,11 @@ pub async fn connect(
 
 fn spawn_stdio(
     mode: EverythingMode,
+    version: String,
     temp: tempfile::TempDir,
 ) -> Result<EverythingServer, Unsupported> {
     let mut child = Command::new("npx")
-        .args(npx_arguments(mode))
+        .args(npx_arguments(mode, &version))
         .current_dir(temp.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -430,6 +449,7 @@ fn spawn_stdio(
 
     Ok(EverythingServer {
         mode,
+        version,
         server_info: Some(server_info),
         protocol_version,
         base_url: None,
@@ -440,6 +460,7 @@ fn spawn_stdio(
 
 fn spawn_http(
     mode: EverythingMode,
+    version: String,
     temp: tempfile::TempDir,
 ) -> Result<EverythingServer, Unsupported> {
     let port = free_port().map_err(|err| Unsupported {
@@ -447,7 +468,7 @@ fn spawn_http(
         reason: format!("cannot reserve a loopback port: {err}"),
     })?;
     let mut child = Command::new("npx")
-        .args(npx_arguments(mode))
+        .args(npx_arguments(mode, &version))
         .env("PORT", port.to_string())
         .env("HOST", "127.0.0.1")
         .current_dir(temp.path())
@@ -523,6 +544,7 @@ fn spawn_http(
 
     Ok(EverythingServer {
         mode,
+        version,
         server_info,
         protocol_version,
         base_url: Some(base_url),
@@ -531,10 +553,10 @@ fn spawn_http(
     })
 }
 
-fn npx_arguments(mode: EverythingMode) -> [String; 3] {
+fn npx_arguments(mode: EverythingMode, version: &str) -> [String; 3] {
     [
         "-y".to_string(),
-        format!("{SERVER_EVERYTHING_PACKAGE}@{SERVER_EVERYTHING_VERSION}"),
+        format!("{SERVER_EVERYTHING_PACKAGE}@{version}"),
         mode.argv().to_string(),
     ]
 }

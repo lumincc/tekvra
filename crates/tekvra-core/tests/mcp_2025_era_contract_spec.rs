@@ -1,5 +1,6 @@
-//! Contract suite: the pinned `@modelcontextprotocol/server-everything` 2.4.0 negotiating the
-//! Phase 9 `2025-11-25` protocol era, over stdio and Streamable HTTP, through
+//! Contract suite: `@modelcontextprotocol/server-everything` pinned to a release that still
+//! answers `server/discover` with `-32601` (`LEGACY_SERVER_EVERYTHING_VERSION`), negotiating the
+//! Phase 9 `2025-11-25` protocol era over stdio and Streamable HTTP through
 //! [`ConfiguredMcpGateway`].
 //!
 //! Unlike [`crate`-sibling `mcp_contract_everything_spec`] (which drives a `2024-11-05`
@@ -9,7 +10,8 @@
 //! The pinned server registers its capability-gated trigger tools only then, so elicitation and
 //! sampling round trips are asserted directly rather than skipped.
 //!
-//! Deviations forced by the pinned server (verified against 2.4.0, not assumptions):
+//! Deviations forced by the pinned server (verified against the legacy release, not
+//! assumptions):
 //! - `echo` declares no `outputSchema` and returns no `structuredContent`; the catalog's
 //!   `get-structured-content` is the tool whose `structuredContent` is asserted.
 //! - The multi-content resource is `demo://resource/collection/summer-specials` (there is no
@@ -29,7 +31,8 @@ use tekvra_tools::web_and_code::bound_resource_result;
 use tekvra_tools::{McpGateway, McpProgressHook, McpServerHooks};
 
 use contract_support::mcp_everything::{
-    EverythingMode, McpConnectOptions, RecordingHooks, SAMPLING_TEXT, connect, spawn_everything,
+    EverythingMode, LEGACY_SERVER_EVERYTHING_VERSION, McpConnectOptions, RecordingHooks,
+    SAMPLING_TEXT, connect, spawn_everything_versioned,
 };
 use contract_support::{require_on_path, skip_case};
 
@@ -79,7 +82,10 @@ async fn run_2025_era_contract(mode: EverythingMode, skip_line: &'static str) {
         return;
     };
 
-    let server = match spawn_everything(mode) {
+    // Pin a release that still answers `server/discover` with `-32601`, so the gateway takes its
+    // 2025-era `initialize` path; the republished 2.x line is dual-era and would negotiate
+    // 2026-07-28 instead.
+    let server = match spawn_everything_versioned(mode, LEGACY_SERVER_EVERYTHING_VERSION) {
         Ok(server) => server,
         Err(err) => {
             println!("{skip_line} ({err})");
@@ -133,11 +139,14 @@ async fn run_2025_era_contract(mode: EverythingMode, skip_line: &'static str) {
     if let Some(probe_instructions) = probe_instructions {
         assert_eq!(info.instructions.as_deref(), Some(probe_instructions));
     }
+    // Instructions differ per server release, so assert presence and the client's bound rather
+    // than a pinned sentence (the launch-probe cross-check above already ties the bytes to the
+    // server's own `initialize` result when it was captured).
     assert!(
         info.instructions
             .as_deref()
-            .is_some_and(|text| text.contains("Everything Server")),
-        "`server_infos()` must report the server's `instructions`, got {:?}",
+            .is_some_and(|text| !text.is_empty() && text.chars().count() <= 4096),
+        "`server_infos()` must report the server's bounded `instructions`, got {:?}",
         info.instructions
     );
 
@@ -151,13 +160,15 @@ async fn run_2025_era_contract(mode: EverythingMode, skip_line: &'static str) {
         "trigger-elicitation-request",
         "trigger-sampling-request",
         "trigger-long-running-operation",
-        "trigger-list-changed",
     ] {
         assert!(
             tool_names.contains(&expected),
             "the honest handshake must register `{expected}`, got {tool_names:?}"
         );
     }
+    // `trigger-list-changed` exists only on the dual-era 2.x line; the legacy-only pin for this
+    // suite predates it, so scenario (g) skips instead of failing when it is absent.
+    let has_list_changed_trigger = tool_names.contains(&"trigger-list-changed");
 
     // --- (b) structuredContent reaches `call_tool` raw -------------------------
     let echo = gateway
@@ -200,55 +211,54 @@ async fn run_2025_era_contract(mode: EverythingMode, skip_line: &'static str) {
     // --- (c) bounded resource reads --------------------------------------------
     let resources = gateway.list_resources();
     let collection_uri = "demo://resource/collection/summer-specials";
-    assert!(
-        resources
-            .iter()
-            .any(|resource| resource.uri == collection_uri),
-        "the catalog must advertise the multi-content collection, got {:?}",
-        resources
-            .iter()
-            .map(|resource| resource.uri.as_str())
-            .collect::<Vec<_>>()
-    );
+    if resources
+        .iter()
+        .any(|resource| resource.uri == collection_uri)
+    {
+        // The raw gateway read keeps every content untouched (bounding happens on the `mcp_read`
+        // surface, so the test applies the same public bound to the real result).
+        let raw_collection = gateway
+            .read_resource("everything", collection_uri)
+            .await
+            .expect("reading the collection must succeed");
+        let raw_contents = raw_collection
+            .get("contents")
+            .and_then(Value::as_array)
+            .expect("the collection read carries contents");
+        assert!(
+            raw_contents.len() > 1,
+            "the collection read must be multi-content, got {} contents",
+            raw_contents.len()
+        );
+        assert!(
+            raw_collection.get("truncated").is_none(),
+            "the raw gateway read must be unbounded"
+        );
 
-    // The raw gateway read keeps every content untouched (bounding happens on the `mcp_read`
-    // surface, so the test applies the same public bound to the real result).
-    let raw_collection = gateway
-        .read_resource("everything", collection_uri)
-        .await
-        .expect("reading the collection must succeed");
-    let raw_contents = raw_collection
-        .get("contents")
-        .and_then(Value::as_array)
-        .expect("the collection read carries contents");
-    assert!(
-        raw_contents.len() > 1,
-        "the collection read must be multi-content, got {} contents",
-        raw_contents.len()
-    );
-    assert!(
-        raw_collection.get("truncated").is_none(),
-        "the raw gateway read must be unbounded"
-    );
-
-    let mut bounded = raw_collection.clone();
-    assert!(
-        bound_resource_result(&mut bounded, 40),
-        "a tight per-content cap must alter the result"
-    );
-    assert_eq!(bounded["truncated"], json!(true));
-    let bounded_contents = bounded["contents"].as_array().expect("contents kept");
-    assert_eq!(
-        bounded_contents.len(),
-        raw_contents.len(),
-        "a per-content cut alone must not omit contents"
-    );
-    assert!(
-        bounded_contents
-            .iter()
-            .all(|content| content["uri"].is_string()),
-        "every bounded content keeps its `uri`"
-    );
+        let mut bounded = raw_collection.clone();
+        assert!(
+            bound_resource_result(&mut bounded, 40),
+            "a tight per-content cap must alter the result"
+        );
+        assert_eq!(bounded["truncated"], json!(true));
+        let bounded_contents = bounded["contents"].as_array().expect("contents kept");
+        assert_eq!(
+            bounded_contents.len(),
+            raw_contents.len(),
+            "a per-content cut alone must not omit contents"
+        );
+        assert!(
+            bounded_contents
+                .iter()
+                .all(|content| content["uri"].is_string()),
+            "every bounded content keeps its `uri`"
+        );
+    } else {
+        skip_case(
+            "mcp multi-content resource bound",
+            "the legacy-only pin has no multi-content collection resource",
+        );
+    }
 
     // A single-content text read under the budget keeps its shape untouched.
     let doc_uri = "demo://resource/static/document/architecture.md";
@@ -310,7 +320,7 @@ async fn run_2025_era_contract(mode: EverythingMode, skip_line: &'static str) {
     assert_eq!(last.2, Some(3.0), "the server reports total = 3 steps");
     skip_case(
         "mcp progress message",
-        "pinned server 2.4.0 sends no `message` field on notifications/progress",
+        "the legacy-only pin sends no `message` field on notifications/progress",
     );
 
     // --- (e) elicitation round trip --------------------------------------------
@@ -396,6 +406,13 @@ async fn run_2025_era_contract(mode: EverythingMode, skip_line: &'static str) {
     );
 
     // --- (g) `tools/list_changed` refreshes the catalog with no reply frame -----
+    if !has_list_changed_trigger {
+        skip_case(
+            "mcp tools/list_changed refresh",
+            "the legacy-only pin predates the `trigger-list-changed` tool",
+        );
+        return;
+    }
     let before_catalog: Vec<String> = gateway
         .list_tools()
         .iter()

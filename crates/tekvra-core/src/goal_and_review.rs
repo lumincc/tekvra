@@ -272,6 +272,8 @@ pub async fn run_code_review(
         memory_store: None,
         plan_markdown: Arc::new(Mutex::new(String::new())),
         todos: Arc::new(Mutex::new(Vec::new())),
+        tool_scope: tekvra_tools::ToolScope::default(),
+        read_stamps: tekvra_tools::ReadStamps::default(),
     };
 
     // Expose only read-only workspace inspection tools during `/review`

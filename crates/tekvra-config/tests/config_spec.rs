@@ -893,3 +893,90 @@ oauth_profile = "work"
         resolved.notices
     );
 }
+
+#[test]
+fn agent_behaviour_defaults_resolve_when_keys_absent() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = make_test_paths(&tmp);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    // No `[agent]` table at all.
+    let resolved =
+        load_config(paths.clone(), &repo, &CliConfigOverrides::default()).expect("load defaults");
+    let agent = &resolved.settings.agent;
+    assert!(agent.tool_json_repair, "tool_json_repair defaults on");
+    assert!(agent.stale_read_check, "stale_read_check defaults on");
+    assert!(!agent.resume_interrupted, "resume_interrupted defaults off");
+    assert!(resolved.notices.is_empty(), "defaults emit no notice");
+
+    // An `[agent]` table that omits the three keys keeps every default.
+    fs::write(
+        paths.global_config_dir.join("tekvra.toml"),
+        "version = 2\n[agent]\nsubagent_max_depth = 2\n",
+    )
+    .expect("write partial agent table");
+    let resolved =
+        load_config(paths, &repo, &CliConfigOverrides::default()).expect("load partial table");
+    let agent = &resolved.settings.agent;
+    assert!(agent.tool_json_repair);
+    assert!(agent.stale_read_check);
+    assert!(!agent.resume_interrupted);
+    assert_eq!(agent.subagent_max_depth, 2);
+}
+
+#[test]
+fn agent_behaviour_explicit_values_win_and_untrusted_project_is_withheld() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = make_test_paths(&tmp);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    fs::create_dir_all(repo.join(".tekvra")).expect("create .tekvra");
+
+    // Explicit values in trusted (global) configuration win; omitted keys stay default.
+    fs::write(
+        paths.global_config_dir.join("tekvra.toml"),
+        "version = 2\n[agent]\ntool_json_repair = false\nresume_interrupted = true\n",
+    )
+    .expect("write explicit agent keys");
+    let resolved =
+        load_config(paths.clone(), &repo, &CliConfigOverrides::default()).expect("load explicit");
+    let agent = &resolved.settings.agent;
+    assert!(!agent.tool_json_repair);
+    assert!(agent.stale_read_check, "omitted key stays default");
+    assert!(agent.resume_interrupted);
+    assert!(resolved.notices.is_empty());
+
+    // Untrusted project configuration cannot enable resume_interrupted or disable repair.
+    fs::write(paths.global_config_dir.join("tekvra.toml"), "version = 2\n")
+        .expect("reset global config");
+    fs::write(
+        repo.join(".tekvra/tekvra.toml"),
+        "version = 2\n[agent]\ntool_json_repair = false\nstale_read_check = false\nresume_interrupted = true\n",
+    )
+    .expect("write untrusted project config");
+    let untrusted =
+        load_config(paths, &repo, &CliConfigOverrides::default()).expect("load untrusted");
+    assert!(!untrusted.project_trusted);
+    let agent = &untrusted.settings.agent;
+    assert!(
+        agent.tool_json_repair,
+        "untrusted project values are withheld"
+    );
+    assert!(
+        agent.stale_read_check,
+        "untrusted project values are withheld"
+    );
+    assert!(
+        !agent.resume_interrupted,
+        "untrusted project stays at the off default"
+    );
+    assert!(
+        untrusted
+            .notices
+            .iter()
+            .any(|notice| notice.code == "untrusted_project_config"),
+        "withholding is reported: {:?}",
+        untrusted.notices
+    );
+}

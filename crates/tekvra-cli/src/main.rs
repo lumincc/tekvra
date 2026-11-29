@@ -44,6 +44,28 @@ use ops::{
     load_image_attachments, load_mcp_oauth_store, parse_usage_group_by, try_open_browser_quietly,
 };
 
+/// A command-line usage error that exits `2` like a clap parse failure.
+#[derive(Debug)]
+struct UsageError(String);
+
+impl std::fmt::Display for UsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UsageError {}
+
+/// Rejects empty tool names produced by `--allowed-tools ""` or a stray comma.
+fn parse_tool_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Err("tool names must not be empty".to_string())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "tekvra",
@@ -158,6 +180,15 @@ struct ExecArgs {
     /// Output format (`text`, `json`, or `stream-json`).
     #[arg(long, default_value = "text")]
     output_format: String,
+    /// Stop the run after `<N>` agent turns (one main-model request plus the tool calls it issued).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    max_turns: Option<u32>,
+    /// Only allow the named tools (comma-separated, repeatable; deny wins).
+    #[arg(long, value_name = "TOOLS", value_delimiter = ',', value_parser = parse_tool_name)]
+    allowed_tools: Vec<String>,
+    /// Deny the named tools (comma-separated, repeatable; deny wins over allow).
+    #[arg(long, value_name = "TOOLS", value_delimiter = ',', value_parser = parse_tool_name)]
+    disallowed_tools: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -173,6 +204,15 @@ struct ResumeArgs {
     /// Stream newline-delimited JSONL `SessionEvent` frames when `--prompt` is given.
     #[arg(long)]
     json: bool,
+    /// Stop the run after `<N>` agent turns (requires `--prompt`).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..), requires = "prompt")]
+    max_turns: Option<u32>,
+    /// Only allow the named tools (comma-separated, repeatable; requires `--prompt`).
+    #[arg(long, value_name = "TOOLS", value_delimiter = ',', value_parser = parse_tool_name, requires = "prompt")]
+    allowed_tools: Option<Vec<String>>,
+    /// Deny the named tools (comma-separated, repeatable; requires `--prompt`).
+    #[arg(long, value_name = "TOOLS", value_delimiter = ',', value_parser = parse_tool_name, requires = "prompt")]
+    disallowed_tools: Option<Vec<String>>,
 }
 
 #[derive(Debug, Args)]
@@ -188,6 +228,15 @@ struct ForkArgs {
     /// Stream newline-delimited JSONL `SessionEvent` frames when `--prompt` is given.
     #[arg(long)]
     json: bool,
+    /// Stop the run after `<N>` agent turns (requires `--prompt`).
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..), requires = "prompt")]
+    max_turns: Option<u32>,
+    /// Only allow the named tools (comma-separated, repeatable; requires `--prompt`).
+    #[arg(long, value_name = "TOOLS", value_delimiter = ',', value_parser = parse_tool_name, requires = "prompt")]
+    allowed_tools: Option<Vec<String>>,
+    /// Deny the named tools (comma-separated, repeatable; requires `--prompt`).
+    #[arg(long, value_name = "TOOLS", value_delimiter = ',', value_parser = parse_tool_name, requires = "prompt")]
+    disallowed_tools: Option<Vec<String>>,
 }
 
 #[derive(Debug, Args)]
@@ -412,7 +461,9 @@ async fn main() -> ExitCode {
     match try_main().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            if err.downcast_ref::<SchemaValidationFailed>().is_some() {
+            if err.downcast_ref::<SchemaValidationFailed>().is_some()
+                || err.downcast_ref::<UsageError>().is_some()
+            {
                 eprintln!("error: {err}");
                 ExitCode::from(2)
             } else {
@@ -724,7 +775,10 @@ async fn try_main() -> Result<()> {
         .collect();
 
     let account_pool = build_account_pool(&resolved, &registry, cli.account.as_deref()).await?;
-    let driver: Arc<dyn ProviderDriver> = Arc::new(HttpProviderDriver::new(account_pool));
+    let driver: Arc<dyn ProviderDriver> = Arc::new(
+        HttpProviderDriver::new(account_pool)
+            .with_tool_json_repair(resolved.settings.agent.tool_json_repair),
+    );
     let state_index = Arc::new(Mutex::new(StateIndex::open(&resolved.paths.state_dir)?));
     // Opt-in usage-metrics export for session-bearing hosts only: `None` (and no task) when
     // `[telemetry.otlp]` is unset or invalid, or the host is `app-server`/`acp`.
@@ -778,9 +832,16 @@ async fn try_main() -> Result<()> {
     match cli.command {
         Some(Commands::Exec(args)) => {
             let mode = resolved.settings.agent.default_mode;
+            let (max_turns, tool_scope) = resolve_headless_limits(
+                args.max_turns,
+                &args.allowed_tools,
+                &args.disallowed_tools,
+                &router,
+                mode,
+            )?;
             let images = load_image_attachments(&cli.image_paths)?;
             let prompt = apply_skill_flag(cli.skill.as_deref(), args.prompt)?;
-            let handle = spawn_cli_session(
+            let handle = spawn_cli_session_with_limits(
                 None,
                 None,
                 &resolved,
@@ -790,6 +851,8 @@ async fn try_main() -> Result<()> {
                 mcp_gateway_opt,
                 plugin_exec_opt,
                 extra_tools,
+                max_turns,
+                tool_scope,
             )?;
             run_headless_exec(
                 handle,
@@ -807,6 +870,14 @@ async fn try_main() -> Result<()> {
             .await
         }
         Some(Commands::Resume(args)) => {
+            let mode = resolved.settings.agent.default_mode;
+            let (max_turns, tool_scope) = resolve_headless_limits(
+                args.max_turns,
+                args.allowed_tools.as_deref().unwrap_or(&[]),
+                args.disallowed_tools.as_deref().unwrap_or(&[]),
+                &router,
+                mode,
+            )?;
             let target_id =
                 if let Some(explicit) = args.session_id {
                     explicit
@@ -834,6 +905,8 @@ async fn try_main() -> Result<()> {
                 mcp_gateway_opt.clone(),
                 plugin_exec_opt.clone(),
                 extra_tools.clone(),
+                max_turns,
+                tool_scope,
             )?;
 
             if let Some(prompt) = args.prompt {
@@ -849,13 +922,17 @@ async fn try_main() -> Result<()> {
                         output_file: None,
                         input_format: "text".to_string(),
                         output_format: "text".to_string(),
-                        mode: resolved.settings.agent.default_mode,
+                        mode,
                         images,
                     },
                 )
                 .await;
             }
 
+            // Interactive resume is the only non-fork path that may continue an interrupt.
+            let continue_interrupted = tekvra_core::session::interrupted_continuation_requested(
+                &resolved, &records, false,
+            );
             launch_interactive_tui(
                 handle,
                 records,
@@ -869,10 +946,19 @@ async fn try_main() -> Result<()> {
                 plugin_exec_opt,
                 extra_tools,
                 available_models,
+                continue_interrupted,
             )
             .await
         }
         Some(Commands::Fork(args)) => {
+            let mode = resolved.settings.agent.default_mode;
+            let (max_turns, tool_scope) = resolve_headless_limits(
+                args.max_turns,
+                args.allowed_tools.as_deref().unwrap_or(&[]),
+                args.disallowed_tools.as_deref().unwrap_or(&[]),
+                &router,
+                mode,
+            )?;
             let (handle, records, forked_turn) = open_resumed_or_forked_session(
                 &args.session_id,
                 true,
@@ -885,6 +971,8 @@ async fn try_main() -> Result<()> {
                 mcp_gateway_opt.clone(),
                 plugin_exec_opt.clone(),
                 extra_tools.clone(),
+                max_turns,
+                tool_scope,
             )?;
 
             if args.json {
@@ -922,7 +1010,7 @@ async fn try_main() -> Result<()> {
                         output_file: None,
                         input_format: "text".to_string(),
                         output_format: "text".to_string(),
-                        mode: resolved.settings.agent.default_mode,
+                        mode,
                         images,
                     },
                 )
@@ -942,6 +1030,8 @@ async fn try_main() -> Result<()> {
                 plugin_exec_opt,
                 extra_tools,
                 available_models,
+                // A fork exists to diverge; it never continues the interrupted turn.
+                false,
             )
             .await
         }
@@ -1049,6 +1139,7 @@ async fn try_main() -> Result<()> {
                 plugin_exec_opt,
                 extra_tools,
                 available_models,
+                false,
             )
             .await
         }
@@ -1069,6 +1160,7 @@ async fn launch_interactive_tui(
     plugin_exec_opt: Option<Arc<dyn PluginToolExecutor>>,
     extra_tools: Vec<tekvra_providers::ToolDefinition>,
     available_models: Vec<(String, String)>,
+    continue_interrupted: bool,
 ) -> Result<()> {
     let workspace_files = scan_workspace_mention_files(&resolved.cwd, 4_000);
     // The loader's roster is already trust-gated and name-sorted; re-discovering here against
@@ -1106,6 +1198,7 @@ async fn launch_interactive_tui(
 
     let hooks = TuiRuntimeHooks {
         initial_records,
+        continue_interrupted,
         workspace_files,
         plugin_slash_commands: Some(Box::new(move || {
             host_for_slash
@@ -1209,8 +1302,18 @@ async fn launch_interactive_tui(
                 sw_mcp.clone(),
                 sw_plug.clone(),
                 sw_tools.clone(),
+                None,
+                tekvra_tools::ToolScope::default(),
             )
-            .map(|(handle, records, _)| (handle, records))
+            .map(|(handle, records, _)| tekvra_tui::SwitchSessionOutcome {
+                continue_interrupted: tekvra_core::session::interrupted_continuation_requested(
+                    &sw_resolved,
+                    &records,
+                    fork,
+                ),
+                handle,
+                records,
+            })
             .map_err(|e| e.to_string())
         })),
         on_memory_view: {
@@ -1244,6 +1347,8 @@ fn open_resumed_or_forked_session(
     mcp_gateway: Option<Arc<dyn McpGateway>>,
     plugin_executor: Option<Arc<dyn PluginToolExecutor>>,
     extra_plugin_tools: Vec<tekvra_providers::ToolDefinition>,
+    max_agent_turns: Option<u32>,
+    tool_scope: tekvra_tools::ToolScope,
 ) -> Result<(SessionHandle, Vec<RolloutRecord>, Option<String>)> {
     let source_path = rollout_path(&resolved.paths.state_dir, source_session_id);
     if !source_path.is_file() {
@@ -1273,7 +1378,7 @@ fn open_resumed_or_forked_session(
         (source_session_id.to_string(), None, None)
     };
 
-    let handle = spawn_cli_session(
+    let handle = spawn_cli_session_with_limits(
         Some(effective_id),
         parent_id,
         resolved,
@@ -1283,6 +1388,8 @@ fn open_resumed_or_forked_session(
         mcp_gateway,
         plugin_executor,
         extra_plugin_tools,
+        max_agent_turns,
+        tool_scope,
     )?;
     Ok((handle, records, forked_turn))
 }
@@ -1401,6 +1508,35 @@ fn spawn_cli_session(
     plugin_executor: Option<Arc<dyn PluginToolExecutor>>,
     extra_plugin_tools: Vec<tekvra_providers::ToolDefinition>,
 ) -> Result<SessionHandle> {
+    spawn_cli_session_with_limits(
+        session_id,
+        parent_session_id,
+        resolved,
+        router,
+        driver,
+        state_index,
+        mcp_gateway,
+        plugin_executor,
+        extra_plugin_tools,
+        None,
+        tekvra_tools::ToolScope::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_cli_session_with_limits(
+    session_id: Option<String>,
+    parent_session_id: Option<String>,
+    resolved: &ResolvedConfig,
+    router: &ModelRouter,
+    driver: &Arc<dyn ProviderDriver>,
+    state_index: &Arc<Mutex<StateIndex>>,
+    mcp_gateway: Option<Arc<dyn McpGateway>>,
+    plugin_executor: Option<Arc<dyn PluginToolExecutor>>,
+    extra_plugin_tools: Vec<tekvra_providers::ToolDefinition>,
+    max_agent_turns: Option<u32>,
+    tool_scope: tekvra_tools::ToolScope,
+) -> Result<SessionHandle> {
     Ok(spawn_session(SessionBootstrap {
         session_id,
         parent_session_id,
@@ -1416,7 +1552,80 @@ fn spawn_cli_session(
         extra_plugin_tools,
         allow_subagents: true,
         subagent_depth: 0,
+        max_agent_turns,
+        tool_scope,
+        read_stamps: None,
     })?)
+}
+
+/// Resolves the headless run limits into the bootstrap cap and dispatch-time tool scope.
+///
+/// Unknown names are a [`UsageError`] listing the roster; MCP tool names are rejected with a
+/// message pointing at `code` (MCP tools run inside it, not as top-level tools).
+fn resolve_headless_limits(
+    max_turns: Option<u32>,
+    allowed_tools: &[String],
+    disallowed_tools: &[String],
+    router: &ModelRouter,
+    mode: PermissionMode,
+) -> Result<(Option<u32>, tekvra_tools::ToolScope)> {
+    if allowed_tools.is_empty() && disallowed_tools.is_empty() {
+        return Ok((max_turns, tekvra_tools::ToolScope::default()));
+    }
+    let roster = native_tool_roster(router, mode)?;
+    let allow = if allowed_tools.is_empty() {
+        None
+    } else {
+        Some(validate_tool_names(
+            allowed_tools,
+            "--allowed-tools",
+            &roster,
+        )?)
+    };
+    let deny = validate_tool_names(disallowed_tools, "--disallowed-tools", &roster)?;
+    Ok((max_turns, tekvra_tools::ToolScope::new(allow, deny)))
+}
+
+/// The union of the native tool definitions for the active editor family plus `batch`.
+fn native_tool_roster(router: &ModelRouter, mode: PermissionMode) -> Result<Vec<String>> {
+    let (_, caps) = router.route_for_mode(mode).map_err(|e| {
+        anyhow::anyhow!("cannot resolve the active model for tool-name validation: {e}")
+    })?;
+    let mut names: Vec<String> = tekvra_tools::build_tool_definitions_for_model(&caps)
+        .into_iter()
+        .map(|definition| definition.name)
+        .collect();
+    if !names.iter().any(|name| name == "batch") {
+        names.push("batch".to_string());
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+fn validate_tool_names(
+    raw: &[String],
+    flag: &str,
+    roster: &[String],
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut names = std::collections::BTreeSet::new();
+    for name in raw {
+        if roster.iter().any(|known| known == name) {
+            names.insert(name.clone());
+        } else if name.starts_with("mcp_") || name.contains('/') || name.contains("__") {
+            return Err(UsageError(format!(
+                "`{name}` in {flag} looks like an MCP tool; MCP tools run inside `code`, so scope `code` instead"
+            ))
+            .into());
+        } else {
+            return Err(UsageError(format!(
+                "unknown tool `{name}` in {flag}; known tools: {}",
+                roster.join(", ")
+            ))
+            .into());
+        }
+    }
+    Ok(names)
 }
 
 fn parse_mode(raw: &str) -> Result<PermissionMode> {

@@ -233,6 +233,17 @@ pub fn generate_pkce_pair() -> (String, String) {
     (verifier, challenge)
 }
 
+/// RFC 9207 issuer check for the authorization response: `expected` is the authorization
+/// server issuer, `required` is `true` when its metadata advertises
+/// `authorization_response_iss_parameter_supported`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IssuerCheck<'a> {
+    /// Issuer the callback's `iss` must equal.
+    pub expected: &'a str,
+    /// Whether a missing `iss` is refused.
+    pub required: bool,
+}
+
 /// Loopback OAuth session waiting for the browser redirect on `127.0.0.1:<port>/callback`.
 pub struct LoopbackOAuthListener {
     listener: TcpListener,
@@ -283,13 +294,35 @@ impl LoopbackOAuthListener {
     /// # Errors
     /// Returns [`ProviderError`] if binding the local socket fails.
     pub async fn listen() -> Result<Self, ProviderError> {
-        let listener =
-            TcpListener::bind("127.0.0.1:0")
-                .await
-                .map_err(|e| ProviderError::OAuth {
-                    message: format!("failed to bind loopback OAuth socket: {e}"),
-                })?;
-        let port = listener
+        Self::listen_on("127.0.0.1", 0).await
+    }
+
+    /// Binds a fixed loopback `host:port` for a redirect URI whose port the client metadata
+    /// document fixes (there is no fallback to an ephemeral port). The redirect URI keeps the
+    /// `/auth/callback` path.
+    ///
+    /// # Errors
+    /// Returns [`ProviderError`] naming `host:port` when the socket is busy or unusable.
+    pub async fn bind_at(host: &str, port: u16) -> Result<Self, ProviderError> {
+        Self::listen_on(host, port).await
+    }
+
+    /// Replaces the advertised redirect URI (the callback path is fixed by the Client ID
+    /// Metadata Document, while the query parameters are still parsed from the request line).
+    #[must_use]
+    pub fn with_redirect_uri(mut self, redirect_uri: impl Into<String>) -> Self {
+        self.redirect_uri = redirect_uri.into();
+        self
+    }
+
+    async fn listen_on(host: &str, port: u16) -> Result<Self, ProviderError> {
+        let addr = format!("{host}:{port}");
+        let listener = TcpListener::bind(&addr)
+            .await
+            .map_err(|e| ProviderError::OAuth {
+                message: format!("failed to bind loopback OAuth socket on {addr}: {e}"),
+            })?;
+        let bound_port = listener
             .local_addr()
             .map_err(|e| ProviderError::OAuth {
                 message: e.to_string(),
@@ -297,7 +330,7 @@ impl LoopbackOAuthListener {
             .port();
         Ok(Self {
             listener,
-            redirect_uri: format!("http://127.0.0.1:{port}/auth/callback"),
+            redirect_uri: format!("http://{host}:{bound_port}/auth/callback"),
             expected_state: uuid::Uuid::now_v7().simple().to_string(),
         })
     }
@@ -349,6 +382,20 @@ impl LoopbackOAuthListener {
     /// # Errors
     /// Returns [`ProviderError`] if the callback fails or carries a mismatched OAuth `state`.
     pub async fn accept_authorization_code(self) -> Result<String, ProviderError> {
+        self.accept_authorization_code_checked(None).await
+    }
+
+    /// Waits for a single HTTP GET callback and extracts the authorization `code`, verifying
+    /// `state` and, when `iss` is given, the RFC 9207 `iss` parameter (before the code is
+    /// returned for redemption). Order of checks: `state` → `iss` → `error` → `code`.
+    ///
+    /// # Errors
+    /// Returns [`ProviderError`] if the callback fails, the `state` does not match, a required
+    /// `iss` is missing, or a present `iss` differs from [`IssuerCheck::expected`].
+    pub async fn accept_authorization_code_checked(
+        self,
+        iss: Option<IssuerCheck<'_>>,
+    ) -> Result<String, ProviderError> {
         let (mut stream, _) = self
             .listener
             .accept()
@@ -379,6 +426,32 @@ impl LoopbackOAuthListener {
             return Err(ProviderError::OAuth {
                 message: "OAuth callback state mismatch".to_string(),
             });
+        }
+        if let Some(check) = iss {
+            match params.get("iss") {
+                Some(actual) if actual != check.expected => {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 15\r\n\r\nIssuer mismatch")
+                        .await;
+                    return Err(ProviderError::OAuth {
+                        message: format!(
+                            "OAuth callback `iss` mismatch: expected `{}`, got `{actual}`",
+                            check.expected
+                        ),
+                    });
+                }
+                None if check.required => {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 14\r\n\r\nMissing issuer",
+                        )
+                        .await;
+                    return Err(ProviderError::OAuth {
+                        message: "OAuth callback missing `iss` parameter required by the authorization server".to_string(),
+                    });
+                }
+                _ => {}
+            }
         }
         if let Some(error) = params.get("error") {
             // RFC 6749 §4.1.2.1: the authorization server reports the refusal in the redirect.

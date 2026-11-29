@@ -18,18 +18,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tekvra_config::McpServerConfig;
 use tekvra_providers::{
-    LoopbackOAuthListener, SecretToken, build_oauth_http_client, generate_pkce_pair,
+    IssuerCheck, LoopbackOAuthListener, SecretToken, build_oauth_http_client, generate_pkce_pair,
 };
 use tempfile::NamedTempFile;
 use tokio::sync::Mutex;
 use url::Url;
 
-use crate::mcp_client::NegotiatedProtocolVersion;
+use crate::mcp_client::MODERN_PROTOCOL_VERSION;
 
 /// Refresh an access token this many seconds before it expires.
 const REFRESH_SKEW_SECS: i64 = 60;
 /// Cap on each discovery, registration, and token HTTP call.
 const OAUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Cap on a Client ID Metadata Document body.
+const CLIENT_ID_DOCUMENT_MAX_BYTES: usize = 16 * 1024;
 /// Token store file name inside the state directory.
 const STORE_FILE_NAME: &str = "mcp-oauth.json";
 /// Token store schema version.
@@ -151,6 +153,27 @@ pub enum McpOAuthError {
         issuer: String,
         /// MCP server name.
         server: String,
+    },
+    /// The configured `[mcp_servers.<name>.oauth] client_id` cannot be used as a Client ID
+    /// Metadata Document.
+    #[error("invalid `[mcp_servers.{server}.oauth]` configuration: {message}")]
+    ClientIdConfig {
+        /// Server name.
+        server: String,
+        /// Explanation naming the offending key.
+        message: String,
+    },
+    /// The authorization server of a server with stored credentials changed.
+    #[error(
+        "stored credentials for `{server}` were issued by `{previous}`, but the server now directs to `{current}`; run `tekvra mcp logout {server}` and `tekvra mcp login {server}`"
+    )]
+    IssuerChanged {
+        /// Server name.
+        server: String,
+        /// Issuer that issued the stored credentials.
+        previous: String,
+        /// Issuer the server now directs to.
+        current: String,
     },
     /// The browser authorization did not complete.
     #[error("authorization failed for MCP server `{server}`: {message}")]
@@ -470,6 +493,10 @@ pub struct AuthorizationServerMeta {
     /// PKCE challenge methods; `S256` is required.
     #[serde(default)]
     pub code_challenge_methods_supported: Option<Vec<String>>,
+    /// RFC 9207: the authorization server returns `iss` on the authorization response, so a
+    /// missing `iss` is refused.
+    #[serde(default)]
+    pub authorization_response_iss_parameter_supported: bool,
 }
 
 /// Everything `login` needs after discovery.
@@ -487,7 +514,8 @@ pub struct DiscoveredAuthorization {
     pub resource_scopes: Option<Vec<String>>,
 }
 
-/// Sends an unauthenticated `initialize` to `server_url` and returns the status and headers.
+/// Sends the modern `server/discover` request unauthenticated to `server_url` and returns the
+/// status and headers; only the `401` challenge matters here.
 async fn probe_unauthenticated(
     server_name: &str,
     http: &reqwest::Client,
@@ -496,16 +524,23 @@ async fn probe_unauthenticated(
     let payload = json!({
         "jsonrpc": "2.0",
         "id": 1,
-        "method": "initialize",
+        "method": "server/discover",
         "params": {
-            "protocolVersion": NegotiatedProtocolVersion::LATEST.as_str(),
-            "capabilities": {},
-            "clientInfo": { "name": "tekvra", "version": env!("CARGO_PKG_VERSION") },
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": MODERN_PROTOCOL_VERSION,
+                "io.modelcontextprotocol/clientInfo": {
+                    "name": "tekvra",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
         },
     });
     let resp = http
         .post(server_url)
         .header(ACCEPT, "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", MODERN_PROTOCOL_VERSION)
+        .header("Mcp-Method", "server/discover")
         .timeout(OAUTH_HTTP_TIMEOUT)
         .json(&payload)
         .send()
@@ -742,6 +777,154 @@ struct RegistrationResponse {
     client_secret_expires_at: Option<i64>,
 }
 
+/// Client ID Metadata Document body (`draft-ietf-oauth-client-id-metadata-document`), reduced to
+/// the fields tekvra uses.
+#[derive(Debug, Clone, Deserialize)]
+struct ClientIdDocument {
+    client_id: String,
+    client_name: String,
+    redirect_uris: Vec<String>,
+    #[serde(default)]
+    token_endpoint_auth_method: Option<String>,
+}
+
+/// Recognizes a URL-form `[mcp_servers.<name>.oauth] client_id` and enforces the
+/// configuration-time rules; an opaque client id (or no configured client) returns `None`.
+///
+/// # Errors
+/// Returns [`McpOAuthError::ClientIdConfig`] when the URL is not `https` (or loopback `http`)
+/// with a non-root path, or when `client_secret_env_var` is set alongside it.
+fn configured_client_id_document(
+    server: &str,
+    cfg: &McpServerConfig,
+) -> Result<Option<Url>, McpOAuthError> {
+    let Some(oauth) = cfg.oauth.as_ref() else {
+        return Ok(None);
+    };
+    let Some(raw) = oauth
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(None);
+    };
+    let Ok(url) = Url::parse(raw) else {
+        return Ok(None);
+    };
+    let invalid = |message: String| McpOAuthError::ClientIdConfig {
+        server: server.to_string(),
+        message,
+    };
+    if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback_host(url.host_str())) {
+        return Err(invalid(format!(
+            "`client_id` `{raw}` is a URL, so it must use https (only 127.0.0.1, [::1], and localhost may use http)"
+        )));
+    }
+    if url.path() == "/" {
+        return Err(invalid(format!(
+            "`client_id` `{raw}` is a URL, so it must name a Client ID Metadata Document at a non-root path"
+        )));
+    }
+    if oauth
+        .client_secret_env_var
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|key| !key.is_empty())
+    {
+        return Err(invalid(format!(
+            "`client_id` `{raw}` is a Client ID Metadata Document URL and cannot be combined with `client_secret_env_var`; such clients are public and have no secret"
+        )));
+    }
+    Ok(Some(url))
+}
+
+/// Fetches and validates a Client ID Metadata Document (10 s timeout, 16 KiB body cap).
+async fn fetch_client_id_document(
+    server: &str,
+    http: &reqwest::Client,
+    url: &Url,
+) -> Result<ClientIdDocument, McpOAuthError> {
+    let invalid = |message: String| McpOAuthError::ClientIdConfig {
+        server: server.to_string(),
+        message,
+    };
+    let mut resp = http
+        .get(url.as_str())
+        .header(ACCEPT, "application/json")
+        .timeout(OAUTH_HTTP_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| {
+            invalid(format!(
+                "Client ID Metadata Document request to `{url}` failed: {e}"
+            ))
+        })?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(invalid(format!(
+            "Client ID Metadata Document `{url}` returned HTTP {status}"
+        )));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        invalid(format!(
+            "reading Client ID Metadata Document `{url}` failed: {e}"
+        ))
+    })? {
+        if body.len() + chunk.len() > CLIENT_ID_DOCUMENT_MAX_BYTES {
+            return Err(invalid(format!(
+                "Client ID Metadata Document `{url}` exceeds 16 KiB"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let document: ClientIdDocument = serde_json::from_slice(&body).map_err(|e| {
+        invalid(format!(
+            "Client ID Metadata Document `{url}` is not a valid document: {e}"
+        ))
+    })?;
+    if document.client_id != url.as_str() {
+        return Err(invalid(format!(
+            "Client ID Metadata Document `{url}` declares `client_id` `{}` instead of the document URL",
+            document.client_id
+        )));
+    }
+    if document.client_name.trim().is_empty() {
+        return Err(invalid(format!(
+            "Client ID Metadata Document `{url}` has an empty `client_name`"
+        )));
+    }
+    if document.redirect_uris.is_empty() {
+        return Err(invalid(format!(
+            "Client ID Metadata Document `{url}` has no `redirect_uris`"
+        )));
+    }
+    match document.token_endpoint_auth_method.as_deref() {
+        None | Some("none") => {}
+        Some(method) => {
+            return Err(invalid(format!(
+                "Client ID Metadata Document `{url}` declares `token_endpoint_auth_method` `{method}`; only public clients (`none`) are supported"
+            )));
+        }
+    }
+    Ok(document)
+}
+
+/// First `redirect_uris` entry on a loopback host with an explicit port, as
+/// `(host, port, redirect_uri)`.
+fn loopback_redirect_uri(document: &ClientIdDocument) -> Option<(String, u16, String)> {
+    document.redirect_uris.iter().find_map(|raw| {
+        let url = Url::parse(raw.trim()).ok()?;
+        let host = url.host_str()?;
+        if !is_loopback_host(Some(host)) {
+            return None;
+        }
+        let port = url.port()?;
+        Some((host.to_string(), port, raw.trim().to_string()))
+    })
+}
+
 /// Everything `resolve_client` needs.
 struct ClientResolution<'a> {
     server_name: &'a str,
@@ -749,15 +932,18 @@ struct ClientResolution<'a> {
     meta: &'a AuthorizationServerMeta,
     cfg: &'a McpServerConfig,
     stored: Option<&'a StoredMcpOAuth>,
+    /// Resolved Client ID Metadata Document when `client_id` is a URL.
+    document: Option<&'a ClientIdDocument>,
     issuer: &'a str,
     redirect_uri: &'a str,
     scope: Option<&'a str>,
     now: i64,
 }
 
-/// Resolves the OAuth client with the precedence of the design: configured
-/// `[mcp_servers.<name>.oauth] client_id` → registration stored for the same issuer (unless its
-/// secret expired) → RFC 7591 dynamic registration at `registration_endpoint` → error.
+/// Resolves the OAuth client with the precedence of the design: a URL-form
+/// `[mcp_servers.<name>.oauth] client_id` (a Client ID Metadata Document) → configured opaque
+/// `client_id` → registration stored for the same issuer (unless its secret expired) → RFC 7591
+/// dynamic registration at `registration_endpoint` → error.
 async fn resolve_client(req: ClientResolution<'_>) -> Result<RegisteredClient, McpOAuthError> {
     let ClientResolution {
         server_name,
@@ -765,12 +951,20 @@ async fn resolve_client(req: ClientResolution<'_>) -> Result<RegisteredClient, M
         meta,
         cfg,
         stored,
+        document,
         issuer,
         redirect_uri,
         scope,
         now,
     } = req;
 
+    if let Some(document) = document {
+        return Ok(RegisteredClient {
+            client_id: document.client_id.clone(),
+            client_secret: None,
+            client_secret_expires_at: None,
+        });
+    }
     let non_empty = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_string());
     if let Some(oauth) = cfg.oauth.as_ref()
         && let Some(client_id) = oauth.client_id.as_deref().and_then(non_empty)
@@ -808,6 +1002,7 @@ async fn resolve_client(req: ClientResolution<'_>) -> Result<RegisteredClient, M
         let registration_endpoint = ensure_secure_url(server_name, registration_endpoint)?;
         let mut body = json!({
             "client_name": "tekvra",
+            "application_type": "native",
             "redirect_uris": [redirect_uri],
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
@@ -866,6 +1061,9 @@ struct TokenResponse {
     expires_in: Option<i64>,
     #[serde(default)]
     scope: Option<String>,
+    /// RFC 9207 `iss` echo of the authorization server, when present.
+    #[serde(default)]
+    iss: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1153,8 +1351,10 @@ pub struct LoginOptions {
 
 /// Runs the browser login for the HTTP MCP server `server_name` and stores the result.
 ///
-/// Probe → protected-resource discovery → authorization-server metadata → client resolution →
-/// PKCE loopback authorization → token exchange → [`McpOAuthStore::put`].
+/// Configuration validation → probe → protected-resource discovery → authorization-server
+/// metadata → issuer binding → client resolution (configured client, Client ID Metadata
+/// Document, stored registration, or dynamic registration) → PKCE loopback authorization →
+/// token exchange → [`McpOAuthStore::put`].
 ///
 /// # Errors
 /// Returns [`McpOAuthError`] naming the failing step; nothing is stored on failure.
@@ -1173,6 +1373,8 @@ pub async fn login(
         .ok_or_else(|| McpOAuthError::NotHttpServer {
             server: server_name.to_string(),
         })?;
+    // Configuration-time rules run before any network request.
+    let document_url = configured_client_id_document(server_name, cfg)?;
     let discovered = discover_authorization_server(server_name, server_url).await?;
     let http = oauth_client(server_name, &discovered.issuer)?;
     let now = now_epoch_secs();
@@ -1182,15 +1384,49 @@ pub async fn login(
         opts.timeout
     };
 
+    // Credentials are never reused across issuers: the store entry names the issuer that
+    // issued it, and a moved authorization server requires a logout + login.
+    let stored = store.get(server_name);
+    if let Some(previous) = stored
+        .as_ref()
+        .filter(|entry| entry.authorization_server != discovered.issuer)
+    {
+        return Err(McpOAuthError::IssuerChanged {
+            server: server_name.to_string(),
+            previous: previous.authorization_server.clone(),
+            current: discovered.issuer.clone(),
+        });
+    }
+
     let (verifier, challenge) = generate_pkce_pair();
-    let listener =
-        LoopbackOAuthListener::listen()
+    let (listener, document, redirect_uri) = if let Some(url) = document_url.as_ref() {
+        let document = fetch_client_id_document(server_name, &http, url).await?;
+        let (host, port, redirect_uri) =
+            loopback_redirect_uri(&document).ok_or_else(|| McpOAuthError::ClientIdConfig {
+                server: server_name.to_string(),
+                message: format!(
+                    "Client ID Metadata Document `{url}` has no loopback `redirect_uris` entry with an explicit port"
+                ),
+            })?;
+        let listener = LoopbackOAuthListener::bind_at(&host, port)
             .await
             .map_err(|e| McpOAuthError::Authorization {
                 server: server_name.to_string(),
                 message: e.to_string(),
-            })?;
-    let redirect_uri = listener.redirect_uri().to_string();
+            })?
+            .with_redirect_uri(redirect_uri.clone());
+        (listener, Some(document), redirect_uri)
+    } else {
+        let listener =
+            LoopbackOAuthListener::listen()
+                .await
+                .map_err(|e| McpOAuthError::Authorization {
+                    server: server_name.to_string(),
+                    message: e.to_string(),
+                })?;
+        let redirect_uri = listener.redirect_uri().to_string();
+        (listener, None, redirect_uri)
+    };
     let scope = opts
         .scopes
         .as_ref()
@@ -1198,13 +1434,13 @@ pub async fn login(
         .filter(|s| !s.trim().is_empty())
         .or_else(|| discovered.challenge_scope.clone())
         .or_else(|| discovered.resource_scopes.as_ref().map(|s| s.join(" ")));
-    let stored = store.get(server_name);
     let client = resolve_client(ClientResolution {
         server_name,
         http: &http,
         meta: &discovered.meta,
         cfg,
         stored: stored.as_ref(),
+        document: document.as_ref(),
         issuer: &discovered.issuer,
         redirect_uri: &redirect_uri,
         scope: scope.as_deref(),
@@ -1216,23 +1452,42 @@ pub async fn login(
         .authorization_endpoint
         .as_deref()
         .unwrap_or_default();
-    let auth_url = listener
-        .authorization_url(
-            authorization_endpoint,
-            &client.client_id,
-            &challenge,
-            scope.as_deref(),
-            &[("resource", discovered.resource.as_str())],
-        )
-        .map_err(|e| McpOAuthError::Authorization {
-            server: server_name.to_string(),
-            message: e.to_string(),
-        })?;
+    let auth_url = {
+        let mut extra_query = vec![("resource", discovered.resource.as_str())];
+        if document.is_some() {
+            extra_query.push(("client_id_metadata_document_supported", "true"));
+        }
+        listener
+            .authorization_url(
+                authorization_endpoint,
+                &client.client_id,
+                &challenge,
+                scope.as_deref(),
+                &extra_query,
+            )
+            .map_err(|e| McpOAuthError::Authorization {
+                server: server_name.to_string(),
+                message: e.to_string(),
+            })?
+    };
     if let Some(on_url) = opts.on_url {
         on_url(&auth_url);
     }
 
-    let accepted = tokio::time::timeout(timeout, listener.accept_authorization_code()).await;
+    // RFC 9207: the `iss` check runs before the code is redeemed. A server that advertises
+    // `authorization_response_iss_parameter_supported` must return `iss`; a present `iss`
+    // must always equal its issuer.
+    let issuer_check = IssuerCheck {
+        expected: &discovered.issuer,
+        required: discovered
+            .meta
+            .authorization_response_iss_parameter_supported,
+    };
+    let accepted = tokio::time::timeout(
+        timeout,
+        listener.accept_authorization_code_checked(Some(issuer_check)),
+    )
+    .await;
     let code = match accepted {
         Ok(Ok(code)) => code,
         Ok(Err(err)) => {
@@ -1271,6 +1526,16 @@ pub async fn login(
             server: server_name.to_string(),
             message: err.to_string(),
         })?;
+    // RFC 9207 §2.4: a token response `iss`, when present, must name this authorization server.
+    if let Some(iss) = token.iss.as_deref().filter(|iss| *iss != discovered.issuer) {
+        return Err(McpOAuthError::TokenExchange {
+            server: server_name.to_string(),
+            message: format!(
+                "token response `iss` `{iss}` does not match the authorization server issuer `{}`",
+                discovered.issuer
+            ),
+        });
+    }
     let entry = StoredMcpOAuth {
         resource: discovered.resource,
         authorization_server: discovered.issuer,

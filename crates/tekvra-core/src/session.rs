@@ -25,8 +25,8 @@ use tekvra_tools::elicit_form::{apply_answers, plan_elicitation};
 use tekvra_tools::{
     ApprovalCallback, LspManager, McpElicitationHook, McpGateway, McpProgressHook, McpSamplingHook,
     McpServerHooks, MontyCodeSandbox, NativeToolRegistry, PermissionEvaluator, PtyCompletionNotice,
-    PtySessionManager, QuestionCallback, SafeWebFetcher, ToolExecutionContext, WorkspacePathLocks,
-    build_tool_definitions_for_model,
+    PtySessionManager, QuestionCallback, ReadStamps, SafeWebFetcher, ToolExecutionContext,
+    ToolScope, WorkspacePathLocks, build_tool_definitions_for_model,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -48,6 +48,40 @@ type PendingApprovalsMap = Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalRes
 /// Queued user input: prompt text plus pre-validated image attachments.
 type PendingUserInput = (String, Vec<InputImage>);
 type PendingQuestionsMap = Arc<Mutex<HashMap<String, oneshot::Sender<QuestionAnswers>>>>;
+
+/// Banner tag an interactive host renders before an interrupted-turn continuation.
+pub const RESUME_INTERRUPTED_BANNER_TAG: &str = "resume";
+/// Visible banner text an interactive host renders before the continuation turn starts.
+pub const RESUME_INTERRUPTED_BANNER_TEXT: &str = "previous turn was interrupted — continuing";
+/// Steering note appended (inside `<system-reminder>`) for the continuation turn.
+pub const RESUME_INTERRUPTED_NOTE: &str = "the previous turn was interrupted by the user; continue the task from where it stopped; do not repeat completed work";
+/// `SteeringInjected.reason` / rollout note kind for the continuation turn.
+pub const RESUME_INTERRUPTED_REASON: &str = "resume_interrupted";
+
+/// Status of the newest [`RolloutRecord::TurnCompleted`] in `records`, if any.
+fn last_turn_status(records: &[RolloutRecord]) -> Option<&str> {
+    records.iter().rev().find_map(|record| match record {
+        RolloutRecord::TurnCompleted { status, .. } => Some(status.as_str()),
+        _ => None,
+    })
+}
+
+/// Whether an interactive resume host should ask the session to continue an interrupted turn.
+///
+/// Requires `agent.resume_interrupted = true` and a rollout whose most recent
+/// `TurnCompleted.status` is `"interrupted"`. `fork` is always refused: a fork exists to
+/// diverge. Headless `exec` / `resume --prompt`, app-server, and ACP never call this, so
+/// they never auto-continue either.
+#[must_use]
+pub fn interrupted_continuation_requested(
+    config: &ResolvedConfig,
+    records: &[RolloutRecord],
+    fork: bool,
+) -> bool {
+    !fork
+        && config.settings.agent.resume_interrupted
+        && last_turn_status(records) == Some("interrupted")
+}
 
 /// Optional external plugin tool executor (`tekvra-lua` registers here ONLY when `experimental.lua_plugins = true`).
 #[async_trait]
@@ -123,6 +157,18 @@ pub struct SessionBootstrap {
     pub allow_subagents: bool,
     /// Nesting depth of this session (`0` = top-level); children spawn at `depth + 1`.
     pub subagent_depth: u32,
+    /// Maximum agent turns (one main-model request plus the tool calls it issues) per user
+    /// turn (`--max-turns`); `None` leaves the loop unbounded. The request in flight always
+    /// finishes and the cap is checked before the next request, which ends the turn with
+    /// `TurnCompleted.status = "max_turns"`. Subagents receive the same value as their own
+    /// per-turn budget.
+    pub max_agent_turns: Option<u32>,
+    /// Run-scoped tool allowlist/denylist (`--allowed-tools` / `--disallowed-tools`)
+    /// enforced at dispatch before the permission ladder; inherited by subagents.
+    pub tool_scope: ToolScope,
+    /// Session-owned read stamps for stale-read protection, shared with subagent sessions.
+    /// `None` starts an empty map; stamps are never persisted.
+    pub read_stamps: Option<ReadStamps>,
 }
 
 /// Cloneable client handle to a running session actor (`tekvra-tui`, `tekvra-app-server`, `tekvra-acp`, `tekvra exec`).
@@ -189,6 +235,8 @@ enum RunnerWork {
         prompt: String,
         images: Vec<InputImage>,
     },
+    /// One bounded continuation turn after an interrupt (interactive resume hosts only).
+    ContinueInterrupted,
     RevertTo {
         target_id: String,
         scope: RevertScope,
@@ -676,6 +724,8 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
         mpsc::unbounded_channel::<BackgroundSubagentNotice>();
 
     let pty_manager = PtySessionManager::new(Some(pty_done_tx));
+    // One stamp map per session lineage: the actor and every subagent share this `Arc`.
+    let read_stamps: ReadStamps = bootstrap.read_stamps.clone().unwrap_or_default();
     let subagents = bootstrap.allow_subagents.then(|| {
         SubagentManager::new(SubagentManagerDeps {
             parent_session_id: session_id.clone(),
@@ -687,6 +737,9 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
             state_index: Some(Arc::clone(&state_index)),
             parent_wakeup_tx: subagent_done_tx,
             depth: bootstrap.subagent_depth,
+            max_agent_turns: bootstrap.max_agent_turns,
+            tool_scope: bootstrap.tool_scope.clone(),
+            read_stamps: Arc::clone(&read_stamps),
         })
     });
 
@@ -752,6 +805,9 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .cancel();
                     }
+                    SessionCommand::ContinueInterrupted => {
+                        let _ = router_work_tx.send(RunnerWork::ContinueInterrupted);
+                    }
                     SessionCommand::SubmitInput {
                         prompt,
                         delivery,
@@ -816,6 +872,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
     let runner_shared_state = Arc::clone(&shared_state);
     let runner_subagents = subagents.clone();
     let runner_pty = pty_manager.clone();
+    let runner_read_stamps = Arc::clone(&read_stamps);
 
     tokio::spawn(async move {
         // Build once so every per-turn `ToolExecutionContext` reuses the same servers.
@@ -843,6 +900,8 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
             extra_plugin_tools: bootstrap.extra_plugin_tools,
             allow_subagents: bootstrap.allow_subagents,
             subagent_depth: bootstrap.subagent_depth,
+            max_agent_turns: bootstrap.max_agent_turns,
+            tool_scope: bootstrap.tool_scope.clone(),
             subagents: runner_subagents,
             lsp_manager,
             memory_store: Some(Arc::new(memory_store)),
@@ -869,6 +928,8 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
             guide_inbox,
             replace_slot,
             title_done: false,
+            resume_continuation_done: false,
+            read_stamps: runner_read_stamps,
         };
 
         // Late-bind server→client MCP hooks (sampling/elicitation) onto the live gateway.
@@ -975,6 +1036,10 @@ struct SessionActor {
     allow_subagents: bool,
     /// Nesting depth of this session (`0` = top-level); subagents never get reminders.
     subagent_depth: u32,
+    /// Per-user-turn agent-turn cap (`--max-turns`); `None` is unbounded.
+    max_agent_turns: Option<u32>,
+    /// Run-scoped tool allow/deny list checked before every dispatch.
+    tool_scope: ToolScope,
     subagents: Option<SubagentManager>,
     lsp_manager: Option<Arc<LspManager>>,
     memory_store: Option<Arc<tekvra_tools::MemoryStore>>,
@@ -1000,12 +1065,17 @@ struct SessionActor {
     replace_slot: Arc<Mutex<Option<PendingUserInput>>>,
     /// Set once the opt-in `JobRole::Title` background session title has run.
     title_done: bool,
+    /// Set once the interrupted-turn continuation has fired (at most one per spawn).
+    resume_continuation_done: bool,
+    /// Session-owned read stamps shared with subagents (in memory only).
+    read_stamps: ReadStamps,
 }
 
 impl SessionActor {
     async fn handle_work(&mut self, work: RunnerWork) {
         match work {
             RunnerWork::UserTurn { prompt, images } => self.run_user_turn(prompt, images).await,
+            RunnerWork::ContinueInterrupted => self.run_resume_continuation().await,
             RunnerWork::SetGoal(condition) => {
                 self.active_goal = condition;
                 self.sync_shared_state();
@@ -1332,6 +1402,25 @@ impl SessionActor {
         }
     }
 
+    /// Runs the single continuation turn announced by the interactive resume hosts.
+    ///
+    /// Fires only when the switch is on and the newest `TurnCompleted` in the loaded rollout
+    /// ended `interrupted`; the guard keeps it at most once per spawn, so a continuation that
+    /// itself ends `interrupted` cannot start another.
+    async fn run_resume_continuation(&mut self) {
+        if self.resume_continuation_done
+            || !interrupted_continuation_requested(&self.config, &self.rollout_records, false)
+        {
+            return;
+        }
+        self.resume_continuation_done = true;
+        self.run_wakeup_turn(
+            RESUME_INTERRUPTED_REASON,
+            RESUME_INTERRUPTED_NOTE.to_string(),
+        )
+        .await;
+    }
+
     async fn run_wakeup_turn(&mut self, reason: &str, reminder_body: String) {
         let turn_id = format!("turn_{}", Uuid::now_v7().simple());
         let before = self.frame.snapshot();
@@ -1518,6 +1607,10 @@ impl SessionActor {
         let mut final_status = "completed".to_string();
         let mut final_error: Option<String> = None;
         let mut step_count: u32 = 0;
+        // Agent turns issued so far in this turn: one main-model request plus the tool calls
+        // it issues. The cap is checked before the next request, so an in-flight request and
+        // its tools always finish.
+        let mut agent_turns: u32 = 0;
         let turn_span = tekvra_tools::telemetry::trace_span(
             None,
             "turn",
@@ -1540,6 +1633,15 @@ impl SessionActor {
                 break;
             }
 
+            // `--max-turns`: the request that just finished (and its tools) is complete;
+            // refuse to issue the next one and end the turn as capped.
+            if let Some(cap) = self.max_agent_turns
+                && agent_turns >= cap
+            {
+                final_status = "max_turns".to_string();
+                break;
+            }
+
             // Drain any pending `Guide` inputs at this safe turn boundary BEFORE calling the provider!
             self.drain_guides_into_frame(&turn_id);
 
@@ -1551,6 +1653,7 @@ impl SessionActor {
                     break;
                 }
             };
+            agent_turns += 1;
 
             // Fallback chain (Main role only): [primary, ...models.fallback], depth-capped,
             // deduped. `Plan` mode never degrades silently.
@@ -2310,8 +2413,24 @@ impl SessionActor {
         tool_name: &str,
         args_json: &str,
     ) -> Result<ToolOutput, String> {
-        let args: Value = serde_json::from_str(args_json)
-            .map_err(|e| format!("invalid JSON arguments for `{tool_name}`: {e}"))?;
+        let parsed = tekvra_providers::driver::parse_tool_arguments(
+            args_json,
+            self.config.settings.agent.tool_json_repair,
+            tool_name,
+        );
+        if let Some(notice) = &parsed.notice {
+            let _ = self.event_tx.send(SessionEvent::ConfigWarning {
+                summary: notice.summary.to_string(),
+                details: Some(notice.details.clone()),
+            });
+        }
+        let args: Value = parsed.value;
+
+        // Run-scoped allow/deny list before anything else, including `task`/`skill` and any
+        // permission prompt. The registry repeats this for `batch` sub-calls.
+        self.tool_scope
+            .check(tool_name)
+            .map_err(|e| e.to_string())?;
 
         if tool_name == "task" {
             let Some(mgr) = &self.subagents else {
@@ -2485,6 +2604,8 @@ impl SessionActor {
             memory_store: self.memory_store.clone(),
             plan_markdown: Arc::clone(&self.plan_markdown),
             todos: Arc::clone(&self.todos),
+            tool_scope: self.tool_scope.clone(),
+            read_stamps: Arc::clone(&self.read_stamps),
         };
 
         let span = tekvra_tools::telemetry::trace_span(

@@ -1827,6 +1827,9 @@ impl JsonRpcConnection {
             extra_plugin_tools: self.state.extra_plugin_tools.clone(),
             allow_subagents: true,
             subagent_depth: 0,
+            max_agent_turns: None,
+            tool_scope: tekvra_tools::ToolScope::default(),
+            read_stamps: None,
         })
         .map_err(|e| (-32603, e.to_string()))
     }

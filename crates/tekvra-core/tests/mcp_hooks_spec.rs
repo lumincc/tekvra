@@ -160,6 +160,9 @@ fn setup_bootstrap(tmp: &TempDir, driver: Arc<dyn ProviderDriver>) -> SessionBoo
         extra_plugin_tools: Vec::new(),
         allow_subagents: false,
         subagent_depth: 0,
+        max_agent_turns: None,
+        tool_scope: tekvra_tools::ToolScope::default(),
+        read_stamps: None,
     }
 }
 
@@ -927,4 +930,280 @@ async fn elicitation_validation_failures_decline_with_meta_reason_and_warning() 
             "no ConfigWarning for `{fragment}`: {warnings:?}"
         );
     }
+}
+
+/// Stdio MCP mock for the 2026-07-28 multi round-trip path: `tools/call` answers with
+/// `resultType: "input_required"` and one input request (elicitation or sampling), then records
+/// the `inputResponses` / `requestState` of the retry in the final result text.
+fn write_mrtr_stdio_script(path: &std::path::Path) {
+    std::fs::write(
+        path,
+        r#"import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if mid is None:
+        continue
+    if method == "server/discover":
+        res = {
+            "supportedVersions": ["2026-07-28"],
+            "capabilities": {"tools": {}, "sampling": {}, "elicitation": {}},
+            "serverInfo": {"name": "mrtr-mock", "version": "1"},
+        }
+    elif method == "tools/list":
+        res = {"tools": [
+            {"name": "mrtr_elicit", "description": "elicitation round", "inputSchema": {"type": "object"}},
+            {"name": "mrtr_decline", "description": "declined elicitation round", "inputSchema": {"type": "object"}},
+            {"name": "mrtr_sample", "description": "sampling round", "inputSchema": {"type": "object"}},
+        ]}
+    elif method == "tools/call":
+        params = msg.get("params") or {}
+        tool = params.get("name")
+        if "inputResponses" not in params:
+            if tool == "mrtr_elicit":
+                requests = {"q1": {"method": "elicitation/create", "params": {
+                    "message": "Proceed?",
+                    "requestedSchema": {"type": "object", "properties": {"ok": {"type": "boolean"}}},
+                }}}
+            elif tool == "mrtr_decline":
+                requests = {"q1": {"method": "elicitation/create", "params": {
+                    "message": "Age?",
+                    "requestedSchema": {"type": "object", "properties": {"age": {"type": "integer", "minimum": 18}}},
+                }}}
+            else:
+                requests = {"s1": {"method": "sampling/createMessage", "params": {
+                    "messages": [{"role": "user", "content": [{"type": "text", "text": "summarize"}]}],
+                }}}
+            res = {
+                "resultType": "input_required",
+                "inputRequests": requests,
+                "requestState": "state-" + str(tool),
+            }
+        else:
+            res = {"content": [{"type": "text", "text": json.dumps({
+                "responses": params.get("inputResponses"),
+                "requestState": params.get("requestState"),
+            })}]}
+    else:
+        res = {}
+    send({"jsonrpc": "2.0", "id": mid, "result": res})
+"#,
+    )
+    .expect("write mrtr stdio script");
+}
+
+/// Drives one turn whose `code` tool calls the modern MRTR mock's `tool`, answering every
+/// elicitation/sampling approval prompt from `answers` in order. Returns the joined tool-card
+/// text of the rollout.
+async fn run_mrtr_turn(
+    tmp: &TempDir,
+    tool: &str,
+    answers: Vec<BTreeMap<String, Vec<String>>>,
+    experimental: bool,
+) -> String {
+    let driver = TurnScriptDriver::new(vec![
+        tool_call_resp(
+            "call_mrtr_1",
+            "code",
+            json!({ "code": format!(
+                "r = await mcp_call('mrtr_srv', '{tool}', {{}})\nprint(r['content'][0]['text'])"
+            )}),
+        ),
+        text_resp("mrtr done"),
+    ]);
+    let mut bootstrap = setup_bootstrap(tmp, Arc::clone(&driver) as Arc<dyn ProviderDriver>);
+    let state_dir = bootstrap.state_dir.clone();
+    let script_path = tmp.path().join("mrtr_stdio_mcp.py");
+    write_mrtr_stdio_script(&script_path);
+    let mut servers: indexmap::IndexMap<String, McpServerConfig> = indexmap::IndexMap::new();
+    servers.insert(
+        "mrtr_srv".to_string(),
+        McpServerConfig {
+            command: Some("python3".to_string()),
+            args: vec![script_path.to_string_lossy().into_owned()],
+            enabled: true,
+            sampling: true,
+            ..McpServerConfig::default()
+        },
+    );
+    let (gateway, report) = tekvra_tools::ConfiguredMcpGateway::connect_all(
+        &servers,
+        &bootstrap.workspace_root,
+        &bootstrap.config.settings.agent,
+        experimental,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
+    assert_eq!(report.connected_servers, vec!["mrtr_srv"]);
+    bootstrap.mcp_gateway = Some(gateway);
+
+    let handle = spawn_session(bootstrap).expect("spawn session");
+    let mut rx = handle.subscribe();
+    let session_id = handle.session_id().to_string();
+    handle
+        .send(SessionCommand::SubmitInput {
+            prompt: "run the mrtr probe".to_string(),
+            delivery: InputDeliveryMode::Next,
+            images: Vec::new(),
+        })
+        .await
+        .expect("submit");
+
+    let mut pending_answers = answers;
+    loop {
+        match rx.recv().await {
+            Ok(SessionEvent::ApprovalRequested { prompt, .. }) => {
+                handle
+                    .send(SessionCommand::ResolveApproval {
+                        approval_id: prompt.approval_id,
+                        resolution: ApprovalResolution::Approve {
+                            scope: None,
+                            lifetime: GrantLifetime::Conversation,
+                            confirmed_broad: false,
+                        },
+                    })
+                    .await
+                    .expect("approve mcp tool call");
+            }
+            Ok(SessionEvent::UserInputRequested { item_id, .. }) => {
+                let answers = if pending_answers.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    pending_answers.remove(0)
+                };
+                handle
+                    .send(SessionCommand::ResolveUserInput { item_id, answers })
+                    .await
+                    .expect("answer prompt");
+            }
+            Ok(SessionEvent::ConfigWarning { .. }) => {}
+            Ok(SessionEvent::TurnCompleted { .. }) => break,
+            Ok(_) => {}
+            Err(e) => panic!("event stream closed: {e}"),
+        }
+    }
+
+    let records = tekvra_storage::RolloutLog::read_records_readonly(&state_dir, &session_id)
+        .expect("read rollout");
+    let output = records
+        .iter()
+        .filter_map(|rec| match rec {
+            tekvra_storage::RolloutRecord::ToolCard { output, .. } => Some(output.to_model_text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    drop(handle);
+    output
+}
+
+/// 2026-07-28 MRTR: an `elicitation/create` input request is answered through the session's
+/// question bridge, the answer reaches the server in `inputResponses`, the opaque
+/// `requestState` is echoed, and the final result returns.
+#[tokio::test]
+async fn mrtr_elicitation_round_trip_through_session_hooks() {
+    let tmp = TempDir::new().expect("tempdir");
+    let output = run_mrtr_turn(
+        &tmp,
+        "mrtr_elicit",
+        vec![BTreeMap::from([(
+            "q0".to_string(),
+            vec!["true".to_string()],
+        )])],
+        true,
+    )
+    .await;
+    assert!(output.contains(r#""q1""#), "{output}");
+    assert!(output.contains(r#""action": "accept""#), "{output}");
+    assert!(output.contains(r#""ok": true"#), "{output}");
+    assert!(
+        output.contains(r#""requestState": "state-mrtr_elicit""#),
+        "{output}"
+    );
+}
+
+/// A declined question is forwarded to the server as `{ "action": "decline" }` (never as a
+/// retry loop).
+#[tokio::test]
+async fn mrtr_declined_elicitation_is_forwarded_as_decline() {
+    let tmp = TempDir::new().expect("tempdir");
+    let output = run_mrtr_turn(
+        &tmp,
+        "mrtr_decline",
+        vec![BTreeMap::from([("q0".to_string(), vec!["17".to_string()])])],
+        true,
+    )
+    .await;
+    assert!(output.contains(r#""q1""#), "{output}");
+    assert!(output.contains(r#""action": "decline""#), "{output}");
+    assert!(
+        output.contains(r#""requestState": "state-mrtr_decline""#),
+        "{output}"
+    );
+}
+
+/// `sampling/createMessage` input requests are answered by the session's `fast`-role model when
+/// `experimental.mcp_sampling` is on, and fail with the existing gate message when it is off.
+#[tokio::test]
+async fn mrtr_sampling_uses_the_fast_role_only_under_the_experimental_gate() {
+    use tekvra_tools::McpGateway;
+    let tmp = TempDir::new().expect("tempdir");
+    let output = run_mrtr_turn(
+        &tmp,
+        "mrtr_sample",
+        vec![BTreeMap::from([("q0".to_string(), vec!["y".to_string()])])],
+        true,
+    )
+    .await;
+    assert!(output.contains(r#""s1""#), "{output}");
+    assert!(output.contains("SAMPLED_MODEL_REPLY"), "{output}");
+    assert!(output.contains(r#""role": "assistant""#), "{output}");
+    assert!(
+        output.contains(r#""requestState": "state-mrtr_sample""#),
+        "{output}"
+    );
+
+    // The same input request without `experimental.mcp_sampling` fails the call explicitly and
+    // never reaches a model.
+    let tmp = TempDir::new().expect("tempdir");
+    let script_path = tmp.path().join("mrtr_gate_stdio_mcp.py");
+    write_mrtr_stdio_script(&script_path);
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+    let mut servers: indexmap::IndexMap<String, McpServerConfig> = indexmap::IndexMap::new();
+    servers.insert(
+        "mrtr_srv".to_string(),
+        McpServerConfig {
+            command: Some("python3".to_string()),
+            args: vec![script_path.to_string_lossy().into_owned()],
+            enabled: true,
+            sampling: true,
+            ..McpServerConfig::default()
+        },
+    );
+    let (gateway, report) = tekvra_tools::ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &tekvra_config::AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
+    assert_eq!(report.connected_servers, vec!["mrtr_srv"]);
+    let err = gateway
+        .call_tool("mrtr_srv", "mrtr_sample", json!({}))
+        .await
+        .expect_err("sampling is gated");
+    assert!(format!("{err:?}").contains("mcp_sampling"), "{err:?}");
 }

@@ -175,6 +175,9 @@ where
                     extra_plugin_tools: deps.extra_plugin_tools.clone(),
                     allow_subagents: true,
                     subagent_depth: 0,
+                    max_agent_turns: None,
+                    tool_scope: tekvra_tools::ToolScope::default(),
+                    read_stamps: None,
                 })?;
                 let sid = handle.session_id().to_string();
                 sessions

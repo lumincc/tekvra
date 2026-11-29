@@ -24,6 +24,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use tekvra_core::session::{RESUME_INTERRUPTED_BANNER_TAG, RESUME_INTERRUPTED_BANNER_TEXT};
 use tekvra_core::{ReviewTarget, SessionHandle, SubagentEntry};
 use tekvra_protocol::tools::{TodoItem, TodoStatus};
 use tekvra_protocol::{
@@ -178,7 +179,14 @@ pub type PluginCommandHandler = Box<dyn FnMut(&str, &str) -> Result<Option<Strin
 pub type TrustCommandHandler = Box<dyn FnMut(TrustUiCommand) -> Result<String, String> + Send>;
 
 /// Result returned when switching or forking a session in [`TuiRuntimeHooks::on_switch_session`].
-pub type SwitchSessionOutcome = (SessionHandle, Vec<RolloutRecord>);
+pub struct SwitchSessionOutcome {
+    /// Live handle for the resumed or forked session.
+    pub handle: SessionHandle,
+    /// Persisted rollout records to rebuild the transcript from.
+    pub records: Vec<RolloutRecord>,
+    /// Run one interrupted-turn continuation on the new session (never for a fork).
+    pub continue_interrupted: bool,
+}
 
 /// Provider of the `(name, description)` slash commands currently registered by Luau plugins.
 pub type PluginSlashCommandsProvider = Box<dyn Fn() -> Vec<(String, String)> + Send>;
@@ -221,6 +229,9 @@ pub type McpAuthHandler =
 pub struct TuiRuntimeHooks {
     /// Initial persisted rollout records when launching `tekvra resume` or `tekvra fork`.
     pub initial_records: Vec<RolloutRecord>,
+    /// Announce and run one interrupted-turn continuation after startup (`tekvra resume`
+    /// with `agent.resume_interrupted = true`).
+    pub continue_interrupted: bool,
     /// Pre-scanned non-sensitive workspace relative file paths for `@file` completion.
     pub workspace_files: Vec<String>,
     /// Provider of `(name, description)` slash commands registered by active Luau plugins
@@ -2356,6 +2367,13 @@ pub async fn run_fullscreen_tui(
         snap.context_window,
     );
     let mut event_rx = handle.subscribe();
+    if hooks.continue_interrupted {
+        app.main_transcript.push(TranscriptEntry::SystemBanner {
+            tag: RESUME_INTERRUPTED_BANNER_TAG.to_string(),
+            text: RESUME_INTERRUPTED_BANNER_TEXT.to_string(),
+        });
+        handle.send(SessionCommand::ContinueInterrupted).await?;
+    }
     let mut term_events = EventStream::new();
     let (notice_tx, mut notice_rx) = tokio::sync::mpsc::unbounded_channel::<TuiNotice>();
     // Servers whose `/mcp login` is still waiting for the browser; a second login is refused.
@@ -2417,7 +2435,12 @@ pub async fn run_fullscreen_tui(
                         } => {
                             if let Some(cb) = &mut hooks.on_switch_session {
                                 match cb(&session_id, fork, fork_turn.as_deref()) {
-                                    Ok((new_handle, records)) => {
+                                    Ok(outcome) => {
+                                        let SwitchSessionOutcome {
+                                            handle: new_handle,
+                                            records,
+                                            continue_interrupted,
+                                        } = outcome;
                                         handle = new_handle;
                                         event_rx = handle.subscribe();
                                         let new_snap = handle.state_snapshot();
@@ -2427,6 +2450,17 @@ pub async fn run_fullscreen_tui(
                                             new_snap.active_model,
                                             &records,
                                         );
+                                        if continue_interrupted {
+                                            app.main_transcript.push(
+                                                TranscriptEntry::SystemBanner {
+                                                    tag: RESUME_INTERRUPTED_BANNER_TAG.to_string(),
+                                                    text: RESUME_INTERRUPTED_BANNER_TEXT.to_string(),
+                                                },
+                                            );
+                                            handle
+                                                .send(SessionCommand::ContinueInterrupted)
+                                                .await?;
+                                        }
                                         let verb = if fork { "Forked into" } else { "Resumed" };
                                         let text = match fork_turn.as_deref() {
                                             Some(turn) if fork => format!(

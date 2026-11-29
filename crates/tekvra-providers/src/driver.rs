@@ -222,6 +222,324 @@ pub trait ProviderDriver: Send + Sync {
     }
 }
 
+/// One mechanical repair that made a malformed tool-call argument payload parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairKind {
+    /// A single Markdown code fence wrapping the object was stripped.
+    Fence,
+    /// Commas immediately before `}` / `]` were removed.
+    TrailingCommas,
+    /// Single-quoted string literals were converted to double-quoted JSON strings.
+    SingleQuotes,
+    /// Missing closing quotes/brackets were appended for a truncated payload.
+    UnbalancedClosers,
+}
+
+impl RepairKind {
+    /// Human-readable repair label used in the notice details.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fence => "stripped markdown fence",
+            Self::TrailingCommas => "removed trailing commas",
+            Self::SingleQuotes => "converted single-quoted strings",
+            Self::UnbalancedClosers => "closed unbalanced brackets/quotes",
+        }
+    }
+}
+
+/// Result of [`repair_tool_arguments`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum RepairOutcome {
+    /// The payload already parsed strictly; nothing was changed.
+    Parsed(Value),
+    /// A mechanical repair parsed; the value and the repair that made it parse.
+    Repaired {
+        /// Repaired argument object.
+        value: Value,
+        /// First repair that yielded a strict parse.
+        kind: RepairKind,
+    },
+    /// No listed repair produced a strict parse; callers keep the empty-object fallback.
+    Unrepairable,
+}
+
+/// User-facing notice describing a repaired tool-call argument payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolArgumentNotice {
+    /// Stable warning summary (`"repaired tool-call arguments"`).
+    pub summary: &'static str,
+    /// `"<tool>, <repair kind>"`.
+    pub details: String,
+}
+
+/// Summary used by the repair notice surfaced as `SessionEvent::ConfigWarning`.
+pub const REPAIRED_TOOL_ARGUMENTS_SUMMARY: &str = "repaired tool-call arguments";
+
+/// Outcome of [`parse_tool_arguments`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedToolArguments {
+    /// Argument object to hand to the tool (`{}` when nothing parses).
+    pub value: Value,
+    /// Present exactly once when a repair was applied and used.
+    pub notice: Option<ToolArgumentNotice>,
+}
+
+/// Attempts the ordered mechanical repairs of design D1 against `raw`.
+///
+/// Strict parsing always wins and never mutates text that already parses. Otherwise each rule
+/// is applied cumulatively and the text is re-parsed after it: code fence, trailing commas,
+/// single-quoted strings, then appended closers for a truncated payload. Only the first rule
+/// that yields a strict parse is reported.
+#[must_use]
+pub fn repair_tool_arguments(raw: &str) -> RepairOutcome {
+    if let Ok(value) = serde_json::from_str(raw) {
+        return RepairOutcome::Parsed(value);
+    }
+
+    let mut text = raw.to_string();
+
+    if let Some(inner) = strip_markdown_fence(&text) {
+        text = inner.to_string();
+        if let Ok(value) = serde_json::from_str(&text) {
+            return RepairOutcome::Repaired {
+                value,
+                kind: RepairKind::Fence,
+            };
+        }
+    }
+
+    let without_trailing_commas = strip_trailing_commas(&text);
+    if without_trailing_commas != text {
+        text = without_trailing_commas;
+        if let Ok(value) = serde_json::from_str(&text) {
+            return RepairOutcome::Repaired {
+                value,
+                kind: RepairKind::TrailingCommas,
+            };
+        }
+    }
+
+    let with_double_quotes = convert_single_quoted_strings(&text);
+    if with_double_quotes != text {
+        text = with_double_quotes;
+        if let Ok(value) = serde_json::from_str(&text) {
+            return RepairOutcome::Repaired {
+                value,
+                kind: RepairKind::SingleQuotes,
+            };
+        }
+    }
+
+    if let Some(closed) = close_unbalanced_closers(&text)
+        && let Ok(value) = serde_json::from_str(&closed)
+    {
+        return RepairOutcome::Repaired {
+            value,
+            kind: RepairKind::UnbalancedClosers,
+        };
+    }
+
+    RepairOutcome::Unrepairable
+}
+
+/// Parses one tool call's `arguments_json`, repairing it once when `repair_enabled`.
+///
+/// With the switch off, or when no repair parses, the value is `{}` (today's fallback) and no
+/// notice is produced. A repaired payload yields its object plus a single
+/// [`ToolArgumentNotice`] naming `tool_name` and the repair kind.
+#[must_use]
+pub fn parse_tool_arguments(
+    raw: &str,
+    repair_enabled: bool,
+    tool_name: &str,
+) -> ParsedToolArguments {
+    if !repair_enabled {
+        return ParsedToolArguments {
+            value: serde_json::from_str(raw).unwrap_or_else(|_| json!({})),
+            notice: None,
+        };
+    }
+    match repair_tool_arguments(raw) {
+        RepairOutcome::Parsed(value) => ParsedToolArguments {
+            value,
+            notice: None,
+        },
+        RepairOutcome::Repaired { value, kind } => ParsedToolArguments {
+            value,
+            notice: Some(ToolArgumentNotice {
+                summary: REPAIRED_TOOL_ARGUMENTS_SUMMARY,
+                details: format!("{tool_name}, {}", kind.as_str()),
+            }),
+        },
+        RepairOutcome::Unrepairable => ParsedToolArguments {
+            value: json!({}),
+            notice: None,
+        },
+    }
+}
+
+/// Extracts the inner text of a single ```json … ``` (or bare ``` … ```) block.
+fn strip_markdown_fence(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let after_open = trimmed.strip_prefix("```")?.trim_start();
+    let body = match after_open.find(char::is_whitespace) {
+        Some(pos) if is_fence_language_tag(&after_open[..pos]) => after_open[pos..].trim_start(),
+        _ => after_open,
+    };
+    let end = body.find("```")?;
+    let inner = body[..end].trim();
+    (!inner.is_empty()).then_some(inner)
+}
+
+fn is_fence_language_tag(line: &str) -> bool {
+    let tag = line.trim();
+    !tag.is_empty()
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+'))
+}
+
+/// Removes `,` immediately before `}` / `]` outside double-quoted strings.
+fn strip_trailing_commas(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while let Some(ch) = chars.next() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = true;
+                out.push(ch);
+            }
+            ',' => {
+                let mut look = chars.clone();
+                while look.peek().is_some_and(|c| c.is_whitespace()) {
+                    look.next();
+                }
+                if !matches!(look.peek(), Some(&'}' | &']')) {
+                    out.push(',');
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Converts single-quoted string literals outside double-quoted strings to JSON strings.
+fn convert_single_quoted_strings(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+
+    while let Some(ch) = chars.next() {
+        if in_double {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            match ch {
+                '\\' => match chars.next() {
+                    Some('\'') => out.push('\''),
+                    Some('"') => out.push_str("\\\""),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                },
+                '"' => out.push_str("\\\""),
+                '\'' => {
+                    out.push('"');
+                    in_single = false;
+                }
+                other => out.push(other),
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_double = true;
+                out.push(ch);
+            }
+            '\'' => {
+                in_single = true;
+                out.push('"');
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Appends the closers (and unterminated quote) a truncated payload is missing.
+fn close_unbalanced_closers(text: &str) -> Option<String> {
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for ch in text.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => stack.push('}'),
+            '[' => stack.push(']'),
+            '}' | ']' => match stack.pop() {
+                Some(expected) if expected == ch => {}
+                _ => return None,
+            },
+            _ => {}
+        }
+    }
+
+    if stack.is_empty() && !in_string {
+        return None;
+    }
+
+    let mut closed = text.to_string();
+    if in_string {
+        if escaped {
+            closed.push('\\');
+        }
+        closed.push('"');
+    }
+    for closer in stack.iter().rev() {
+        closed.push(*closer);
+    }
+    Some(closed)
+}
+
 /// Builds the stateless OpenAI `/responses` JSON body (`store: false`, `reasoning.encrypted_content`,
 /// `prompt_cache_key`, explicit `DeveloperMessage` cache breakpoint, and verbatim encrypted reasoning replay).
 ///
@@ -406,10 +724,22 @@ pub fn build_openai_responses_payload(
 }
 
 /// Builds an Anthropic `/v1/messages` payload with `cache_control: {"type": "ephemeral"}` on breakpointed blocks.
+///
+/// Replayed tool calls keep the repair-enabled parsing used by the live driver.
 #[must_use]
 pub fn build_anthropic_messages_payload(
     model: &ModelCapabilities,
     request: &CompletionRequest,
+) -> Value {
+    build_anthropic_messages_payload_with_repair(model, request, true)
+}
+
+/// Anthropic payload builder with an explicit tool-argument repair switch.
+#[must_use]
+pub fn build_anthropic_messages_payload_with_repair(
+    model: &ModelCapabilities,
+    request: &CompletionRequest,
+    repair_enabled: bool,
 ) -> Value {
     let mut system_blocks = Vec::new();
     let mut messages = Vec::new();
@@ -481,13 +811,14 @@ pub fn build_anthropic_messages_payload(
                             name,
                             arguments_json,
                         } => {
-                            let input_val: Value =
-                                serde_json::from_str(arguments_json).unwrap_or_else(|_| json!({}));
+                            // Repair silently here: the dispatch boundary already emitted the
+                            // one user-visible notice; replaying the same call must not repeat it.
+                            let parsed = parse_tool_arguments(arguments_json, repair_enabled, name);
                             content.push(json!({
                                 "type": "tool_use",
                                 "id": call_id,
                                 "name": name,
-                                "input": input_val,
+                                "input": parsed.value,
                             }));
                         }
                         _ => {}
@@ -679,6 +1010,15 @@ pub fn build_chat_completions_payload(
 /// `systemInstruction`, and `functionDeclaration` / `functionCall` / `functionResponse` tool mapping.
 #[must_use]
 pub fn build_gemini_payload(_model: &ModelCapabilities, request: &CompletionRequest) -> Value {
+    build_gemini_payload_with_repair(request, true)
+}
+
+/// Gemini payload builder with an explicit tool-argument repair switch.
+#[must_use]
+pub fn build_gemini_payload_with_repair(
+    request: &CompletionRequest,
+    repair_enabled: bool,
+) -> Value {
     let mut system_parts: Vec<Value> = Vec::new();
     let mut contents: Vec<Value> = Vec::new();
 
@@ -739,9 +1079,11 @@ pub fn build_gemini_payload(_model: &ModelCapabilities, request: &CompletionRequ
                             arguments_json,
                             ..
                         } => {
-                            let args: Value =
-                                serde_json::from_str(arguments_json).unwrap_or_else(|_| json!({}));
-                            parts.push(json!({ "functionCall": { "name": name, "args": args } }));
+                            // Repair silently here: dispatch already noticed the repair once.
+                            let parsed = parse_tool_arguments(arguments_json, repair_enabled, name);
+                            parts.push(
+                                json!({ "functionCall": { "name": name, "args": parsed.value } }),
+                            );
                         }
                         _ => {}
                     }
@@ -1033,6 +1375,7 @@ pub fn request_has_image(request: &CompletionRequest) -> bool {
 pub struct HttpProviderDriver {
     http: reqwest::Client,
     accounts: Arc<Mutex<AccountPool>>,
+    tool_json_repair: bool,
 }
 
 impl HttpProviderDriver {
@@ -1046,7 +1389,22 @@ impl HttpProviderDriver {
         Self {
             http,
             accounts: Arc::new(Mutex::new(accounts)),
+            tool_json_repair: true,
         }
+    }
+
+    /// Sets whether malformed tool-call argument JSON may be mechanically repaired once and
+    /// noticed (`[agent].tool_json_repair`, default on).
+    #[must_use]
+    pub const fn with_tool_json_repair(mut self, enabled: bool) -> Self {
+        self.tool_json_repair = enabled;
+        self
+    }
+
+    /// Returns the tool-argument repair switch this driver was constructed with.
+    #[must_use]
+    pub const fn tool_json_repair(&self) -> bool {
+        self.tool_json_repair
     }
 
     /// Borrows the internal `reqwest::Client`.
@@ -1797,7 +2155,11 @@ impl HttpProviderDriver {
                 ),
                 WireProtocol::AnthropicMessages => (
                     format!("{}/messages", provider.base_url),
-                    build_anthropic_messages_payload(model, request),
+                    build_anthropic_messages_payload_with_repair(
+                        model,
+                        request,
+                        self.tool_json_repair,
+                    ),
                 ),
                 WireProtocol::OpenAiChatCompletions => (
                     format!("{}/chat/completions", provider.base_url),
@@ -1808,7 +2170,7 @@ impl HttpProviderDriver {
                         "{}/models/{}:streamGenerateContent",
                         provider.base_url, model.model_id
                     ),
-                    build_gemini_payload(model, request),
+                    build_gemini_payload_with_repair(request, self.tool_json_repair),
                 ),
             };
             if streaming {

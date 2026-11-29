@@ -13,7 +13,7 @@ Built on a unified `tokio` + `reqwest` (`rustls` + `aws-lc-rs`) async foundation
   - Fast workspace discovery (`file_read`, `file_glob`, `file_grep`) that automatically skips `.git` and sensitive secret files (`.env*`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`), plus `tree-sitter` structural symbol outlines (`file_index` for Rust, Python, Go, JS, TS/TSX, Bash).
   - Persistent interactive PTY sessions (`exec_command` + `write_stdin`) via `portable-pty` with sanitized environments and background completion notifications.
   - RTK-derived terminal `\r` decoding, ANSI stripping, and build/test output compression—with raw logs persisted on disk and searchable via `tool_output`.
-  - Isolated Monty Python `code` interpreter (`monty`) paired with a **prompt-cache-stable MCP gateway** (`ConfiguredMcpGateway` over child-process `stdio` JSON-RPC 2.0 and streamed HTTP JSON-RPC 2.0/SSE `POST` with `Mcp-Session-Id` affinity) exposed via `mcp_list()`, `mcp_servers()`, and `await mcp_call(...)` without mutating top-level LLM tool schemas; the handshake speaks `2025-11-25` and falls back to `2025-06-18`, `2025-03-26`, or `2024-11-05` per server, advertising only the server→client capabilities the host serves; server-initiated `sampling/createMessage` (opt-in), `elicitation/create`, and `tools/list_changed` refreshes are routed, never dropped.
+  - Isolated Monty Python `code` interpreter (`monty`) paired with a **prompt-cache-stable MCP gateway** (`ConfiguredMcpGateway` over child-process `stdio` JSON-RPC 2.0 and streamed HTTP JSON-RPC 2.0/SSE `POST` with `Mcp-Session-Id` affinity) exposed via `mcp_list()`, `mcp_servers()`, and `await mcp_call(...)` without mutating top-level LLM tool schemas; each connection probes `server/discover` once: a 2026-07-28 server is driven without a handshake (`_meta` per request, `Mcp-Method`/`Mcp-Name`, multi round-trip `input_required` calls, `subscriptions/listen`), while older servers negotiate `2025-11-25` falling back to `2025-06-18`, `2025-03-26`, or `2024-11-05` per server; both eras advertise only the server→client capabilities the host serves, and server-initiated `sampling/createMessage` (opt-in), `elicitation/create`, and `tools/list_changed` refreshes are routed, never dropped.
 - **Consent-Driven Safety Without Kernel Sandboxes (`tekvra-tools::permissions`)**:
   - `tree-sitter-bash` AST decomposition evaluates every subcommand across `&&`, `||`, `;`, `|`, subshells, `$()`, and redirections independently (`Once`-only fallback on dynamic `eval` / `bash -c "$VAR"`); native Windows PowerShell invocations (`pwsh` / `powershell -Command`) get the same per-statement treatment via a hand-written lexical decomposer (`tekvra_tools::powershell_syntax`) with case-insensitive read-only allowlisting (`Get-ChildItem`, `Select-String`, `git status`, …) and destructive script-block detection.
   - Explicit modes (`Plan`, `ReadOnly`, `Build`, `Auto`, `Yolo`) where `deny` rules in `permissions.toml` are **never** bypassed—even in `Yolo` mode or untrusted repositories.
@@ -88,6 +88,11 @@ tekvra fork <SESSION_UUID> [--turn <TURN_ID|N>] [--prompt …] [--json]
 # Headless execution with structured JSONL event output
 tekvra exec --json -o summary.txt "Summarize recent changes"
 
+# Bound the run and restrict what it may call
+tekvra exec --max-turns 5 --json "Try fixing the failing tests"
+tekvra exec --allowed-tools read_file,grep,exec_command --json "Inspect the build"
+tekvra exec --disallowed-tools exec_command,batch --json "Review only"
+
 # Dedicated read-only code review against uncommitted changes or a base branch
 tekvra review
 tekvra review --base main
@@ -114,9 +119,15 @@ tekvra worktree create feat-refactor
 tekvra worktree remove feat-refactor
 tekvra --worktree feat-refactor exec "refactor the parser"
 
+# Behaviour switches: repair malformed tool-call JSON, guard stale reads, continue interrupted resumes
+[agent] tool_json_repair = true | stale_read_check = true | resume_interrupted = false
+
 # Multimodal prompts: attach images (repeatable) and inject SKILL.md instructions
 tekvra exec -i screenshot.png -i diagram.jpg "Find the misaligned button"
 tekvra exec --skill review-api "Audit the HTTP handlers"
+
+# Every --json run ends with one {"type":"result",…} line: stop reason, turns, duration, cost
+tekvra exec --json "Explain this repo" | tail -1
 
 # Start Codex v2 app-server (stdio or authenticated WebSocket) or ACP bridge
 tekvra app-server --listen stdio://

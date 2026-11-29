@@ -47,6 +47,8 @@ fn make_ctx(
         memory_store: None,
         plan_markdown: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
         todos: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        tool_scope: tekvra_tools::ToolScope::default(),
+        read_stamps: tekvra_tools::ReadStamps::default(),
     }
 }
 

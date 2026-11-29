@@ -8,7 +8,7 @@ pub mod driver;
 use thiserror::Error;
 
 pub use auth::{
-    AccountCandidate, AccountPin, AccountPool, CredentialStore, DeviceCodeSession,
+    AccountCandidate, AccountPin, AccountPool, CredentialStore, DeviceCodeSession, IssuerCheck,
     LoopbackOAuthListener, OAuthProviderEndpoints, SecretToken, StoredOAuthAccount,
     build_oauth_http_client, exchange_oauth_token, extract_jwt_account_metadata,
     generate_pkce_pair, pkce_s256_challenge, poll_device_code_token, refresh_oauth_account,

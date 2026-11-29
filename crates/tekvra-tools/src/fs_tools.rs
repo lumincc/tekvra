@@ -2,7 +2,9 @@
 //! `file_grep`, `view_image`) and native tree-sitter structural symbol outline (`file_index`).
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
+use std::hash::Hasher as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -21,6 +23,119 @@ use crate::patch::{atomic_write_str, build_unified_diff, resolve_inside_workspac
 const MAX_READ_BYTES: usize = 256 * 1024;
 const DEFAULT_READ_LINES: usize = 400;
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Content stamp recorded for a workspace path the session read or successfully mutated.
+///
+/// The hash is [`DefaultHasher`] over the file bytes: change detection for honest mistakes,
+/// not a security boundary. Stamps live in memory only and are cleared on session spawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    /// Byte length of the stamped content.
+    pub len: u64,
+    /// Content hash of the stamped bytes.
+    pub hash: u64,
+}
+
+impl FileStamp {
+    /// Computes the stamp of `bytes`.
+    #[must_use]
+    pub fn of(bytes: &[u8]) -> Self {
+        let mut hasher = DefaultHasher::new();
+        hasher.write(bytes);
+        Self {
+            len: bytes.len() as u64,
+            hash: hasher.finish(),
+        }
+    }
+}
+
+/// Session-owned map from absolute workspace path to its last recorded [`FileStamp`].
+///
+/// The session actor owns one map and shares the same `Arc` with every tool call and every
+/// subagent session, so a child's read protects the parent's write and vice versa.
+pub type ReadStamps = Arc<std::sync::Mutex<BTreeMap<PathBuf, FileStamp>>>;
+
+/// Records `bytes` as the stamp for `abs` after a successful read or write.
+///
+/// Passing `None` (stale-read protection switched off) records nothing.
+pub fn record_read_stamp(stamps: Option<&ReadStamps>, abs: &Path, bytes: &[u8]) {
+    let Some(stamps) = stamps else {
+        return;
+    };
+    stamps
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(abs.to_path_buf(), FileStamp::of(bytes));
+}
+
+/// Drops the stamp for `abs` (path deleted or moved away).
+///
+/// Passing `None` (stale-read protection switched off) records nothing.
+pub fn clear_read_stamp(stamps: Option<&ReadStamps>, abs: &Path) {
+    let Some(stamps) = stamps else {
+        return;
+    };
+    stamps
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(abs);
+}
+
+/// Refuses a mutation when `abs` no longer matches the stamp recorded for it.
+///
+/// A path with no stamp (never read this session, or a new file) is always allowed.
+///
+/// # Errors
+/// Returns [`ToolsError::InvalidInput`] naming the recorded and current sizes/hashes when the
+/// bytes differ, or the path is now missing or unreadable, and asking for a re-read.
+pub fn check_read_stamp(
+    stamps: Option<&ReadStamps>,
+    abs: &Path,
+    rel: &Path,
+) -> Result<(), ToolsError> {
+    let Some(stamps) = stamps else {
+        return Ok(());
+    };
+    let recorded = stamps
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(abs)
+        .copied();
+    let Some(recorded) = recorded else {
+        return Ok(());
+    };
+    match fs::read(abs) {
+        Ok(bytes) => {
+            let current = FileStamp::of(&bytes);
+            if current == recorded {
+                Ok(())
+            } else {
+                Err(ToolsError::invalid(format!(
+                    "file `{}` changed since it was last read (it was {} bytes with hash {:016x}; now {} bytes with hash {:016x}); re-read it before editing",
+                    rel.display(),
+                    recorded.len,
+                    recorded.hash,
+                    current.len,
+                    current.hash
+                )))
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err(ToolsError::invalid(format!(
+                "file `{}` changed since it was last read (it was {} bytes with hash {:016x}; now missing); re-read it before editing",
+                rel.display(),
+                recorded.len,
+                recorded.hash
+            )))
+        }
+        Err(err) => Err(ToolsError::invalid(format!(
+            "file `{}` changed since it was last read (it was {} bytes with hash {:016x}; now unreadable: {err}); re-read it before editing",
+            rel.display(),
+            recorded.len,
+            recorded.hash
+        ))),
+    }
+}
 
 /// Async per-path mutex registry preventing concurrent races across `apply_patch`, `file_edit`, and `file_write`.
 #[derive(Debug, Clone, Default)]
@@ -102,13 +217,20 @@ pub fn file_read(
     target: &Path,
     start_line: Option<usize>,
     max_lines: Option<usize>,
+    stamps: Option<&ReadStamps>,
 ) -> Result<ToolOutput, ToolsError> {
     let canonical_ws = fs::canonicalize(workspace_root).map_err(|source| ToolsError::Io {
         path: workspace_root.to_path_buf(),
         source,
     })?;
     let (abs, rel) = resolve_inside_workspace(&canonical_ws, target)?;
-    let raw = fs::read_to_string(&abs).map_err(|source| ToolsError::Io { path: abs, source })?;
+    let raw = fs::read_to_string(&abs).map_err(|source| ToolsError::Io {
+        path: abs.clone(),
+        source,
+    })?;
+    // Record the full-file stamp after a successful read; the returned slice is bounded but
+    // the stamp covers the bytes on disk so a later mutation compares like with like.
+    record_read_stamp(stamps, &abs, raw.as_bytes());
 
     let all_lines: Vec<&str> = raw.lines().collect();
     let total_lines = all_lines.len();
@@ -148,6 +270,7 @@ pub fn file_read(
 ///
 /// # Errors
 /// Returns [`ToolsError`] if `target` escapes `workspace_root` or I/O fails.
+#[allow(clippy::too_many_arguments)]
 pub async fn file_write(
     workspace_root: &Path,
     session_id: &str,
@@ -156,6 +279,7 @@ pub async fn file_write(
     content: &str,
     locks: &WorkspacePathLocks,
     snapshots: Option<&WorkspaceSnapshotStore>,
+    stamps: Option<&ReadStamps>,
 ) -> Result<ToolOutput, ToolsError> {
     let canonical_ws = fs::canonicalize(workspace_root).map_err(|source| ToolsError::Io {
         path: workspace_root.to_path_buf(),
@@ -163,6 +287,9 @@ pub async fn file_write(
     })?;
     let (abs, rel) = resolve_inside_workspace(&canonical_ws, target)?;
     let _guards = locks.acquire_many(std::slice::from_ref(&abs)).await;
+
+    // Refuse a write to a file whose bytes changed since this session read or wrote it.
+    check_read_stamp(stamps, &abs, &rel)?;
 
     let existed = abs.is_file();
     let old_text = if existed {
@@ -190,6 +317,7 @@ pub async fn file_write(
     };
 
     atomic_write_str(&abs, content)?;
+    record_read_stamp(stamps, &abs, content.as_bytes());
     let (unified_diff, additions, deletions) = build_unified_diff(&rel, None, &old_text, content);
     Ok(ToolOutput::Diff {
         files: vec![FileDiffEntry {
@@ -234,6 +362,7 @@ pub async fn file_edit(
     spec: FileEditSpec<'_>,
     locks: &WorkspacePathLocks,
     snapshots: Option<&WorkspaceSnapshotStore>,
+    stamps: Option<&ReadStamps>,
 ) -> Result<ToolOutput, ToolsError> {
     let FileEditSpec {
         target,
@@ -252,6 +381,9 @@ pub async fn file_edit(
     })?;
     let (abs, rel) = resolve_inside_workspace(&canonical_ws, target)?;
     let _guards = locks.acquire_many(std::slice::from_ref(&abs)).await;
+
+    // Refuse an edit when the file changed since this session read or wrote it.
+    check_read_stamp(stamps, &abs, &rel)?;
 
     let original = fs::read_to_string(&abs).map_err(|source| ToolsError::Io {
         path: abs.clone(),
@@ -292,6 +424,7 @@ pub async fn file_edit(
         original.replacen(old_string, new_string, 1)
     };
     atomic_write_str(&abs, &updated)?;
+    record_read_stamp(stamps, &abs, updated.as_bytes());
 
     let (unified_diff, additions, deletions) = build_unified_diff(&rel, None, &original, &updated);
     Ok(ToolOutput::Diff {

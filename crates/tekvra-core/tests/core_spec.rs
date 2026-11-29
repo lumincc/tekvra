@@ -8,6 +8,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::json;
 use tekvra_config::{CliConfigOverrides, ConfigPaths, PermissionRule, TrustStore, load_config};
+use tekvra_core::session::{
+    RESUME_INTERRUPTED_NOTE, RESUME_INTERRUPTED_REASON, interrupted_continuation_requested,
+};
 use tekvra_core::{
     CompactionConfig, Frame, ReviewTarget, SessionBootstrap, SessionHandle, run_code_review,
     spawn_session,
@@ -21,7 +24,9 @@ use tekvra_providers::{
     ModelRouter, ProviderDefinition, ProviderDriver, ProviderError, ProviderMessage,
     ProviderRegistry, StreamDelta,
 };
-use tekvra_storage::{StateIndex, WorkspaceSnapshotStore};
+use tekvra_storage::{
+    RolloutHeader, RolloutLog, RolloutRecord, StateIndex, WorkspaceSnapshotStore,
+};
 use tempfile::TempDir;
 use tokio::process::Command;
 
@@ -139,6 +144,23 @@ fn tool_call_resp(call_id: &str, name: &str, args: serde_json::Value) -> Complet
     }
 }
 
+/// A tool-call response carrying the raw `arguments_json` the model produced (may be malformed).
+fn raw_tool_call_resp(call_id: &str, name: &str, arguments_json: &str) -> CompletionResponse {
+    CompletionResponse {
+        assistant_message: ProviderMessage {
+            role: MessageRole::Assistant,
+            parts: vec![MessagePart::ToolCall {
+                call_id: call_id.to_string(),
+                name: name.to_string(),
+                arguments_json: arguments_json.to_string(),
+            }],
+        },
+        stream_deltas: Vec::new(),
+        usage: TokenUsage::default(),
+        served_by_account: "mock".to_string(),
+    }
+}
+
 fn setup_bootstrap(
     tmp: &TempDir,
     driver: Arc<dyn ProviderDriver>,
@@ -200,6 +222,9 @@ fn setup_bootstrap_opts(
         extra_plugin_tools: Vec::new(),
         allow_subagents: true,
         subagent_depth: 0,
+        max_agent_turns: None,
+        tool_scope: tekvra_tools::ToolScope::default(),
+        read_stamps: None,
     }
 }
 
@@ -235,6 +260,56 @@ async fn submit_prompt(handle: &SessionHandle, prompt: &str) {
         })
         .await
         .expect("submit");
+}
+
+/// Seeds a rollout whose completed turns end with `statuses` in order (no messages needed).
+fn seed_rollout_statuses(tmp: &TempDir, session_id: &str, statuses: &[&str]) {
+    let state_dir = tmp.path().join("state");
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&state_dir).expect("mkdir state");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+    let header = RolloutHeader {
+        format_version: 1,
+        session_id: session_id.to_string(),
+        parent_session_id: None,
+        forked_from_turn_id: None,
+        cwd: ws,
+        model: "openai/gpt-5.4-codex".to_string(),
+        created_at_epoch_secs: 0,
+    };
+    let mut log = RolloutLog::create(&state_dir, &header).expect("create seeded rollout");
+    for (idx, status) in statuses.iter().enumerate() {
+        let turn_id = format!("turn_seed_{idx}");
+        log.append(&RolloutRecord::TurnStarted {
+            turn_id: turn_id.clone(),
+            started_at: 0,
+        })
+        .expect("append seeded turn start");
+        log.append(&RolloutRecord::TurnCompleted {
+            turn_id,
+            status: (*status).to_string(),
+            usage: TokenUsage::default(),
+        })
+        .expect("append seeded turn completion");
+    }
+}
+
+/// Consumes events up to the `RefreshSkills` sentinel, failing if any turn or steering note
+/// was produced on the way. Work is processed FIFO, so the sentinel proves the earlier
+/// commands finished.
+async fn wait_for_roster_sentinel_without_a_turn(
+    rx: &mut tokio::sync::broadcast::Receiver<SessionEvent>,
+) {
+    loop {
+        match rx.recv().await.expect("event") {
+            SessionEvent::SkillRosterUpdated { .. } => return,
+            SessionEvent::TurnStarted { .. } => panic!("a continuation turn must not start"),
+            SessionEvent::SteeringInjected { .. } => {
+                panic!("a continuation note must not be injected")
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Builds `todo_write` arguments from `(content, status)` pairs.
@@ -1494,6 +1569,176 @@ async fn resume_restores_cumulative_usage_and_latest_plan_from_rollout() {
         usage_c.input_tokens > usage_a.input_tokens,
         "post-resume usage must grow beyond restored totals: {usage_c:?} vs {usage_a:?}"
     );
+}
+
+#[tokio::test]
+async fn resume_interrupted_continuation_runs_one_note_and_one_agent_turn() {
+    let tmp = TempDir::new().expect("tempdir");
+    let driver = ScriptedDriver::from_queue(vec![text_resp("continued")]);
+    let mut bootstrap = setup_bootstrap(&tmp, driver.clone(), PermissionMode::Build);
+    bootstrap.session_id = Some("thr_resume_interrupted_01".to_string());
+    bootstrap.config.settings.agent.resume_interrupted = true;
+    seed_rollout_statuses(&tmp, "thr_resume_interrupted_01", &["interrupted"]);
+
+    let handle = spawn_session(bootstrap).expect("resume session");
+    let mut rx = handle.subscribe();
+    handle
+        .send(SessionCommand::ContinueInterrupted)
+        .await
+        .expect("continue interrupted turn");
+
+    let mut notes = Vec::new();
+    let status = loop {
+        match rx.recv().await.expect("event") {
+            SessionEvent::SteeringInjected {
+                reason, message, ..
+            } => notes.push((reason, message)),
+            SessionEvent::TurnCompleted { status, .. } => break status,
+            _ => {}
+        }
+    };
+    assert_eq!(status, "completed");
+    assert_eq!(notes.len(), 1, "exactly one steering note: {notes:?}");
+    assert_eq!(notes[0].0, RESUME_INTERRUPTED_REASON);
+    assert_eq!(notes[0].1, RESUME_INTERRUPTED_NOTE);
+
+    let requests = driver.recorded_requests();
+    assert_eq!(requests.len(), 1, "exactly one agent turn");
+    let request = &requests[0].1;
+    let last = request.messages.last().expect("request messages");
+    let wrapped = format!("<system-reminder>\n{RESUME_INTERRUPTED_NOTE}\n</system-reminder>");
+    assert!(
+        matches!(
+            last.parts.first(),
+            Some(MessagePart::Text { text, .. }) if text == &wrapped
+        ),
+        "continuation must open on the wrapped note with no user text: {last:?}"
+    );
+}
+
+#[tokio::test]
+async fn resume_interrupted_continuation_that_ends_interrupted_never_starts_a_second() {
+    let tmp = TempDir::new().expect("tempdir");
+    let driver = Arc::new(HangingStreamDriver);
+    let mut bootstrap = setup_bootstrap(&tmp, driver, PermissionMode::Build);
+    bootstrap.session_id = Some("thr_resume_interrupted_02".to_string());
+    bootstrap.config.settings.agent.resume_interrupted = true;
+    seed_rollout_statuses(&tmp, "thr_resume_interrupted_02", &["interrupted"]);
+
+    let handle = spawn_session(bootstrap).expect("resume session");
+    let mut rx = handle.subscribe();
+    handle
+        .send(SessionCommand::ContinueInterrupted)
+        .await
+        .expect("continue interrupted turn");
+
+    let mut notes = 0;
+    loop {
+        match rx.recv().await.expect("event") {
+            SessionEvent::SteeringInjected { .. } => notes += 1,
+            SessionEvent::ItemStarted { kind, .. } if kind == "agent_message" => break,
+            SessionEvent::TurnCompleted { .. } => {
+                panic!("parked stream must not complete before the interrupt")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(notes, 1, "the continuation starts with one note");
+
+    handle
+        .send(SessionCommand::InterruptTurn)
+        .await
+        .expect("interrupt continuation");
+    loop {
+        if let SessionEvent::TurnCompleted { status, .. } = rx.recv().await.expect("event") {
+            assert_eq!(status, "interrupted", "continuation was interrupted again");
+            break;
+        }
+    }
+
+    // The guard already fired: a second request must not start another turn.
+    handle
+        .send(SessionCommand::ContinueInterrupted)
+        .await
+        .expect("second continuation request");
+    handle
+        .send(SessionCommand::RefreshSkills)
+        .await
+        .expect("sentinel");
+    wait_for_roster_sentinel_without_a_turn(&mut rx).await;
+}
+
+#[tokio::test]
+async fn resume_interrupted_continuation_is_gated_by_the_last_status_and_the_switch() {
+    let cases: [(Vec<&str>, bool, &str); 5] = [
+        (vec!["completed"], true, "completed last turn"),
+        (vec!["failed"], true, "failed last turn"),
+        (vec!["max_turns"], true, "max_turns last turn"),
+        (
+            vec!["interrupted", "completed"],
+            true,
+            "completed turn after an interrupt",
+        ),
+        (vec!["interrupted"], false, "switch off"),
+    ];
+    for (index, (statuses, switch, label)) in cases.into_iter().enumerate() {
+        let tmp = TempDir::new().expect("tempdir");
+        let id = format!("thr_resume_gate_{index}");
+        let driver = ScriptedDriver::from_queue(Vec::new());
+        let mut bootstrap = setup_bootstrap(&tmp, driver.clone(), PermissionMode::Build);
+        bootstrap.session_id = Some(id.clone());
+        bootstrap.config.settings.agent.resume_interrupted = switch;
+        seed_rollout_statuses(&tmp, &id, &statuses);
+
+        let handle = spawn_session(bootstrap).expect("resume session");
+        let mut rx = handle.subscribe();
+        handle
+            .send(SessionCommand::ContinueInterrupted)
+            .await
+            .expect("continue interrupted turn");
+        handle
+            .send(SessionCommand::RefreshSkills)
+            .await
+            .expect("sentinel");
+        wait_for_roster_sentinel_without_a_turn(&mut rx).await;
+        assert_eq!(
+            driver.recorded_requests().len(),
+            0,
+            "{label} must not run a turn"
+        );
+    }
+}
+
+#[tokio::test]
+async fn resume_interrupted_continuation_is_host_triggered_and_never_forks() {
+    let tmp = TempDir::new().expect("tempdir");
+    let driver = ScriptedDriver::from_queue(Vec::new());
+    let mut bootstrap = setup_bootstrap(&tmp, driver.clone(), PermissionMode::Build);
+    bootstrap.session_id = Some("thr_resume_interrupted_fork".to_string());
+    bootstrap.config.settings.agent.resume_interrupted = true;
+    seed_rollout_statuses(&tmp, "thr_resume_interrupted_fork", &["interrupted"]);
+    let records =
+        RolloutLog::read_records_readonly(&tmp.path().join("state"), "thr_resume_interrupted_fork")
+            .expect("read seeded rollout");
+    assert!(
+        interrupted_continuation_requested(&bootstrap.config, &records, false),
+        "an interactive resume continues an interrupted turn"
+    );
+    assert!(
+        !interrupted_continuation_requested(&bootstrap.config, &records, true),
+        "a fork never continues"
+    );
+
+    // Spawning alone starts no turn: `exec`, `resume --prompt`, fork, app-server, and ACP
+    // never send the command.
+    let handle = spawn_session(bootstrap).expect("spawn resumed session");
+    let mut rx = handle.subscribe();
+    handle
+        .send(SessionCommand::RefreshSkills)
+        .await
+        .expect("sentinel");
+    wait_for_roster_sentinel_without_a_turn(&mut rx).await;
+    assert_eq!(driver.recorded_requests().len(), 0);
 }
 
 #[tokio::test]
@@ -3193,4 +3438,244 @@ async fn untrusted_project_skills_are_withheld_until_trusted_and_refreshed() {
     let requests = driver.recorded_requests();
     let results = tool_result_texts(&requests.last().expect("request").1, "w3");
     assert!(results[0].contains("DEPLOY_BODY_MARKER"), "{}", results[0]);
+}
+
+/// Builds an allowlist scope from tool names (`--allowed-tools`).
+fn scope_allow(names: &[&str]) -> tekvra_tools::ToolScope {
+    tekvra_tools::ToolScope::new(
+        Some(names.iter().map(|n| (*n).to_string()).collect()),
+        std::collections::BTreeSet::new(),
+    )
+}
+
+/// Builds a denylist scope from tool names (`--disallowed-tools`).
+fn scope_deny(names: &[&str]) -> tekvra_tools::ToolScope {
+    tekvra_tools::ToolScope::new(None, names.iter().map(|n| (*n).to_string()).collect())
+}
+
+/// `--max-turns N`: a model that always asks for another agent turn issues exactly `N`
+/// requests (each request and its tools finish) and the turn ends `max_turns`.
+#[tokio::test]
+async fn max_turns_cap_stops_an_always_asking_model_after_n_requests() {
+    let tmp = TempDir::new().expect("tempdir");
+    let driver = ScriptedDriver::from_fn(|_, _, _| {
+        tool_call_resp("c_plan", "plan", json!({ "markdown": "- [ ] keep going" }))
+    });
+    let mut bootstrap = setup_bootstrap(&tmp, driver.clone(), PermissionMode::Build);
+    bootstrap.max_agent_turns = Some(2);
+
+    let handle = spawn_session(bootstrap).expect("spawn session");
+    let mut rx = handle.subscribe();
+    submit_prompt(&handle, "Loop forever").await;
+
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "max_turns");
+    assert_eq!(
+        driver.recorded_requests().len(),
+        2,
+        "the cap is checked before the next request, never mid-request"
+    );
+}
+
+/// A model that answers without tools finishes inside the cap and still ends `completed`.
+#[tokio::test]
+async fn max_turns_completed_when_the_model_finishes_in_one_turn() {
+    let tmp = TempDir::new().expect("tempdir");
+    let driver = ScriptedDriver::from_queue(vec![text_resp("all done")]);
+    let mut bootstrap = setup_bootstrap(&tmp, driver.clone(), PermissionMode::Build);
+    bootstrap.max_agent_turns = Some(1);
+
+    let handle = spawn_session(bootstrap).expect("spawn session");
+    let mut rx = handle.subscribe();
+    submit_prompt(&handle, "Just answer").await;
+
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    assert_eq!(driver.recorded_requests().len(), 1);
+}
+
+/// `max_agent_turns: None` keeps today's unbounded loop: several tool steps then a final text.
+#[tokio::test]
+async fn max_turns_none_is_unbounded_as_today() {
+    let tmp = TempDir::new().expect("tempdir");
+    let driver = ScriptedDriver::from_queue(vec![
+        tool_call_resp("c_plan1", "plan", json!({ "markdown": "step 1" })),
+        tool_call_resp("c_plan2", "plan", json!({ "markdown": "step 2" })),
+        text_resp("finished after two steps"),
+    ]);
+    let bootstrap = setup_bootstrap(&tmp, driver.clone(), PermissionMode::Build);
+    assert!(bootstrap.max_agent_turns.is_none());
+
+    let handle = spawn_session(bootstrap).expect("spawn session");
+    let mut rx = handle.subscribe();
+    submit_prompt(&handle, "Two tool steps").await;
+
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    assert_eq!(driver.recorded_requests().len(), 3);
+}
+
+/// `task` children inherit the parent's scope: an allowlist naming only `task` still lets the
+/// parent delegate, and the child cannot run `exec_command` (no approval prompt, no command).
+#[tokio::test]
+async fn tool_scope_task_children_inherit_the_allowlist() {
+    let tmp = TempDir::new().expect("tempdir");
+    let driver = ScriptedDriver::from_queue(vec![
+        tool_call_resp(
+            "c_task",
+            "task",
+            json!({ "prompt": "try to run a command", "role": "fast" }),
+        ),
+        tool_call_resp(
+            "c_exec",
+            "exec_command",
+            json!({ "cmd": "touch SHOULD_NOT_EXIST", "yield_time_ms": 2000 }),
+        ),
+        text_resp("child finished without running it"),
+        text_resp("parent finished"),
+    ]);
+    let mut bootstrap = setup_bootstrap(&tmp, driver.clone(), PermissionMode::Auto);
+    bootstrap.tool_scope = scope_allow(&["task"]);
+    let marker = bootstrap.workspace_root.join("SHOULD_NOT_EXIST");
+
+    let handle = spawn_session(bootstrap).expect("spawn session");
+    let mut rx = handle.subscribe();
+    submit_prompt(&handle, "Delegate a command").await;
+
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    assert!(
+        !marker.exists(),
+        "the child's exec_command must be blocked before the PTY runs"
+    );
+    let requests = driver.recorded_requests();
+    assert!(
+        requests.len() >= 3,
+        "expected parent + child requests, got {}",
+        requests.len()
+    );
+    let child_followup = flat_all_text(&requests[2].1);
+    assert!(
+        child_followup.contains("is not enabled by --allowed-tools")
+            && child_followup.contains("allowed: task"),
+        "child inherits the allowlist: {child_followup}"
+    );
+}
+
+/// `--disallowed-tools task` removes delegation from the parent, without any prompt.
+#[tokio::test]
+async fn tool_scope_disallowlist_removes_task_delegation() {
+    let tmp = TempDir::new().expect("tempdir");
+    let driver = ScriptedDriver::from_queue(vec![
+        tool_call_resp("c_task", "task", json!({ "prompt": "do work" })),
+        text_resp("parent finished without delegating"),
+    ]);
+    let mut bootstrap = setup_bootstrap(&tmp, driver.clone(), PermissionMode::Auto);
+    bootstrap.tool_scope = scope_deny(&["task"]);
+
+    let handle = spawn_session(bootstrap).expect("spawn session");
+    let mut rx = handle.subscribe();
+    submit_prompt(&handle, "Delegate").await;
+
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    let requests = driver.recorded_requests();
+    assert_eq!(requests.len(), 2, "no child session was spawned");
+    let followup = flat_all_text(&requests[1].1);
+    assert!(
+        followup.contains("`task` blocked by --disallowed-tools"),
+        "unexpected tool result: {followup}"
+    );
+}
+
+#[tokio::test]
+async fn tool_json_repair_repairs_single_quoted_arguments_and_notices_once() {
+    let tmp = TempDir::new().expect("tempdir");
+    let driver = ScriptedDriver::from_queue(vec![
+        raw_tool_call_resp("c_repair", "file_read", "{'path': 'note.txt'}"),
+        text_resp("done"),
+    ]);
+    let bootstrap = setup_bootstrap(&tmp, driver.clone(), PermissionMode::Build);
+    std::fs::write(bootstrap.workspace_root.join("note.txt"), "hello repair\n")
+        .expect("write note");
+    let handle = spawn_session(bootstrap).expect("spawn session");
+    let mut rx = handle.subscribe();
+    submit_prompt(&handle, "Read the note").await;
+
+    let mut repair_notices: Vec<Option<String>> = Vec::new();
+    let status = loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("event timeout")
+            .expect("event channel open");
+        match event {
+            SessionEvent::ConfigWarning { summary, details }
+                if summary == "repaired tool-call arguments" =>
+            {
+                repair_notices.push(details);
+            }
+            SessionEvent::TurnCompleted { status, .. } => break status,
+            _ => {}
+        }
+    };
+
+    assert_eq!(status, "completed");
+    assert_eq!(
+        repair_notices.len(),
+        1,
+        "exactly one repair notice: {repair_notices:?}"
+    );
+    assert_eq!(
+        repair_notices[0].as_deref(),
+        Some("file_read, converted single-quoted strings")
+    );
+    let requests = driver.recorded_requests();
+    assert_eq!(requests.len(), 2, "tool executed and the model ran again");
+    assert!(
+        flat_all_text(&requests[1].1).contains("hello repair"),
+        "the repaired call read the file: {}",
+        flat_all_text(&requests[1].1)
+    );
+}
+
+#[tokio::test]
+async fn tool_json_repair_off_skips_repair_and_notice() {
+    let tmp = TempDir::new().expect("tempdir");
+    let driver = ScriptedDriver::from_queue(vec![
+        raw_tool_call_resp("c_repair", "file_read", "{'path': 'note.txt'}"),
+        text_resp("done"),
+    ]);
+    let mut bootstrap = setup_bootstrap(&tmp, driver.clone(), PermissionMode::Build);
+    bootstrap.config.settings.agent.tool_json_repair = false;
+    std::fs::write(bootstrap.workspace_root.join("note.txt"), "hello repair\n")
+        .expect("write note");
+    let handle = spawn_session(bootstrap).expect("spawn session");
+    let mut rx = handle.subscribe();
+    submit_prompt(&handle, "Read the note").await;
+
+    let mut repair_notices = 0_usize;
+    let status = loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("event timeout")
+            .expect("event channel open");
+        match event {
+            SessionEvent::ConfigWarning { summary, .. }
+                if summary == "repaired tool-call arguments" =>
+            {
+                repair_notices += 1;
+            }
+            SessionEvent::TurnCompleted { status, .. } => break status,
+            _ => {}
+        }
+    };
+
+    assert_eq!(status, "completed");
+    assert_eq!(repair_notices, 0, "switch off emits no repair notice");
+    let requests = driver.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    let followup = flat_all_text(&requests[1].1);
+    assert!(
+        !followup.contains("hello repair"),
+        "switch off keeps the empty-object fallback: {followup}"
+    );
+    assert!(
+        followup.contains("path"),
+        "the tool reports its usual missing-argument error: {followup}"
+    );
 }

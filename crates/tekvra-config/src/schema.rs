@@ -123,6 +123,17 @@ pub struct AgentSettings {
     /// merge-back stays explicit). When enabled, `"auto"` resolves to a clean merge or a
     /// conflict report — never to `"discard"`.
     pub allow_task_auto_merge: bool,
+    /// Attempt one bounded mechanical repair of malformed tool-call argument JSON (code
+    /// fence, trailing commas, single-quoted strings, unbalanced closers) and notice the
+    /// repair. Default `true`; off restores the empty-object fallback with no repair.
+    pub tool_json_repair: bool,
+    /// Refuse `file_write`/`file_edit`/`apply_patch` writes to a path whose bytes differ
+    /// from its last recorded read/write stamp. Default `true`; off skips both the check
+    /// and the stamp update.
+    pub stale_read_check: bool,
+    /// On resume of a session whose last turn ended `interrupted`, run one announced
+    /// continuation turn. Default `false`; off loads the transcript without a model call.
+    pub resume_interrupted: bool,
 }
 
 /// Window over which the spend cap accumulates.
@@ -153,6 +164,9 @@ impl Default for AgentSettings {
             spend_limit_usd: None,
             spend_limit_window: SpendWindow::Session,
             allow_task_auto_merge: false,
+            tool_json_repair: true,
+            stale_read_check: true,
+            resume_interrupted: false,
         }
     }
 }

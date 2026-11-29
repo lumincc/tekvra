@@ -167,6 +167,9 @@ fn setup_bootstrap(tmp: &TempDir, driver: Arc<dyn ProviderDriver>) -> SessionBoo
         extra_plugin_tools: Vec::new(),
         allow_subagents: false,
         subagent_depth: 0,
+        max_agent_turns: None,
+        tool_scope: tekvra_tools::ToolScope::default(),
+        read_stamps: None,
     }
 }
 

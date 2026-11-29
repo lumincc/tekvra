@@ -23,8 +23,8 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub use fs_tools::{
-    FileEditSpec, WorkspacePathLocks, extract_file_outline, file_edit, file_glob, file_grep,
-    file_read, file_write, is_sensitive_credential_path, view_image,
+    FileEditSpec, FileStamp, ReadStamps, WorkspacePathLocks, extract_file_outline, file_edit,
+    file_glob, file_grep, file_read, file_write, is_sensitive_credential_path, view_image,
 };
 pub use lsp_client::{LspDiagnostic, LspManager};
 pub use mcp_client::{
@@ -54,7 +54,7 @@ pub use pty::{
 };
 pub use registry::{
     ApprovalCallback, MAX_TODO_ACTIVE_FORM_CHARS, MAX_TODO_CONTENT_CHARS, MAX_TODO_ITEMS,
-    NativeToolRegistry, QuestionCallback, SessionMcpAuthorizer, ToolExecutionContext,
+    NativeToolRegistry, QuestionCallback, SessionMcpAuthorizer, ToolExecutionContext, ToolScope,
     build_tool_definitions_for_model, run_permission_ladder, validate_todo_list,
 };
 pub use web_and_code::{

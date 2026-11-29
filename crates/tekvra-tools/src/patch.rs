@@ -13,7 +13,9 @@ use tekvra_storage::WorkspaceSnapshotStore;
 use tempfile::NamedTempFile;
 
 use crate::ToolsError;
-use crate::fs_tools::WorkspacePathLocks;
+use crate::fs_tools::{
+    ReadStamps, WorkspacePathLocks, check_read_stamp, clear_read_stamp, record_read_stamp,
+};
 use crate::lsp_client::{FileEdits, apply_lsp_edits};
 
 /// Parsed file-level hunk inside an `apply_patch` payload.
@@ -277,6 +279,7 @@ pub async fn apply_patch_to_workspace(
     patch_text: &str,
     locks: &WorkspacePathLocks,
     snapshots: Option<&WorkspaceSnapshotStore>,
+    stamps: Option<&ReadStamps>,
 ) -> Result<ToolOutput, ToolsError> {
     let canonical_ws = fs::canonicalize(workspace_root).map_err(|source| ToolsError::Io {
         path: workspace_root.to_path_buf(),
@@ -312,6 +315,30 @@ pub async fn apply_patch_to_workspace(
 
     let ordered_paths: Vec<PathBuf> = lock_keys.into_iter().collect();
     let _guards = locks.acquire_many(&ordered_paths).await;
+
+    // Stale-read pre-check: every target must still match its recorded stamp before any hunk
+    // is applied. Paths never read this session and new files have no stamp and are allowed.
+    if stamps.is_some() {
+        for hunk in &hunks {
+            match hunk {
+                PatchHunk::Add { path, .. } | PatchHunk::Delete { path } => {
+                    let (abs, rel) = resolve_inside_workspace(&canonical_ws, Path::new(path))?;
+                    check_read_stamp(stamps, &abs, &rel)?;
+                }
+                PatchHunk::Update {
+                    path, move_path, ..
+                } => {
+                    let (abs, rel) = resolve_inside_workspace(&canonical_ws, Path::new(path))?;
+                    check_read_stamp(stamps, &abs, &rel)?;
+                    if let Some(dest) = move_path {
+                        let (dst_abs, dst_rel) =
+                            resolve_inside_workspace(&canonical_ws, Path::new(dest))?;
+                        check_read_stamp(stamps, &dst_abs, &dst_rel)?;
+                    }
+                }
+            }
+        }
+    }
 
     enum StagedOp {
         Write {
@@ -441,13 +468,15 @@ pub async fn apply_patch_to_workspace(
                 new_text,
             } => {
                 atomic_write_str(&dest_abs, &new_text)?;
+                record_read_stamp(stamps, &dest_abs, new_text.as_bytes());
                 if let Some(old_src) = remove_src
                     && old_src.is_file()
                 {
                     fs::remove_file(&old_src).map_err(|source| ToolsError::Io {
-                        path: old_src,
+                        path: old_src.clone(),
                         source,
                     })?;
+                    clear_read_stamp(stamps, &old_src);
                 }
                 let (unified_diff, additions, deletions) =
                     build_unified_diff(&dest_rel, moved_from.as_deref(), &old_text, &new_text);
@@ -468,9 +497,10 @@ pub async fn apply_patch_to_workspace(
                 old_text,
             } => {
                 fs::remove_file(&src_abs).map_err(|source| ToolsError::Io {
-                    path: src_abs,
+                    path: src_abs.clone(),
                     source,
                 })?;
+                clear_read_stamp(stamps, &src_abs);
                 let (unified_diff, additions, deletions) =
                     build_unified_diff(&src_rel, None, &old_text, "");
                 diff_entries.push(FileDiffEntry {

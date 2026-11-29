@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -46,8 +47,79 @@ impl std::fmt::Display for SchemaValidationFailed {
 
 impl std::error::Error for SchemaValidationFailed {}
 
-/// Runs headless execution on `handle` according to `opts`.
+/// Why a headless run stopped, as reported in the trailing `{"type":"result"}` record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopReason {
+    Completed,
+    Interrupted,
+    MaxTurns,
+    SchemaViolation,
+    Error,
+}
+
+impl StopReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Interrupted => "interrupted",
+            Self::MaxTurns => "max_turns",
+            Self::SchemaViolation => "schema_violation",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Maps a [`SessionEvent::TurnCompleted`] status to the run outcome it implies.
+///
+/// `completed` keeps the run going; every other status ends it. `max_turns` is the cap added
+/// by `--max-turns`; an unknown status is treated as an error rather than a success.
+fn classify_turn_status(status: &str, turn_error: Option<String>) -> Option<(StopReason, String)> {
+    match status {
+        "completed" => None,
+        "interrupted" => Some((
+            StopReason::Interrupted,
+            turn_error.unwrap_or_else(|| "turn interrupted".to_string()),
+        )),
+        "max_turns" => Some((
+            StopReason::MaxTurns,
+            turn_error.unwrap_or_else(|| "turn stopped at the --max-turns cap".to_string()),
+        )),
+        "failed" => Some((
+            StopReason::Error,
+            format!(
+                "turn failed: {}",
+                turn_error.unwrap_or_else(|| "unknown error".to_string())
+            ),
+        )),
+        other => Some((
+            StopReason::Error,
+            turn_error.unwrap_or_else(|| format!("turn ended with status `{other}`")),
+        )),
+    }
+}
+
+/// Runs headless execution on `handle` according to `opts`, writing to stdout.
+///
+/// # Errors
+/// [`SchemaValidationFailed`] for a `--output-schema` violation (exit `2`); any other error
+/// (refusal, interruption, cap, failure) for exit `1`. The trailing result record is written
+/// before the error is returned in JSON-emitting modes.
 pub async fn run_headless_exec(handle: SessionHandle, opts: ExecRunOptions) -> Result<()> {
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    run_headless_exec_to(handle, opts, &mut out).await
+}
+
+/// [`run_headless_exec`] with an explicit sink (used by integration tests).
+///
+/// # Errors
+/// See [`run_headless_exec`].
+pub async fn run_headless_exec_to<W: Write>(
+    handle: SessionHandle,
+    opts: ExecRunOptions,
+    out: &mut W,
+) -> Result<()> {
+    let started = Instant::now();
     let schema_bundle = if let Some(schema_path) = &opts.output_schema {
         let raw_schema = std::fs::read_to_string(schema_path).with_context(|| {
             format!("failed reading --output-schema `{}`", schema_path.display())
@@ -72,8 +144,11 @@ pub async fn run_headless_exec(handle: SessionHandle, opts: ExecRunOptions) -> R
         || opts.output_format.eq_ignore_ascii_case("stream-json");
 
     let mut final_assistant_text = String::new();
+    let mut stop_reason = StopReason::Completed;
+    let mut error: Option<String> = None;
+    let mut num_turns: u32 = 0;
 
-    for base_prompt in prompts {
+    'prompts: for base_prompt in prompts {
         let effective_prompt = match &schema_bundle {
             Some((raw_schema, _)) => format!(
                 "{base_prompt}\n\nIMPORTANT: Respond ONLY with raw valid JSON conforming strictly to this JSON Schema:\n{raw_schema}"
@@ -91,10 +166,11 @@ pub async fn run_headless_exec(handle: SessionHandle, opts: ExecRunOptions) -> R
             .await?;
 
         let mut turn_text = String::new();
+        let mut turn_completed = false;
         while let Ok(ev) = rx.recv().await {
             if emit_jsonl && let Ok(line) = serde_json::to_string(&ev) {
-                println!("{line}");
-                let _ = io::stdout().flush();
+                writeln!(out, "{line}")?;
+                out.flush()?;
             }
 
             match ev {
@@ -145,54 +221,125 @@ pub async fn run_headless_exec(handle: SessionHandle, opts: ExecRunOptions) -> R
                         })
                         .await;
                 }
-                SessionEvent::TurnCompleted { status, error, .. } => {
-                    if status == "failed" {
-                        bail!(
-                            "turn failed: {}",
-                            error.unwrap_or_else(|| "unknown error".to_string())
-                        );
+                SessionEvent::TurnRefused { reason, .. } => {
+                    // Spend cap and similar pre-turn refusals emit no `TurnCompleted`;
+                    // stopping here is what keeps the runner from waiting forever.
+                    stop_reason = StopReason::Error;
+                    error = Some(reason);
+                    break 'prompts;
+                }
+                SessionEvent::TurnCompleted {
+                    status,
+                    error: turn_error,
+                    ..
+                } => {
+                    turn_completed = true;
+                    num_turns = num_turns.saturating_add(1);
+                    if let Some((reason, message)) = classify_turn_status(&status, turn_error) {
+                        stop_reason = reason;
+                        error = Some(message);
                     }
                     break;
                 }
                 _ => {}
             }
         }
-        final_assistant_text = turn_text;
-    }
 
-    if let Some((_, validator)) = &schema_bundle {
-        let candidate = strip_markdown_json_fence(final_assistant_text.trim());
-        let parsed: Value = serde_json::from_str(candidate).map_err(|e| {
-            SchemaValidationFailed(format!(
-                "assistant output is not valid JSON ({e}): {candidate}"
-            ))
-        })?;
-        if let Err(err) = validator.validate(&parsed) {
-            return Err(SchemaValidationFailed(format!("{err}")).into());
-        }
-        let pretty = serde_json::to_string_pretty(&parsed)?;
-        write_optional_output_file(opts.output_file.as_deref(), &pretty)?;
-        if !emit_jsonl {
-            println!("{pretty}");
-        }
-    } else {
-        write_optional_output_file(opts.output_file.as_deref(), &final_assistant_text)?;
-        if !emit_jsonl {
-            if opts.output_format.eq_ignore_ascii_case("stream-json") {
-                println!(
-                    "{}",
-                    serde_json::to_string(&json!({
-                        "type": "result",
-                        "text": final_assistant_text,
-                    }))?
-                );
-            } else {
-                println!("{final_assistant_text}");
+        if !turn_completed {
+            if stop_reason == StopReason::Completed {
+                stop_reason = StopReason::Error;
+                error = Some("turn ended without a completion event".to_string());
             }
+            break;
+        }
+        final_assistant_text = turn_text;
+        if stop_reason != StopReason::Completed {
+            break;
         }
     }
 
-    Ok(())
+    // `--output-schema` validation only applies to a completed turn; an earlier stop keeps
+    // its own reason. A violation is reported after the result record is written.
+    if stop_reason == StopReason::Completed {
+        if let Some((_, validator)) = &schema_bundle {
+            let candidate = strip_markdown_json_fence(final_assistant_text.trim());
+            match serde_json::from_str::<Value>(candidate) {
+                Ok(parsed) => {
+                    if let Err(err) = validator.validate(&parsed) {
+                        stop_reason = StopReason::SchemaViolation;
+                        error = Some(format!("{err}"));
+                    } else {
+                        match serde_json::to_string_pretty(&parsed) {
+                            Ok(pretty) => {
+                                if let Err(err) =
+                                    write_optional_output_file(opts.output_file.as_deref(), &pretty)
+                                {
+                                    stop_reason = StopReason::Error;
+                                    error = Some(format!("{err:#}"));
+                                } else {
+                                    final_assistant_text = pretty;
+                                }
+                            }
+                            Err(err) => {
+                                stop_reason = StopReason::Error;
+                                error = Some(format!("{err:#}"));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    stop_reason = StopReason::SchemaViolation;
+                    error = Some(format!(
+                        "assistant output is not valid JSON ({e}): {candidate}"
+                    ));
+                }
+            }
+        } else if let Err(err) =
+            write_optional_output_file(opts.output_file.as_deref(), &final_assistant_text)
+        {
+            stop_reason = StopReason::Error;
+            error = Some(format!("{err:#}"));
+        }
+    }
+
+    if emit_jsonl {
+        let usage = handle.state_snapshot().cumulative_usage;
+        let record = json!({
+            "type": "result",
+            "text": final_assistant_text,
+            "stop_reason": stop_reason.as_str(),
+            "num_turns": num_turns,
+            "duration_ms": started.elapsed().as_millis() as u64,
+            "total_cost_usd": usage.cost_usd,
+            "usage": {
+                "input_tokens": usage.input_tokens,
+                "cached_input_tokens": usage.cached_input_tokens,
+                "output_tokens": usage.output_tokens,
+                "reasoning_tokens": usage.reasoning_tokens,
+                "cost_usd": usage.cost_usd,
+            },
+            "error": error,
+        });
+        writeln!(out, "{}", serde_json::to_string(&record)?)?;
+        out.flush()?;
+    } else if matches!(
+        stop_reason,
+        StopReason::Completed | StopReason::Interrupted | StopReason::MaxTurns
+    ) {
+        writeln!(out, "{final_assistant_text}")?;
+    }
+
+    match stop_reason {
+        StopReason::Completed => Ok(()),
+        StopReason::SchemaViolation => Err(SchemaValidationFailed(
+            error.unwrap_or_else(|| "output failed JSON Schema validation".to_string()),
+        )
+        .into()),
+        StopReason::Interrupted | StopReason::MaxTurns | StopReason::Error => Err(anyhow::anyhow!(
+            "{}",
+            error.unwrap_or_else(|| stop_reason.as_str().to_string())
+        )),
+    }
 }
 
 fn write_optional_output_file(path: Option<&std::path::Path>, content: &str) -> Result<()> {

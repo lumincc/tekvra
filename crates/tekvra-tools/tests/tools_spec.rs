@@ -16,7 +16,7 @@ use tekvra_storage::{StateIndex, WorkspaceSnapshotStore};
 use tekvra_tools::{
     MEMORY_ENTRY_LIMIT, MEMORY_FILE_LIMIT, McpGateway, McpToolDescriptor, MemoryStore,
     MontyCodeSandbox, NativeToolRegistry, PermissionDecision, PermissionEvaluator,
-    PtySessionManager, SafeWebFetcher, ShellSyntax, ToolAction, ToolExecutionContext,
+    PtySessionManager, ReadStamps, SafeWebFetcher, ShellSyntax, ToolAction, ToolExecutionContext,
     WorkspacePathLocks, active_shell_syntax, build_tool_definitions_for_model,
     decompose_bash_command, decompose_powershell_command, decompose_shell_command_for, memory_slug,
     run_permission_ladder, validate_todo_list,
@@ -59,6 +59,8 @@ fn make_ctx(
         memory_store: None,
         plan_markdown: Arc::new(Mutex::new(String::new())),
         todos: Arc::new(Mutex::new(Vec::new())),
+        tool_scope: tekvra_tools::ToolScope::default(),
+        read_stamps: ReadStamps::default(),
     }
 }
 
@@ -2471,6 +2473,8 @@ struct MockOptions {
     /// Issue an `Mcp-Session-Id` header on `initialize` answers so the client captures a
     /// session and releases it with a `DELETE` on drop.
     issue_session_id: bool,
+    /// Answer `method` with this HTTP status and raw body (no SSE framing, no `respond` call).
+    status_override: Option<(&'static str, u16, String)>,
 }
 
 /// Serves streamable-HTTP JSON-RPC on a loopback port and logs every request. `respond` returns
@@ -2595,7 +2599,26 @@ async fn spawn_mcp_mock_with(
                     .iter()
                     .map(|n| format!("data: {n}\r\n\r\n"))
                     .collect::<String>();
-                let http = if let Some(method) = &options.json_array_body_for
+                let http = if let Some((_, status, body)) = options
+                    .status_override
+                    .as_ref()
+                    .filter(|(method, _, _)| req.method == *method)
+                {
+                    let reason = match status {
+                        400 => "Bad Request",
+                        403 => "Forbidden",
+                        404 => "Not Found",
+                        405 => "Method Not Allowed",
+                        415 => "Unsupported Media Type",
+                        422 => "Unprocessable Entity",
+                        500 => "Internal Server Error",
+                        _ => "Status",
+                    };
+                    format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if let Some(method) = &options.json_array_body_for
                     && req.method == *method
                     && sse.is_some()
                 {
@@ -2896,11 +2919,17 @@ async fn mcp_catalog_discovery_is_sorted_paginated_refreshed_and_capability_gate
     };
     assert_eq!(
         methods("/plain"),
-        ["initialize", "notifications/initialized", "tools/list"]
+        [
+            "server/discover",
+            "initialize",
+            "notifications/initialized",
+            "tools/list"
+        ]
     );
     assert_eq!(
         methods("/zeta"),
         [
+            "server/discover",
             "initialize",
             "notifications/initialized",
             "tools/list",
@@ -3737,6 +3766,29 @@ struct OAuthScript {
     /// The path-aware RFC 8414 document is missing (404); the path-aware OIDC document
     /// answers instead.
     rfc8414_path_404: bool,
+    /// `authorization_response_iss_parameter_supported` in the metadata (`None` = absent).
+    iss_parameter_supported: Option<bool>,
+    /// `iss` appended to the authorization callback redirect.
+    callback_iss: Option<String>,
+    /// `iss` added to the token response.
+    token_iss: Option<String>,
+    /// Serve a Client ID Metadata Document at `GET /cimd/tekvra.json`.
+    cimd: Option<CimdDoc>,
+}
+
+/// Client ID Metadata Document served by the mock stack.
+#[derive(Clone, Default)]
+struct CimdDoc {
+    /// Override the `client_id` field (default: the document URL).
+    client_id: Option<String>,
+    /// Override `redirect_uris` (default: one `http://127.0.0.1:<redirect_port>/auth/callback`).
+    redirect_uris: Option<Vec<String>>,
+    /// Port of the default redirect URI.
+    redirect_port: Option<u16>,
+    /// Explicit `token_endpoint_auth_method` (absent by default).
+    token_endpoint_auth_method: Option<String>,
+    /// Omit `client_name`.
+    omit_client_name: bool,
 }
 
 /// Behaviour of the mock `/as/authorize` endpoint.
@@ -3760,8 +3812,13 @@ struct OAuthStackState {
     /// JSON-RPC method (or `(response)` for a server→client reply) and `Authorization` header
     /// of every MCP endpoint request.
     mcp_calls: Vec<(String, Option<String>)>,
-    /// `params` of every `initialize` request (the unauthenticated probe included).
+    /// `params` of every `initialize` request (the authenticated handshake).
     initialize_params: Vec<Value>,
+    /// `params` and headers of every `server/discover` request (the unauthenticated probe).
+    probe_params: Vec<Value>,
+    probe_headers: Vec<BTreeMap<String, String>>,
+    /// Headers of every `GET /cimd/tekvra.json` request.
+    cimd_headers: Vec<BTreeMap<String, String>>,
     /// Bodies of `/as/register` requests.
     registrations: Vec<Value>,
     /// Parsed form bodies of `/as/token` requests.
@@ -3801,6 +3858,18 @@ impl OAuthStack {
 
     fn initialize_params(&self) -> Vec<Value> {
         self.state.lock().expect("lock").initialize_params.clone()
+    }
+
+    fn probe_params(&self) -> Vec<Value> {
+        self.state.lock().expect("lock").probe_params.clone()
+    }
+
+    fn probe_headers(&self) -> Vec<BTreeMap<String, String>> {
+        self.state.lock().expect("lock").probe_headers.clone()
+    }
+
+    fn cimd_headers(&self) -> Vec<BTreeMap<String, String>> {
+        self.state.lock().expect("lock").cimd_headers.clone()
     }
 
     fn registrations(&self) -> Vec<Value> {
@@ -3905,6 +3974,11 @@ fn oauth_mcp_response(
     if label == "initialize" {
         st.initialize_params
             .push(msg.get("params").cloned().unwrap_or(Value::Null));
+    }
+    if label == "server/discover" {
+        st.probe_params
+            .push(msg.get("params").cloned().unwrap_or(Value::Null));
+        st.probe_headers.push(headers.clone());
     }
 
     let valid = script.anonymous
@@ -4053,6 +4127,10 @@ async fn spawn_mcp_oauth_stack(script: OAuthScript) -> OAuthStack {
                         if !script.no_registration {
                             doc["registration_endpoint"] = json!(format!("{issuer}/register"));
                         }
+                        if let Some(supported) = script.iss_parameter_supported {
+                            doc["authorization_response_iss_parameter_supported"] =
+                                json!(supported);
+                        }
                         doc
                     };
                     match (method.as_str(), path) {
@@ -4115,6 +4193,38 @@ async fn spawn_mcp_oauth_stack(script: OAuthScript) -> OAuthStack {
                                 http_response(200, "OK", "application/json", &[], &doc.to_string())
                             }
                         }
+                        ("GET", "/cimd/tekvra.json") => {
+                            st.cimd_headers.push(headers.clone());
+                            if let Some(doc_cfg) = script.cimd.clone() {
+                                let redirect_uris = doc_cfg.redirect_uris.unwrap_or_else(|| {
+                                    vec![format!(
+                                        "http://127.0.0.1:{}/auth/callback",
+                                        doc_cfg.redirect_port.unwrap_or(0)
+                                    )]
+                                });
+                                let mut doc = json!({
+                                    "client_id": doc_cfg
+                                        .client_id
+                                        .unwrap_or_else(|| format!("{base}/cimd/tekvra.json")),
+                                    "redirect_uris": redirect_uris,
+                                });
+                                if !doc_cfg.omit_client_name {
+                                    doc["client_name"] = json!("tekvra-cli-test");
+                                }
+                                if let Some(method) = doc_cfg.token_endpoint_auth_method {
+                                    doc["token_endpoint_auth_method"] = json!(method);
+                                }
+                                http_response(200, "OK", "application/json", &[], &doc.to_string())
+                            } else {
+                                http_response(
+                                    404,
+                                    "Not Found",
+                                    "application/json",
+                                    &[],
+                                    "{\"error\":\"not_found\"}",
+                                )
+                            }
+                        }
                         ("POST", "/as/register") => {
                             st.registrations
                                 .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
@@ -4131,12 +4241,23 @@ async fn spawn_mcp_oauth_stack(script: OAuthScript) -> OAuthStack {
                             st.last_challenge = query.get("code_challenge").cloned();
                             let redirect = query.get("redirect_uri").cloned().unwrap_or_default();
                             let state = query.get("state").cloned().unwrap_or_default();
+                            let iss_suffix = script
+                                .callback_iss
+                                .as_ref()
+                                .map(|iss| {
+                                    format!(
+                                        "&iss={}",
+                                        url::form_urlencoded::byte_serialize(iss.as_bytes())
+                                            .collect::<String>()
+                                    )
+                                })
+                                .unwrap_or_default();
                             match script.authorize {
                             Authorize::RedirectWithCode => http_response(
                                 302,
                                 "Found",
                                 "text/plain",
-                                &[("Location", format!("{redirect}?code=code-1&state={state}").as_str())],
+                                &[("Location", format!("{redirect}?code=code-1&state={state}{iss_suffix}").as_str())],
                                 "",
                             ),
                             Authorize::WrongState => http_response(
@@ -4199,13 +4320,16 @@ async fn spawn_mcp_oauth_stack(script: OAuthScript) -> OAuthStack {
                                     .and_then(|q| q.get("scope"))
                                     .cloned()
                                     .unwrap_or_else(|| "mcp:read mcp:write".to_string());
-                                let doc = json!({
+                                let mut doc = json!({
                                     "access_token": format!("access-{n}"),
                                     "token_type": "Bearer",
                                     "expires_in": 3600,
                                     "refresh_token": format!("refresh-{n}"),
                                     "scope": scope,
                                 });
+                                if let Some(iss) = script.token_iss.as_ref() {
+                                    doc["iss"] = json!(iss);
+                                }
                                 http_response(200, "OK", "application/json", &[], &doc.to_string())
                             }
                         }
@@ -4294,6 +4418,264 @@ async fn login_stack(
     result
 }
 
+/// A loopback port that is free right now (a Client ID Metadata Document pins it).
+async fn free_loopback_port() -> u16 {
+    let probe = TcpListener::bind("127.0.0.1:0").await.expect("probe bind");
+    let port = probe.local_addr().expect("probe addr").port();
+    drop(probe);
+    port
+}
+
+/// RFC 9207: the authorization response `iss` is checked before the code is redeemed (a server
+/// advertising `authorization_response_iss_parameter_supported` must return it, a present value
+/// must always match), and a token-response `iss` must match too.
+#[tokio::test]
+async fn mcp_oauth_validates_authorization_response_and_token_issuer() {
+    let login_timeout = Duration::from_secs(20);
+    for (supported, callback_iss) in [
+        (Some(true), None),
+        (Some(true), Some("https://evil.example.com/as")),
+        (Some(false), Some("https://evil.example.com/as")),
+        (None, Some("https://evil.example.com/as")),
+    ] {
+        let stack = spawn_mcp_oauth_stack(OAuthScript {
+            iss_parameter_supported: supported,
+            callback_iss: callback_iss.map(str::to_string),
+            ..OAuthScript::default()
+        })
+        .await;
+        let store = McpOAuthStore::in_memory();
+        let err = login_stack(&cfg_for(&stack), &store, login_timeout, &[])
+            .await
+            .expect_err("an unacceptable `iss` refuses the login");
+        assert!(matches!(err, McpOAuthError::Authorization { .. }), "{err}");
+        assert!(err.to_string().contains("authorization"), "{err}");
+        assert!(err.to_string().contains("`iss`"), "{err}");
+        // Nothing was redeemed and nothing was stored.
+        assert_eq!(stack.count("/as/token"), 0, "no token request: {err}");
+        assert!(store.names().is_empty());
+    }
+
+    // Flag absent and no `iss`: the historical flow logs in unchanged.
+    let stack = spawn_mcp_oauth_stack(OAuthScript::default()).await;
+    let store = McpOAuthStore::in_memory();
+    login_stack(&cfg_for(&stack), &store, login_timeout, &[])
+        .await
+        .expect("login without `iss`");
+    assert_eq!(store.names(), vec!["docs".to_string()]);
+
+    // Flag true with the matching `iss`: accepted.
+    let matching = spawn_mcp_oauth_stack(OAuthScript {
+        iss_parameter_supported: Some(true),
+        callback_iss: None,
+        ..OAuthScript::default()
+    })
+    .await;
+    let issuer = format!("{}/as", matching.base);
+    matching.script.lock().expect("lock").callback_iss = Some(issuer);
+    let store = McpOAuthStore::in_memory();
+    login_stack(&cfg_for(&matching), &store, login_timeout, &[])
+        .await
+        .expect("matching `iss` login");
+    assert_eq!(store.names(), vec!["docs".to_string()]);
+
+    // A token response `iss` naming another issuer is a `TokenExchange` failure.
+    let token_mismatch = spawn_mcp_oauth_stack(OAuthScript {
+        token_iss: Some("https://evil.example.com/as".to_string()),
+        ..OAuthScript::default()
+    })
+    .await;
+    let store = McpOAuthStore::in_memory();
+    let err = login_stack(&cfg_for(&token_mismatch), &store, login_timeout, &[])
+        .await
+        .expect_err("a token `iss` mismatch is refused");
+    assert!(matches!(err, McpOAuthError::TokenExchange { .. }), "{err}");
+    assert!(err.to_string().contains("`iss`"), "{err}");
+    assert_eq!(token_mismatch.count("/as/token"), 1);
+    assert!(store.names().is_empty());
+}
+
+/// A URL-form `oauth.client_id` is a Client ID Metadata Document: configuration-time rules,
+/// resolution at login (10 s / 16 KiB caps, exact `client_id`, public client), the pinned
+/// loopback redirect port, `client_id_metadata_document_supported`, no registration, and no
+/// caching between logins.
+#[tokio::test]
+async fn mcp_oauth_url_client_id_is_a_client_id_metadata_document() {
+    let login_timeout = Duration::from_secs(20);
+
+    // Configuration-time refusals happen before any network request.
+    let config = |client_id: &str, secret: Option<&str>| McpServerConfig {
+        url: Some("https://mcp.example.com/mcp".to_string()),
+        enabled: true,
+        oauth: Some(McpOAuthConfig {
+            client_id: Some(client_id.to_string()),
+            client_secret_env_var: secret.map(str::to_string),
+        }),
+        ..McpServerConfig::default()
+    };
+    for (cfg, needle) in [
+        (config("http://example.com/client.json", None), "https"),
+        (config("https://example.com/", None), "non-root path"),
+        (
+            config("https://example.com/client.json", Some("CLIENT_SECRET")),
+            "client_secret_env_var",
+        ),
+    ] {
+        let err = login(
+            "docs",
+            &cfg,
+            &McpOAuthStore::in_memory(),
+            LoginOptions::default(),
+        )
+        .await
+        .expect_err("invalid URL-form client id");
+        assert!(matches!(err, McpOAuthError::ClientIdConfig { .. }), "{err}");
+        assert!(err.to_string().contains(needle), "{err}");
+        if needle == "client_secret_env_var" {
+            assert!(err.to_string().contains("client_id"), "{err}");
+        }
+    }
+
+    // A document without a loopback pinned redirect URI is refused.
+    let stack = spawn_mcp_oauth_stack(OAuthScript {
+        cimd: Some(CimdDoc {
+            redirect_uris: Some(vec!["https://app.example.com/callback".to_string()]),
+            ..CimdDoc::default()
+        }),
+        ..OAuthScript::default()
+    })
+    .await;
+    let url = format!("{}/cimd/tekvra.json", stack.base);
+    let cfg = McpServerConfig {
+        url: Some(stack.mcp_url.clone()),
+        enabled: true,
+        oauth: Some(McpOAuthConfig {
+            client_id: Some(url.clone()),
+            client_secret_env_var: None,
+        }),
+        ..McpServerConfig::default()
+    };
+    let err = login_stack(&cfg, &McpOAuthStore::in_memory(), login_timeout, &[])
+        .await
+        .expect_err("no loopback redirect URI");
+    assert!(matches!(err, McpOAuthError::ClientIdConfig { .. }), "{err}");
+    assert!(err.to_string().contains("redirect_uris"), "{err}");
+    assert_eq!(stack.count("/as/authorize"), 0);
+
+    // A document naming another client id is refused.
+    let wrong_client = spawn_mcp_oauth_stack(OAuthScript {
+        cimd: Some(CimdDoc {
+            client_id: Some("https://elsewhere.example.com/client.json".to_string()),
+            redirect_port: Some(free_loopback_port().await),
+            ..CimdDoc::default()
+        }),
+        ..OAuthScript::default()
+    })
+    .await;
+    let cfg = McpServerConfig {
+        url: Some(wrong_client.mcp_url.clone()),
+        enabled: true,
+        oauth: Some(McpOAuthConfig {
+            client_id: Some(format!("{}/cimd/tekvra.json", wrong_client.base)),
+            client_secret_env_var: None,
+        }),
+        ..McpServerConfig::default()
+    };
+    let err = login_stack(&cfg, &McpOAuthStore::in_memory(), login_timeout, &[])
+        .await
+        .expect_err("client_id must equal the document URL");
+    assert!(matches!(err, McpOAuthError::ClientIdConfig { .. }), "{err}");
+    assert!(err.to_string().contains("client_id"), "{err}");
+
+    // The happy path: pinned port, no registration, the document URL as `client_id`.
+    let port = free_loopback_port().await;
+    let stack = spawn_mcp_oauth_stack(OAuthScript {
+        cimd: Some(CimdDoc {
+            redirect_port: Some(port),
+            ..CimdDoc::default()
+        }),
+        ..OAuthScript::default()
+    })
+    .await;
+    let document_url = format!("{}/cimd/tekvra.json", stack.base);
+    let cfg = McpServerConfig {
+        url: Some(stack.mcp_url.clone()),
+        enabled: true,
+        oauth: Some(McpOAuthConfig {
+            client_id: Some(document_url.clone()),
+            client_secret_env_var: None,
+        }),
+        ..McpServerConfig::default()
+    };
+    let store = McpOAuthStore::in_memory();
+    let entry = login_stack(&cfg, &store, login_timeout, &[])
+        .await
+        .expect("CIMD login");
+    assert_eq!(entry.client.client_id, document_url);
+    assert!(entry.client.client_secret.is_none());
+    assert_eq!(entry.authorization_server, format!("{}/as", stack.base));
+    assert!(stack.registrations().is_empty(), "no registration request");
+    let cimd_headers = stack.cimd_headers();
+    assert_eq!(cimd_headers.len(), 1, "exactly one document fetch");
+    assert_eq!(
+        cimd_headers[0].get("accept").map(String::as_str),
+        Some("application/json"),
+        "{:?}",
+        cimd_headers[0]
+    );
+    let redirect_uri = format!("http://127.0.0.1:{port}/auth/callback");
+    let authorize = stack.authorize_queries().pop().expect("authorize");
+    assert_eq!(authorize["client_id"], document_url);
+    assert_eq!(authorize["redirect_uri"], redirect_uri);
+    assert_eq!(
+        authorize["client_id_metadata_document_supported"], "true",
+        "the authorize URL advertises Client ID Metadata Document support"
+    );
+    let token = stack.token_requests().pop().expect("token request");
+    assert_eq!(token["client_id"], document_url);
+    assert_eq!(token["redirect_uri"], redirect_uri);
+    assert!(!token.contains_key("client_secret"), "{token:?}");
+
+    // A second login fetches the document again (never cached) and still registers nothing.
+    login_stack(&cfg, &store, login_timeout, &[])
+        .await
+        .expect("second CIMD login");
+    assert_eq!(stack.cimd_headers().len(), 2, "the document is not cached");
+    assert!(stack.registrations().is_empty());
+}
+
+/// Stored credentials are bound to their issuer: a login whose server moved to another
+/// authorization server refuses with the logout + login remedy.
+#[tokio::test]
+async fn mcp_oauth_login_refuses_credentials_from_another_issuer() {
+    let login_timeout = Duration::from_secs(20);
+    let first = spawn_mcp_oauth_stack(OAuthScript::default()).await;
+    let store = McpOAuthStore::in_memory();
+    let entry = login_stack(&cfg_for(&first), &store, login_timeout, &[])
+        .await
+        .expect("initial login");
+    let moved = spawn_mcp_oauth_stack(OAuthScript::default()).await;
+    let err = login_stack(&cfg_for(&moved), &store, login_timeout, &[])
+        .await
+        .expect_err("a different issuer must refuse");
+    assert!(matches!(err, McpOAuthError::IssuerChanged { .. }), "{err}");
+    let message = err.to_string();
+    assert!(
+        message.contains(&format!(
+            "stored credentials for `docs` were issued by `{}`, but the server now directs to `{}/as`",
+            entry.authorization_server, moved.base
+        )),
+        "{message}"
+    );
+    assert!(message.contains("tekvra mcp logout docs"), "{message}");
+    assert!(message.contains("tekvra mcp login docs"), "{message}");
+    assert_eq!(moved.count("/as/authorize"), 0, "no browser authorization");
+    assert!(
+        store.get("docs").as_ref() == Some(&entry),
+        "the stored entry is untouched"
+    );
+}
+
 /// Discovery follows the challenge's `resource_metadata`, else the path-aware well-known URL
 /// before the root one; authorization-server metadata is tried RFC 8414 path-aware first; each
 /// refusal names its step without ever reaching `/as/authorize`.
@@ -4328,12 +4710,38 @@ async fn mcp_oauth_discovery_follows_challenge_then_well_known_fallback_and_refu
         "the unauthenticated probe comes first: {log:?}"
     );
     assert_eq!(stack.mcp_calls()[0].1, None, "the probe carries no token");
-    // D9: the unauthenticated probe offers the latest protocol version.
+    // The unauthenticated probe is the modern `server/discover` request (D12): modern `_meta`
+    // plus `MCP-Protocol-Version` / `Mcp-Method`, and no session id.
+    let probe = &stack.probe_params()[0];
     assert_eq!(
-        stack.initialize_params()[0]["protocolVersion"],
-        "2025-11-25",
-        "{:?}",
-        stack.initialize_params()[0]
+        probe["_meta"]["io.modelcontextprotocol/protocolVersion"], "2026-07-28",
+        "{probe}"
+    );
+    assert_eq!(
+        probe["_meta"]["io.modelcontextprotocol/clientInfo"]["name"], "tekvra",
+        "{probe}"
+    );
+    assert_eq!(
+        probe["_meta"]["io.modelcontextprotocol/clientCapabilities"],
+        json!({}),
+        "{probe}"
+    );
+    let probe_headers = &stack.probe_headers()[0];
+    assert_eq!(
+        probe_headers
+            .get("mcp-protocol-version")
+            .map(String::as_str),
+        Some("2026-07-28"),
+        "{probe_headers:?}"
+    );
+    assert_eq!(
+        probe_headers.get("mcp-method").map(String::as_str),
+        Some("server/discover"),
+        "{probe_headers:?}"
+    );
+    assert!(
+        !probe_headers.contains_key("mcp-session-id"),
+        "{probe_headers:?}"
     );
     assert_eq!(
         log.iter()
@@ -4525,6 +4933,10 @@ async fn mcp_oauth_login_registers_reuses_registration_prefers_configured_client
     );
     assert_eq!(registration["response_types"], json!(["code"]));
     assert_eq!(registration["token_endpoint_auth_method"], "none");
+    assert_eq!(
+        registration["application_type"], "native",
+        "a loopback redirect makes tekvra a native application (D11)"
+    );
     let authorize = stack.authorize_queries().pop().expect("authorize");
     assert_eq!(authorize["resource"], stack.mcp_url);
     assert_eq!(authorize["client_id"], "dyn-client");
@@ -4852,12 +5264,17 @@ async fn mcp_oauth_transport_sends_refreshes_retries_and_reports_auth_status() {
         vec![("docs".to_string(), McpAuthStatus::OAuth)]
     );
 
-    // initialize, notifications/initialized, tools/list: all carry the stored token.
-    // (The first entry is `login`'s unauthenticated probe.)
+    // server/discover, initialize, notifications/initialized, tools/list: all carry the
+    // stored token. (The first entry is `login`'s unauthenticated probe.)
     let calls = &stack.mcp_calls()[1..];
     assert_eq!(
         calls.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(),
-        ["initialize", "notifications/initialized", "tools/list"],
+        [
+            "server/discover",
+            "initialize",
+            "notifications/initialized",
+            "tools/list"
+        ],
         "{calls:?}"
     );
     assert!(
@@ -5331,13 +5748,18 @@ async fn mcp_oauth_in_session_login_reconnects_live_and_logout_disconnects() {
         .expect("stored access token");
     let bearer = format!("Bearer {token}");
     let calls = stack.mcp_calls();
-    let handshake = &calls[calls.len() - 3..];
+    let handshake = &calls[calls.len() - 4..];
     assert_eq!(
         handshake
             .iter()
             .map(|(m, _)| m.as_str())
             .collect::<Vec<_>>(),
-        ["initialize", "notifications/initialized", "tools/list"],
+        [
+            "server/discover",
+            "initialize",
+            "notifications/initialized",
+            "tools/list"
+        ],
         "{handshake:?}"
     );
     assert!(
@@ -5730,7 +6152,11 @@ async fn mcp_negotiation_unsupported_versions_warn_skip_and_leave_siblings_conne
             "case {label}: initialize must not carry the header"
         );
         let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
-        assert_eq!(methods, ["initialize"], "case {label}: {methods:?}");
+        assert_eq!(
+            methods,
+            ["server/discover", "initialize"],
+            "case {label}: {methods:?}"
+        );
     }
 }
 
@@ -7593,5 +8019,1410 @@ async fn skill_tool_batch_subcall_is_rejected_by_allowlist() {
     assert!(
         message.contains("`skill` must run standalone"),
         "allowlist error must name the rejected tool: {message}"
+    );
+}
+
+/// Answers a 2025-era server: `initialize`, `notifications/initialized`, `tools/list`, and an
+/// unrelated `{}` result for anything else (including the `server/discover` probe).
+fn legacy_mock_reply(req: &MockRequest) -> Option<String> {
+    let result = match req.method.as_str() {
+        "initialize" => json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "legacy-mock", "version": "1" }
+        }),
+        "tools/list" => json!({ "tools": [
+            { "name": "echo", "description": "d", "inputSchema": { "type": "object" } }
+        ]}),
+        "tools/call" => json!({ "content": [ { "type": "text", "text": "legacy" } ] }),
+        _ => json!({}),
+    };
+    Some(sse_frame(
+        json!({ "jsonrpc": "2.0", "id": req.id, "result": result }),
+    ))
+}
+
+/// Reads one JSON-lines request log written by `mock_mcp_stdio_2026.py`.
+fn read_jsonl(path: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// A `[mcp_servers.<name>]` entry running the 2026-07-28 stdio mock in `mode`.
+fn stdio_2026_config(log_path: &std::path::Path, mode: &str) -> tekvra_config::McpServerConfig {
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mock_mcp_stdio_2026.py");
+    tekvra_config::McpServerConfig {
+        command: Some("python3".to_string()),
+        args: vec![
+            script.display().to_string(),
+            mode.to_string(),
+            log_path.display().to_string(),
+        ],
+        enabled: true,
+        ..tekvra_config::McpServerConfig::default()
+    }
+}
+
+/// `server/discover` result of a 2026-07-28-only server advertising every catalog.
+fn modern_discover_result() -> Value {
+    json!({
+        "supportedVersions": ["2026-07-28"],
+        "capabilities": { "tools": {}, "resources": {}, "prompts": {} },
+        "serverInfo": { "name": "modern-mcp", "version": "7" }
+    })
+}
+
+/// 2026-07-28 HTTP: one `server/discover` probe, no `initialize`, `_meta` on every request,
+/// `Mcp-Method` / `Mcp-Name` headers (with the Base64 sentinel for header-unsafe names), and no
+/// session affinity at all.
+#[tokio::test]
+async fn mcp_2026_era_http_probe_meta_headers_and_no_session() {
+    use base64::Engine as _;
+    use indexmap::IndexMap;
+    use tekvra_config::McpServerConfig;
+    use tekvra_tools::ConfiguredMcpGateway;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+
+    let (addr, log) = spawn_mcp_mock(move |req| {
+        let result = match req.method.as_str() {
+            "server/discover" => modern_discover_result(),
+            "tools/list" => json!({ "tools": [
+                { "name": "echo", "description": "d", "inputSchema": { "type": "object" } },
+                { "name": "bad\nname", "description": "d", "inputSchema": { "type": "object" } }
+            ]}),
+            "resources/list" => json!({ "resources": [ { "uri": "file:///a.txt", "name": "a" } ] }),
+            "resources/templates/list" => json!({ "resourceTemplates": [] }),
+            "prompts/list" => json!({ "prompts": [ { "name": "p" } ] }),
+            "tools/call" => json!({ "content": [ { "type": "text", "text": "ok" } ] }),
+            "resources/read" => json!({ "contents": [ { "uri": "file:///a.txt", "text": "a" } ] }),
+            "prompts/get" => json!({ "messages": [] }),
+            _ => json!({}),
+        };
+        Some(sse_frame(
+            json!({ "jsonrpc": "2.0", "id": req.id, "result": result }),
+        ))
+    })
+    .await;
+
+    let mut servers = IndexMap::new();
+    servers.insert(
+        "modern".to_string(),
+        McpServerConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            enabled: true,
+            ..McpServerConfig::default()
+        },
+    );
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
+    assert_eq!(report.connected_servers, ["modern"]);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let infos = gw.server_infos();
+    assert_eq!(infos[0].protocol_version, "2026-07-28");
+    assert_eq!(infos[0].server_name, "modern-mcp");
+
+    let snapshot = || log.lock().expect("lock").clone();
+    let requests = snapshot();
+    let methods: Vec<&str> = requests.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(
+        methods,
+        [
+            "server/discover",
+            "tools/list",
+            "resources/list",
+            "resources/templates/list",
+            "prompts/list"
+        ],
+        "{methods:?}"
+    );
+
+    // The probe carries the modern shape and declares no capabilities (hooks attach later).
+    let discover = &requests[0];
+    assert_eq!(discover.header("mcp-protocol-version"), Some("2026-07-28"));
+    assert_eq!(discover.header("mcp-method"), Some("server/discover"));
+    assert!(discover.header("mcp-name").is_none());
+    assert!(discover.header("mcp-session-id").is_none());
+    let meta = &discover.params["_meta"];
+    assert_eq!(
+        meta["io.modelcontextprotocol/protocolVersion"],
+        "2026-07-28"
+    );
+    assert_eq!(meta["io.modelcontextprotocol/clientInfo"]["name"], "tekvra");
+    assert_eq!(
+        meta["io.modelcontextprotocol/clientCapabilities"],
+        json!({})
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.header("mcp-session-id").is_none()),
+        "the 2026-07-28 era never sends Mcp-Session-Id"
+    );
+    let list = requests
+        .iter()
+        .find(|r| r.method == "tools/list")
+        .expect("tools/list");
+    assert_eq!(
+        list.params["_meta"]["io.modelcontextprotocol/clientCapabilities"],
+        json!({}),
+        "no hook attached yet"
+    );
+    assert!(list.header("mcp-name").is_none());
+
+    // Attaching a question host changes the next request's `clientCapabilities`, no reconnect.
+    gw.set_server_hooks(Arc::new(tekvra_tools::McpServerHooks {
+        sampling: Some(Arc::new(FixedSampler) as Arc<dyn tekvra_tools::McpSamplingHook>),
+        elicitation: Some(Arc::new(RecordingElicitHook {
+            outcome: Ok(json!({ "action": "accept" })),
+        }) as Arc<dyn tekvra_tools::McpElicitationHook>),
+        progress: None,
+    }));
+    let before = snapshot().len();
+    gw.refresh_server_catalog("modern").await.expect("refresh");
+    let refreshed = snapshot();
+    let list = refreshed[before..]
+        .iter()
+        .find(|r| r.method == "tools/list")
+        .expect("refreshed tools/list");
+    assert_eq!(
+        list.params["_meta"]["io.modelcontextprotocol/clientCapabilities"],
+        json!({ "elicitation": { "form": {} } }),
+        "sampling stays out while the per-server gate is off"
+    );
+
+    // `Mcp-Name` for the three methods whose params identify a target; `progressToken` survives.
+    gw.call_tool("modern", "echo", json!({ "text": "x" }))
+        .await
+        .expect("call");
+    gw.read_resource("modern", "file:///a.txt")
+        .await
+        .expect("read");
+    gw.get_prompt("modern", "p", json!({}))
+        .await
+        .expect("prompt");
+    gw.call_tool("modern", "bad\nname", json!({}))
+        .await
+        .expect("unsafe name call");
+    let requests = snapshot();
+    let call = requests
+        .iter()
+        .find(|r| r.method == "tools/call")
+        .expect("tools/call");
+    assert_eq!(call.header("mcp-method"), Some("tools/call"));
+    assert_eq!(call.header("mcp-name"), Some("echo"));
+    let meta = &call.params["_meta"];
+    assert!(meta["progressToken"].is_u64(), "{meta}");
+    assert_eq!(
+        meta["io.modelcontextprotocol/protocolVersion"],
+        "2026-07-28"
+    );
+    assert_eq!(
+        meta["io.modelcontextprotocol/clientCapabilities"],
+        json!({ "elicitation": { "form": {} } })
+    );
+    let read = requests
+        .iter()
+        .find(|r| r.method == "resources/read")
+        .expect("resources/read");
+    assert_eq!(read.header("mcp-name"), Some("file:///a.txt"));
+    let prompt = requests
+        .iter()
+        .find(|r| r.method == "prompts/get")
+        .expect("prompts/get");
+    assert_eq!(prompt.header("mcp-name"), Some("p"));
+    let unsafe_call = requests
+        .iter()
+        .rev()
+        .find(|r| r.method == "tools/call")
+        .expect("second tools/call");
+    let sentinel = format!(
+        "=?base64?{}?=",
+        base64::engine::general_purpose::STANDARD.encode("bad\nname")
+    );
+    assert_eq!(unsafe_call.header("mcp-name"), Some(sentinel.as_str()));
+
+    // No DELETE on drop in the 2026-07-28 era.
+    drop(gw);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let after = snapshot();
+    assert!(
+        after.iter().all(|r| r.http_method != "DELETE"),
+        "no session to release: {after:?}"
+    );
+}
+
+/// `clientCapabilities` gains `sampling` only while the experimental flag, the per-server opt-in,
+/// and a sampling hook all hold.
+#[tokio::test]
+async fn mcp_2026_era_client_capabilities_gate_sampling() {
+    use indexmap::IndexMap;
+    use tekvra_config::McpServerConfig;
+    use tekvra_tools::ConfiguredMcpGateway;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+
+    let (addr, log) = spawn_mcp_mock(move |req| {
+        let result = match req.method.as_str() {
+            "server/discover" => modern_discover_result(),
+            "tools/list" => json!({ "tools": [] }),
+            "resources/list" => json!({ "resources": [] }),
+            "resources/templates/list" => json!({ "resourceTemplates": [] }),
+            "prompts/list" => json!({ "prompts": [] }),
+            _ => json!({}),
+        };
+        Some(sse_frame(
+            json!({ "jsonrpc": "2.0", "id": req.id, "result": result }),
+        ))
+    })
+    .await;
+
+    let mut servers = IndexMap::new();
+    servers.insert(
+        "modern".to_string(),
+        McpServerConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            enabled: true,
+            sampling: true,
+            ..McpServerConfig::default()
+        },
+    );
+    let hooks = || {
+        Arc::new(tekvra_tools::McpServerHooks {
+            sampling: Some(Arc::new(FixedSampler) as Arc<dyn tekvra_tools::McpSamplingHook>),
+            elicitation: Some(Arc::new(RecordingElicitHook {
+                outcome: Ok(json!({ "action": "accept" })),
+            }) as Arc<dyn tekvra_tools::McpElicitationHook>),
+            progress: None,
+        })
+    };
+
+    for (experimental, expected) in [
+        (
+            true,
+            json!({ "elicitation": { "form": {} }, "sampling": {} }),
+        ),
+        (false, json!({ "elicitation": { "form": {} } })),
+    ] {
+        let (gw, report) = ConfiguredMcpGateway::connect_all(
+            &servers,
+            &ws,
+            &AgentSettings::default(),
+            experimental,
+            None,
+            tekvra_tools::McpClientCapabilities::INTERACTIVE,
+        )
+        .await;
+        assert_eq!(report.connected_servers, ["modern"]);
+        gw.set_server_hooks(hooks());
+        let before = log.lock().expect("lock").len();
+        gw.refresh_server_catalog("modern").await.expect("refresh");
+        let requests = log.lock().expect("lock").clone();
+        let list = requests[before..]
+            .iter()
+            .find(|r| r.method == "tools/list")
+            .expect("refreshed tools/list");
+        assert_eq!(
+            list.params["_meta"]["io.modelcontextprotocol/clientCapabilities"], expected,
+            "experimental={experimental}"
+        );
+        drop(gw);
+    }
+}
+
+/// One stdout line for a failed `connect_all` verdict: the server's warning naming `probe`.
+fn probe_warning(report: &tekvra_tools::McpStartupReport) -> String {
+    assert!(
+        report.connected_servers.is_empty(),
+        "{:?}",
+        report.connected_servers
+    );
+    report.warnings.join("\n")
+}
+
+/// Every verdict of the HTTP `server/discover` probe: modern result, legacy fallbacks, modern
+/// error codes surfaced, and hard failures preserved.
+#[tokio::test]
+async fn mcp_2026_era_http_probe_verdicts() {
+    use indexmap::IndexMap;
+    use tekvra_config::McpServerConfig;
+    use tekvra_tools::ConfiguredMcpGateway;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+
+    let connect = |addr: std::net::SocketAddr| {
+        let servers_for = {
+            let mut servers = IndexMap::new();
+            servers.insert(
+                "probe".to_string(),
+                McpServerConfig {
+                    url: Some(format!("http://{addr}/mcp")),
+                    enabled: true,
+                    ..McpServerConfig::default()
+                },
+            );
+            servers
+        };
+        let ws = ws.clone();
+        async move {
+            ConfiguredMcpGateway::connect_all(
+                &servers_for,
+                &ws,
+                &AgentSettings::default(),
+                false,
+                None,
+                tekvra_tools::McpClientCapabilities::INTERACTIVE,
+            )
+            .await
+        }
+    };
+
+    // Fallback statuses: a plain (non-JSON-RPC-error) body and 400/404/405/415/422.
+    for status in [400_u16, 404, 405, 415, 422] {
+        let (addr, log) = spawn_mcp_mock_with(
+            MockOptions {
+                status_override: Some((
+                    "server/discover",
+                    status,
+                    "{\"error\":\"older server\"}".to_string(),
+                )),
+                ..MockOptions::default()
+            },
+            legacy_mock_reply,
+        )
+        .await;
+        let (gw, report) = connect(addr).await;
+        assert_eq!(report.connected_servers, ["probe"], "status {status}");
+        let methods: Vec<String> = log
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|r| r.method.clone())
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "server/discover",
+                "initialize",
+                "notifications/initialized",
+                "tools/list"
+            ],
+            "status {status}"
+        );
+        assert_eq!(gw.list_tools().len(), 1, "status {status}");
+        drop(gw);
+    }
+
+    // A legacy JSON-RPC error on the probe.
+    let (addr, log) = spawn_mcp_mock(move |req| {
+        if req.method == "server/discover" {
+            return Some(sse_frame(json!({
+                "jsonrpc": "2.0",
+                "id": req.id,
+                "error": { "code": -32601, "message": "method not found" }
+            })));
+        }
+        legacy_mock_reply(req)
+    })
+    .await;
+    let (gw, report) = connect(addr).await;
+    assert_eq!(report.connected_servers, ["probe"]);
+    assert_eq!(
+        log.lock()
+            .expect("lock")
+            .iter()
+            .filter(|r| r.method == "server/discover")
+            .count(),
+        1,
+        "exactly one probe"
+    );
+    drop(gw);
+
+    // An unrelated `{}` result on a 200.
+    let (addr, _log) = spawn_mcp_mock(legacy_mock_reply).await;
+    let (gw, report) = connect(addr).await;
+    assert_eq!(report.connected_servers, ["probe"]);
+    drop(gw);
+
+    // A 2xx whose body is not a usable JSON-RPC answer.
+    let (addr, _log) = spawn_mcp_mock(move |req| {
+        if req.method == "server/discover" {
+            return Some("not a json-rpc frame".to_string());
+        }
+        legacy_mock_reply(req)
+    })
+    .await;
+    let (gw, report) = connect(addr).await;
+    assert_eq!(report.connected_servers, ["probe"]);
+    drop(gw);
+
+    // `-32022` that lists a legacy version falls back to the 2025-era path.
+    let (addr, log) = spawn_mcp_mock_with(
+        MockOptions {
+            status_override: Some((
+                "server/discover",
+                400,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": {
+                        "code": -32022,
+                        "message": "unsupported protocol version",
+                        "data": { "supported": ["2025-11-25"], "requested": "2026-07-28" }
+                    }
+                })
+                .to_string(),
+            )),
+            ..MockOptions::default()
+        },
+        legacy_mock_reply,
+    )
+    .await;
+    let (gw, report) = connect(addr).await;
+    assert_eq!(report.connected_servers, ["probe"]);
+    assert_eq!(
+        log.lock()
+            .expect("lock")
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "server/discover",
+            "initialize",
+            "notifications/initialized",
+            "tools/list"
+        ]
+    );
+    drop(gw);
+
+    // Modern error codes are surfaced, never silently turned into a legacy connect.
+    for (code, data, needle) in [
+        (
+            -32020_i64,
+            json!({}),
+            vec!["this is a tekvra bug", "[code -32020]"],
+        ),
+        (
+            -32021,
+            json!({ "requiredClientCapabilities": { "elicitation": {} } }),
+            vec!["question host", "[code -32021]"],
+        ),
+        (
+            -32021,
+            json!({ "requiredClientCapabilities": { "sampling": {} } }),
+            vec!["mcp_sampling", "[code -32021]"],
+        ),
+        (
+            -32022,
+            json!({ "supported": ["2027-01-01"], "requested": "2026-07-28" }),
+            vec!["[2027-01-01]", "2026-07-28", "[code -32022]"],
+        ),
+    ] {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {
+                "code": code,
+                "message": "rejected",
+                "data": data
+            }
+        })
+        .to_string();
+        let (addr, log) = spawn_mcp_mock_with(
+            MockOptions {
+                status_override: Some(("server/discover", 400, body)),
+                ..MockOptions::default()
+            },
+            legacy_mock_reply,
+        )
+        .await;
+        let (gw, report) = connect(addr).await;
+        let warning = probe_warning(&report);
+        for needle in needle {
+            assert!(
+                warning.contains(needle),
+                "code {code}: {warning} (missing {needle})"
+            );
+        }
+        let methods: Vec<String> = log
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|r| r.method.clone())
+            .collect();
+        assert_eq!(methods, ["server/discover"], "code {code}: {methods:?}");
+        drop(gw);
+    }
+
+    // 403 and 5xx stay hard failures, as before this change.
+    for status in [403_u16, 500] {
+        let (addr, _log) = spawn_mcp_mock_with(
+            MockOptions {
+                status_override: Some((
+                    "server/discover",
+                    status,
+                    "{\"error\":\"nope\"}".to_string(),
+                )),
+                ..MockOptions::default()
+            },
+            legacy_mock_reply,
+        )
+        .await;
+        let (gw, report) = connect(addr).await;
+        let warning = probe_warning(&report);
+        assert!(
+            warning.contains(&format!("HTTP {status}")),
+            "status {status}: {warning}"
+        );
+        drop(gw);
+    }
+}
+
+/// The stdio probe: a 2026-07-28-only server connects without `initialize` and reports the
+/// modern version.
+#[tokio::test]
+async fn mcp_2026_era_stdio_probe_connects_modern_without_initialize() {
+    use indexmap::IndexMap;
+    use tekvra_tools::ConfiguredMcpGateway;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+    let log_path = tmp.path().join("modern.jsonl");
+
+    let mut servers = IndexMap::new();
+    servers.insert(
+        "modern_srv".to_string(),
+        stdio_2026_config(&log_path, "modern"),
+    );
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
+    assert_eq!(report.connected_servers, ["modern_srv"]);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let info = &gw.server_infos()[0];
+    assert_eq!(info.protocol_version, "2026-07-28");
+    assert_eq!(info.server_name, "modern-mock");
+    assert_eq!(
+        gw.list_tools()
+            .iter()
+            .map(|t| format!("{}/{}", t.server, t.tool))
+            .collect::<Vec<_>>(),
+        ["modern_srv/upper"]
+    );
+
+    let requests = read_jsonl(&log_path);
+    let methods: Vec<&str> = requests
+        .iter()
+        .filter_map(|r| r["method"].as_str())
+        .collect();
+    assert_eq!(methods, ["server/discover", "tools/list"], "{methods:?}");
+    let meta = &requests[0]["params"]["_meta"];
+    assert_eq!(
+        meta["io.modelcontextprotocol/protocolVersion"],
+        "2026-07-28"
+    );
+    assert_eq!(meta["io.modelcontextprotocol/clientInfo"]["name"], "tekvra");
+    assert_eq!(
+        meta["io.modelcontextprotocol/clientCapabilities"],
+        json!({})
+    );
+
+    let out = gw
+        .call_tool("modern_srv", "upper", json!({ "text": "hi" }))
+        .await
+        .expect("call");
+    assert_eq!(out["content"][0]["text"], "HI");
+    let requests = read_jsonl(&log_path);
+    let call = requests
+        .iter()
+        .find(|r| r["method"] == "tools/call")
+        .expect("tools/call logged");
+    assert!(call["params"]["_meta"]["progressToken"].is_u64(), "{call}");
+    assert_eq!(
+        call["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],
+        "2026-07-28"
+    );
+    assert!(
+        requests.iter().all(|r| r["method"] != "initialize"),
+        "a modern connect never sends initialize"
+    );
+}
+
+/// A stdio server rejecting the probe with `-32601` falls back to the 2025-era handshake.
+#[tokio::test]
+async fn mcp_2026_era_stdio_probe_falls_back_to_legacy_handshake() {
+    use indexmap::IndexMap;
+    use tekvra_tools::ConfiguredMcpGateway;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+    let log_path = tmp.path().join("legacy.jsonl");
+
+    let mut servers = IndexMap::new();
+    servers.insert(
+        "legacy_srv".to_string(),
+        stdio_2026_config(&log_path, "legacy"),
+    );
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
+    assert_eq!(report.connected_servers, ["legacy_srv"]);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(gw.server_infos()[0].protocol_version, "2025-11-25");
+
+    let requests = read_jsonl(&log_path);
+    let methods: Vec<&str> = requests
+        .iter()
+        .filter_map(|r| r["method"].as_str())
+        .collect();
+    assert_eq!(
+        methods,
+        ["server/discover", "initialize", "tools/list"],
+        "{methods:?}"
+    );
+    let initialize = requests
+        .iter()
+        .find(|r| r["method"] == "initialize")
+        .expect("initialize logged");
+    assert_eq!(initialize["params"]["protocolVersion"], "2025-11-25");
+
+    let out = gw
+        .call_tool("legacy_srv", "upper", json!({ "text": "yo" }))
+        .await
+        .expect("call");
+    assert_eq!(out["content"][0]["text"], "YO");
+}
+
+/// A stdio server that never answers the probe id still connects: the bounded probe times out
+/// and the 2025-era handshake runs.
+#[tokio::test]
+async fn mcp_2026_era_stdio_probe_silent_server_falls_back() {
+    use indexmap::IndexMap;
+    use tekvra_tools::ConfiguredMcpGateway;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+    let log_path = tmp.path().join("silent.jsonl");
+
+    let mut servers = IndexMap::new();
+    servers.insert(
+        "silent_srv".to_string(),
+        stdio_2026_config(&log_path, "silent-probe"),
+    );
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
+    assert_eq!(report.connected_servers, ["silent_srv"]);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(gw.server_infos()[0].protocol_version, "2025-11-25");
+
+    let methods: Vec<String> = read_jsonl(&log_path)
+        .into_iter()
+        .filter_map(|r| r["method"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        methods,
+        ["server/discover", "initialize", "tools/list"],
+        "{methods:?}"
+    );
+}
+
+/// A 2026-07-28-only server declaring a `listChanged` capability.
+fn modern_discover_with_list_changed(tools: bool) -> Value {
+    json!({
+        "supportedVersions": ["2026-07-28"],
+        "capabilities": {
+            "tools": { "listChanged": tools },
+            "resources": { "listChanged": false },
+            "prompts": { "listChanged": false }
+        },
+        "serverInfo": { "name": "modern-mock", "version": "8" }
+    })
+}
+
+/// Connects one HTTP server and returns the gateway + startup report.
+async fn connect_http_only(
+    addr: std::net::SocketAddr,
+    ws: &std::path::Path,
+    experimental: bool,
+) -> (
+    Arc<tekvra_tools::ConfiguredMcpGateway>,
+    tekvra_tools::McpStartupReport,
+) {
+    use indexmap::IndexMap;
+    let mut servers = IndexMap::new();
+    servers.insert(
+        "modern".to_string(),
+        tekvra_config::McpServerConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            enabled: true,
+            sampling: true,
+            ..tekvra_config::McpServerConfig::default()
+        },
+    );
+    tekvra_tools::ConfiguredMcpGateway::connect_all(
+        &servers,
+        ws,
+        &AgentSettings::default(),
+        experimental,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await
+}
+
+/// 2026-07-28 inbound dispatch: an unknown notification from a legacy server is dropped
+/// without a reply (no `-32601` frame with `id: null`), and a modern server's inline
+/// server→client request is dropped without a reply while its in-flight call completes.
+#[tokio::test]
+async fn mcp_2026_era_inbound_dispatch_never_answers_notifications_or_inline_requests() {
+    use indexmap::IndexMap;
+    use tekvra_tools::ConfiguredMcpGateway;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+
+    // Legacy: an unknown notification must not be answered.
+    let (addr, log) = spawn_mcp_mock_with(
+        MockOptions {
+            unsolicited_notifications: vec![json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/unknown/thing",
+                "params": {}
+            })],
+            ..MockOptions::default()
+        },
+        legacy_mock_reply,
+    )
+    .await;
+    let mut servers = IndexMap::new();
+    servers.insert(
+        "legacy".to_string(),
+        tekvra_config::McpServerConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            enabled: true,
+            ..tekvra_config::McpServerConfig::default()
+        },
+    );
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
+    assert_eq!(report.connected_servers, ["legacy"]);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let requests = log.lock().expect("lock").clone();
+    assert!(
+        requests
+            .iter()
+            .all(|r| !(r.method.is_empty() && r.id == Value::Null)),
+        "a notification must never be answered: {requests:?}"
+    );
+    assert!(
+        requests.iter().all(|r| !r.raw_body.contains("-32601")),
+        "no -32601 reply to an unknown notification: {requests:?}"
+    );
+    drop(gw);
+
+    // Modern: the stdio mock traps every `tools/call` with an inline sampling request.
+    let log_path = tmp.path().join("trap.jsonl");
+    let mut servers = IndexMap::new();
+    servers.insert(
+        "modern_srv".to_string(),
+        stdio_2026_config(&log_path, "modern"),
+    );
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
+    assert_eq!(report.connected_servers, ["modern_srv"]);
+    let out = gw
+        .call_tool("modern_srv", "upper", json!({ "text": "hi" }))
+        .await
+        .expect("the in-flight call survives the dropped inline request");
+    assert_eq!(out["content"][0]["text"], "HI");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let requests = read_jsonl(&log_path);
+    assert!(
+        requests.iter().all(|r| r["id"] != "trap-1"),
+        "the modern era must not answer inline server requests: {requests:?}"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r["method"] == "tools/call")
+            .count(),
+        1,
+        "{requests:?}"
+    );
+}
+
+/// 2026-07-28 `subscriptions/listen`: one stream opens after a modern connect that declared a
+/// `listChanged` capability, its filter names only the declared flag, and a list-changed frame
+/// marks the catalog dirty only for the active subscription id.
+#[tokio::test]
+async fn mcp_2026_era_listen_stream_filters_list_changes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+
+    let run_case = |dirty_id: &'static str, expect_after: bool| {
+        let ws = ws.clone();
+        async move {
+            let list_calls = Arc::new(AtomicUsize::new(0));
+            let lc = Arc::clone(&list_calls);
+            let listen_calls = Arc::new(AtomicUsize::new(0));
+            let ln = Arc::clone(&listen_calls);
+            let (addr, log) = spawn_mcp_mock(move |req| {
+                let result = match req.method.as_str() {
+                    "server/discover" => modern_discover_with_list_changed(true),
+                    "tools/list" => {
+                        let call = lc.fetch_add(1, Ordering::Relaxed);
+                        let name = if call == 0 { "before" } else { "after" };
+                        json!({ "tools": [
+                            { "name": name, "description": "d", "inputSchema": { "type": "object" } }
+                        ]})
+                    }
+                    "subscriptions/listen" => {
+                        if ln.fetch_add(1, Ordering::Relaxed) == 0 {
+                            let end = json!({ "jsonrpc": "2.0", "id": req.id, "result": {} });
+                            let ack = json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/subscriptions/acknowledged",
+                                "params": { "subscriptionId": "sub-1" }
+                            });
+                            let changed = json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/tools/list_changed",
+                                "params": { "_meta": {
+                                    "io.modelcontextprotocol/subscriptionId": dirty_id
+                                }}
+                            });
+                            return Some(format!(
+                                "{}{}{}",
+                                sse_frame(ack),
+                                sse_frame(changed),
+                                sse_frame(end)
+                            ));
+                        }
+                        json!({})
+                    }
+                    "tools/call" => json!({ "content": [ { "type": "text", "text": "ok" } ] }),
+                    _ => json!({}),
+                };
+                Some(sse_frame(
+                    json!({ "jsonrpc": "2.0", "id": req.id, "result": result }),
+                ))
+            })
+            .await;
+
+            let (gw, report) = connect_http_only(addr, &ws, false).await;
+            assert_eq!(
+                report.connected_servers,
+                ["modern"],
+                "{:?}",
+                report.warnings
+            );
+            let names: Vec<String> = gw.list_tools().into_iter().map(|t| t.tool).collect();
+            assert_eq!(names, ["before"]);
+
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            gw.call_tool("modern", "before", json!({}))
+                .await
+                .expect("call completes whether or not a refresh runs");
+            let names: Vec<String> = gw.list_tools().into_iter().map(|t| t.tool).collect();
+            if expect_after {
+                assert_eq!(names, ["after"], "matching subscription id must refresh");
+            } else {
+                assert_eq!(names, ["before"], "another subscription id must be ignored");
+            }
+
+            let listen = log
+                .lock()
+                .expect("lock")
+                .iter()
+                .find(|r| r.method == "subscriptions/listen")
+                .expect("listen request")
+                .clone();
+            assert_eq!(
+                listen.params["notifications"],
+                json!({ "toolsListChanged": true }),
+                "only the declared flags"
+            );
+            assert!(listen.params.get("resourceSubscriptions").is_none());
+            assert_eq!(
+                listen.params["_meta"]["io.modelcontextprotocol/protocolVersion"],
+                "2026-07-28"
+            );
+            drop(gw);
+        }
+    };
+
+    run_case("sub-1", true).await;
+    run_case("other", false).await;
+}
+
+/// 2026-07-28 broken response streams: an idempotent list is re-issued once with a new id, a
+/// call fails immediately, and a second break ends the re-issue.
+#[tokio::test]
+async fn mcp_2026_era_broken_streams_reissue_idempotent_requests_once() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+
+    // Broken `tools/list` then a good one: one re-issue, two distinct ids, connect succeeds.
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let lc = Arc::clone(&list_calls);
+    let (addr, log) = spawn_mcp_mock(move |req| {
+        if req.method == "tools/list" {
+            let call = lc.fetch_add(1, Ordering::Relaxed);
+            if call == 0 {
+                return Some(sse_frame(json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/message",
+                    "params": {}
+                })));
+            }
+            return Some(sse_frame(json!({
+                "jsonrpc": "2.0",
+                "id": req.id,
+                "result": { "tools": [
+                    { "name": "echo", "description": "d", "inputSchema": { "type": "object" } }
+                ]}
+            })));
+        }
+        let result = match req.method.as_str() {
+            "server/discover" => modern_discover_result(),
+            "resources/list" => json!({ "resources": [] }),
+            "resources/templates/list" => json!({ "resourceTemplates": [] }),
+            "prompts/list" => json!({ "prompts": [] }),
+            _ => json!({}),
+        };
+        Some(sse_frame(
+            json!({ "jsonrpc": "2.0", "id": req.id, "result": result }),
+        ))
+    })
+    .await;
+    let (gw, report) = connect_http_only(addr, &ws, false).await;
+    assert_eq!(
+        report.connected_servers,
+        ["modern"],
+        "{:?}",
+        report.warnings
+    );
+    let lists: Vec<Value> = log
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter(|r| r.method == "tools/list")
+        .map(|r| r.id.clone())
+        .collect();
+    assert_eq!(lists.len(), 2, "one re-issue: {lists:?}");
+    assert_ne!(lists[0], lists[1], "the re-issue uses a new id");
+    drop(gw);
+
+    // A broken `tools/call` fails at once and is never re-issued.
+    let (addr, log) = spawn_mcp_mock(move |req| {
+        let result = match req.method.as_str() {
+            "server/discover" => modern_discover_result(),
+            "tools/list" => json!({ "tools": [
+                { "name": "echo", "description": "d", "inputSchema": { "type": "object" } }
+            ]}),
+            "resources/list" => json!({ "resources": [] }),
+            "resources/templates/list" => json!({ "resourceTemplates": [] }),
+            "prompts/list" => json!({ "prompts": [] }),
+            "tools/call" => json!({ "content": [ { "type": "text", "text": "ok" } ] }),
+            _ => json!({}),
+        };
+        if req.method == "tools/call" {
+            return Some(sse_frame(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/message",
+                "params": {}
+            })));
+        }
+        Some(sse_frame(
+            json!({ "jsonrpc": "2.0", "id": req.id, "result": result }),
+        ))
+    })
+    .await;
+    let (gw, report) = connect_http_only(addr, &ws, false).await;
+    assert_eq!(report.connected_servers, ["modern"]);
+    let err = gw
+        .call_tool("modern", "echo", json!({}))
+        .await
+        .expect_err("a call has side effects and is never re-issued");
+    assert!(
+        format!("{err:?}").contains("SSE stream ended without matching JSON-RPC response"),
+        "{err:?}"
+    );
+    assert_eq!(
+        log.lock()
+            .expect("lock")
+            .iter()
+            .filter(|r| r.method == "tools/call")
+            .count(),
+        1
+    );
+    drop(gw);
+
+    // Two breaks: no third attempt.
+    let (addr, log) = spawn_mcp_mock(move |req| {
+        if req.method == "tools/list" {
+            return Some(sse_frame(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/message",
+                "params": {}
+            })));
+        }
+        let result = match req.method.as_str() {
+            "server/discover" => modern_discover_result(),
+            _ => json!({}),
+        };
+        Some(sse_frame(
+            json!({ "jsonrpc": "2.0", "id": req.id, "result": result }),
+        ))
+    })
+    .await;
+    let (gw, report) = connect_http_only(addr, &ws, false).await;
+    assert!(report.connected_servers.is_empty(), "{report:?}");
+    assert!(
+        report
+            .warnings
+            .join("\n")
+            .contains("without matching JSON-RPC response"),
+        "{report:?}"
+    );
+    assert_eq!(
+        log.lock()
+            .expect("lock")
+            .iter()
+            .filter(|r| r.method == "tools/list")
+            .count(),
+        2,
+        "exactly one re-issue"
+    );
+    drop(gw);
+}
+
+/// A stdio server that exits on `tools/call` fails the pending call without a re-issue and
+/// without a process restart (stdio has no broken-stream retry).
+#[tokio::test]
+async fn mcp_2026_era_stdio_exit_on_call_is_not_retried() {
+    use indexmap::IndexMap;
+    use tekvra_tools::ConfiguredMcpGateway;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+    let log_path = tmp.path().join("exit.jsonl");
+
+    let mut servers = IndexMap::new();
+    servers.insert(
+        "dying_srv".to_string(),
+        stdio_2026_config(&log_path, "exit-on-call"),
+    );
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        false,
+        None,
+        tekvra_tools::McpClientCapabilities::INTERACTIVE,
+    )
+    .await;
+    assert_eq!(report.connected_servers, ["dying_srv"]);
+    let err = gw
+        .call_tool("dying_srv", "upper", json!({ "text": "x" }))
+        .await
+        .expect_err("the server exited");
+    assert!(format!("{err:?}").contains("stdout"), "{err:?}");
+    let requests = read_jsonl(&log_path);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r["method"] == "tools/call")
+            .count(),
+        1,
+        "stdio calls are never re-issued: {requests:?}"
+    );
+}
+
+/// A file changed outside the session after `file_read` is refused with both sizes and the
+/// file is left untouched; re-reading it clears the refusal.
+#[tokio::test]
+async fn stale_read_refuses_file_edit_after_external_change_until_reread() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(&ws).expect("mkdir");
+    std::fs::write(ws.join("notes.txt"), "alpha\nbeta\n").expect("write notes");
+
+    let ctx = make_ctx(ws.clone(), state, PermissionMode::Build, Vec::new());
+    let reg = NativeToolRegistry::new();
+
+    reg.execute(
+        &ctx,
+        "read_notes",
+        "file_read",
+        &json!({ "path": "notes.txt" }),
+    )
+    .await
+    .expect("initial read stamps the file");
+
+    // The user (or another process) rewrites the file between read and edit.
+    std::fs::write(ws.join("notes.txt"), "external!\n").expect("external write");
+
+    let err = reg
+        .execute(
+            &ctx,
+            "edit_stale",
+            "file_edit",
+            &json!({ "path": "notes.txt", "old_string": "alpha", "new_string": "omega" }),
+        )
+        .await
+        .expect_err("stale edit must be refused");
+    let message = err.to_string();
+    assert!(
+        message.contains("changed since it was last read"),
+        "message must explain the staleness: {message}"
+    );
+    assert!(
+        message.contains("11 bytes") && message.contains("10 bytes"),
+        "message must name both versions: {message}"
+    );
+    assert!(
+        message.contains("re-read it before editing"),
+        "message must ask for a re-read: {message}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("notes.txt")).expect("read notes"),
+        "external!\n",
+        "a refused edit must not touch the file"
+    );
+
+    reg.execute(
+        &ctx,
+        "reread_notes",
+        "file_read",
+        &json!({ "path": "notes.txt" }),
+    )
+    .await
+    .expect("re-read records the new stamp");
+    reg.execute(
+        &ctx,
+        "edit_fresh",
+        "file_edit",
+        &json!({ "path": "notes.txt", "old_string": "external", "new_string": "changed" }),
+    )
+    .await
+    .expect("edit after re-read succeeds");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("notes.txt")).expect("read notes"),
+        "changed!\n"
+    );
+}
+
+/// Paths never read this session and brand-new files are allowed, and two consecutive writes
+/// are allowed because each success records the bytes it wrote.
+#[tokio::test]
+async fn stale_read_allows_never_read_paths_new_files_and_consecutive_writes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(&ws).expect("mkdir");
+    std::fs::write(ws.join("never_read.txt"), "hello\n").expect("write never_read");
+
+    let ctx = make_ctx(ws.clone(), state, PermissionMode::Build, Vec::new());
+    let reg = NativeToolRegistry::new();
+
+    reg.execute(
+        &ctx,
+        "edit_never_read",
+        "file_edit",
+        &json!({ "path": "never_read.txt", "old_string": "hello", "new_string": "hi" }),
+    )
+    .await
+    .expect("a never-read path needs no stamp");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("never_read.txt")).expect("read never_read"),
+        "hi\n"
+    );
+
+    reg.execute(
+        &ctx,
+        "write_new",
+        "file_write",
+        &json!({ "path": "created/new.txt", "content": "one" }),
+    )
+    .await
+    .expect("a new file needs no stamp");
+    reg.execute(
+        &ctx,
+        "write_again",
+        "file_write",
+        &json!({ "path": "created/new.txt", "content": "two" }),
+    )
+    .await
+    .expect("a write records its own stamp");
+    reg.execute(
+        &ctx,
+        "edit_after_write",
+        "file_edit",
+        &json!({ "path": "created/new.txt", "old_string": "two", "new_string": "three" }),
+    )
+    .await
+    .expect("an edit straight after a write needs no re-read");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("created/new.txt")).expect("read new"),
+        "three"
+    );
+}
+
+/// A multi-file `apply_patch` pre-checks every target and applies nothing when one is stale.
+#[tokio::test]
+async fn stale_read_patch_with_one_stale_target_applies_nothing() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(&ws).expect("mkdir");
+    std::fs::write(ws.join("a.txt"), "alpha\n").expect("write a");
+    std::fs::write(ws.join("b.txt"), "beta\n").expect("write b");
+
+    let ctx = make_ctx(ws.clone(), state, PermissionMode::Build, Vec::new());
+    let reg = NativeToolRegistry::new();
+
+    for (call, path) in [("read_a", "a.txt"), ("read_b", "b.txt")] {
+        reg.execute(&ctx, call, "file_read", &json!({ "path": path }))
+            .await
+            .expect("read stamps the target");
+    }
+
+    // Only the second target goes stale.
+    std::fs::write(ws.join("b.txt"), "BETA\n").expect("external write");
+
+    let patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: a.txt\n",
+        "@@\n",
+        "-alpha\n",
+        "+ALPHA\n",
+        "*** Update File: b.txt\n",
+        "@@\n",
+        "-beta\n",
+        "+BETA_OK\n",
+        "*** End Patch"
+    );
+    let err = reg
+        .execute(
+            &ctx,
+            "patch_stale",
+            "apply_patch",
+            &json!({ "patch": patch }),
+        )
+        .await
+        .expect_err("a stale target must refuse the whole patch");
+    let message = err.to_string();
+    assert!(
+        message.contains("b.txt"),
+        "must name the stale target: {message}"
+    );
+    assert!(
+        message.contains("changed since it was last read"),
+        "must explain the staleness: {message}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("a.txt")).expect("read a"),
+        "alpha\n",
+        "no hunk may be applied when any target is stale"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("b.txt")).expect("read b"),
+        "BETA\n"
+    );
+}
+
+/// `[agent].stale_read_check = false` disables both the check and the stamp bookkeeping.
+#[tokio::test]
+async fn stale_read_switch_off_always_proceeds() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(&ws).expect("mkdir");
+    std::fs::write(ws.join("notes.txt"), "alpha\n").expect("write notes");
+
+    let mut ctx = make_ctx(ws.clone(), state, PermissionMode::Build, Vec::new());
+    ctx.settings.stale_read_check = false;
+    let reg = NativeToolRegistry::new();
+
+    reg.execute(
+        &ctx,
+        "read_notes",
+        "file_read",
+        &json!({ "path": "notes.txt" }),
+    )
+    .await
+    .expect("read succeeds");
+    std::fs::write(ws.join("notes.txt"), "rewritten outside\n").expect("external write");
+
+    reg.execute(
+        &ctx,
+        "edit_anyway",
+        "file_edit",
+        &json!({ "path": "notes.txt", "old_string": "rewritten", "new_string": "edited" }),
+    )
+    .await
+    .expect("the switch off skips the stale check");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("notes.txt")).expect("read notes"),
+        "edited outside\n"
     );
 }

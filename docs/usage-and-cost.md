@@ -20,6 +20,20 @@ Table columns: `KEY / INPUT / CACHED / OUTPUT / REASON / COST` (4-decimal USD). 
 ledger prints `no usage recorded.` Grouping rows sum tokens and cost; cost ordering is
 descending.
 
+## Headless result record (`--json`)
+
+Every headless run with `--json` (or `--output-format json|stream-json`) ends with exactly one additional line after the `SessionEvent` stream:
+
+```json
+{"type":"result","text":"…","stop_reason":"completed","num_turns":2,"duration_ms":1830,
+ "total_cost_usd":0.0123,
+ "usage":{"input_tokens":1234,"cached_input_tokens":100,"output_tokens":567,
+          "reasoning_tokens":12,"cost_usd":0.0123},
+ "error":null}
+```
+
+`text` is the final answer (or the validated JSON under `--output-schema`), `stop_reason` is `completed | interrupted | max_turns | schema_violation | error`, `num_turns` counts prompts that produced a `TurnCompleted`, `duration_ms` is wall time since the runner started, `error` carries the message for non-`completed` reasons, and `usage`/`total_cost_usd` come from the session's cumulative ledger — a resumed session includes its earlier spend. Exit codes: `0` completed, `1` interrupted / `max_turns` / `error`, `2` schema violation. A spend-cap refusal (`TurnRefused`) ends the run with `error` instead of waiting for a turn that never starts. Consumers that deserialize every line as a `SessionEvent` must skip `type: "result"`; text mode prints no extra line.
+
 ## OTLP metrics export (`[telemetry.otlp]`)
 
 Opt in from the **global** `tekvra.toml` (a project cannot redirect usage data; a project-level

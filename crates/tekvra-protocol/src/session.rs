@@ -89,6 +89,11 @@ pub enum SessionCommand {
     },
     /// Interrupt the currently running turn.
     InterruptTurn,
+    /// Run the one bounded continuation turn for a session whose last turn ended `interrupted`.
+    ///
+    /// Only interactive resume hosts (`tekvra resume` and the TUI `/resume` switch) send this;
+    /// the actor enforces `agent.resume_interrupted` and fires at most once per spawn.
+    ContinueInterrupted,
     /// Resolve a pending permission prompt.
     ResolveApproval {
         /// Correlating approval request id.
@@ -193,7 +198,8 @@ pub enum SessionEvent {
         thread_id: String,
         /// Turn id.
         turn_id: String,
-        /// Reason category (`abandoned_turn`, `empty_after_tools`, `repeated_failing_tool`, `goal_unmet`).
+        /// Reason category (`abandoned_turn`, `empty_after_tools`, `repeated_failing_tool`,
+        /// `goal_unmet`, `resume_interrupted`).
         reason: String,
         /// Injected guidance message.
         message: String,
