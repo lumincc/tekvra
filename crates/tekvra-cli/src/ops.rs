@@ -147,6 +147,7 @@ pub fn handle_usage_command(paths: &ConfigPaths, options: &UsageOptions) -> Resu
                     "output_tokens": r.output_tokens,
                     "reasoning_tokens": r.reasoning_tokens,
                     "cost_usd": r.cost_usd,
+                    "turns": r.turns,
                 }))
                 .collect::<Vec<_>>(),
         });

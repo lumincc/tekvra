@@ -20,6 +20,34 @@ Table columns: `KEY / INPUT / CACHED / OUTPUT / REASON / COST` (4-decimal USD). 
 ledger prints `no usage recorded.` Grouping rows sum tokens and cost; cost ordering is
 descending.
 
+## OTLP metrics export (`[telemetry.otlp]`)
+
+Opt in from the **global** `tekvra.toml` (a project cannot redirect usage data; a project-level
+`[telemetry]` table is ignored with a `project_telemetry_ignored` notice) to push the ledger to an
+OpenTelemetry collector or any OTLP/HTTP JSON endpoint. No SDK, no new dependency, no network
+until configured:
+
+```toml
+[telemetry.otlp]
+endpoint = "https://otel.example:4318/v1/metrics"   # presence enables the export
+interval_secs = 300        # export cadence after a 5 s startup delay (default 300)
+timeout_secs = 10          # per-request budget (default 10)
+headers = { "x-tenant" = "acme" }                   # extra HTTP headers (optional)
+auth_token_env_var = "OTLP_TOKEN"                   # Authorization: Bearer <env value> (optional)
+```
+
+- Every export POSTs one `ExportMetricsServiceRequest` (`Content-Type: application/json`) with the
+  ledger's **cumulative** per-model totals as monotonic sums (`aggregationTemporality: 2`):
+  `tekvra.llm.tokens` (`asInt`, attribute `type` = `input|cached|output|reasoning`), `tekvra.llm.cost`
+  (`asDouble`, USD), and `tekvra.llm.turns` (`asInt`), all attributed by `model`. Cumulative sums need
+  no buffering: an export missed because the process exited loses nothing.
+- Resource attributes: `service.name = tekvra`, `service.version`, and `service.instance.id` — 16 hex
+  characters derived from the state directory path (stable per installation, never the path).
+- Nothing is sent for an empty ledger; redirects are not followed; failures (transport or non-2xx)
+  are logged once per distinct message and never affect the session; an invalid `[telemetry.otlp]`
+  disables the export with a warning instead of failing startup.
+- `tekvra usage --json` rows include `turns` (ledger rows per group) alongside the token/cost totals.
+
 ## `tekvra memory` — project memory panel
 
 ```bash

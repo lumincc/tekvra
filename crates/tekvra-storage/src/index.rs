@@ -106,6 +106,8 @@ pub struct UsageRow {
     pub reasoning_tokens: u64,
     /// Sum of `cost_usd`.
     pub cost_usd: f64,
+    /// Number of ledger rows (turns) in this group.
+    pub turns: u64,
 }
 
 /// One full per-turn ledger row (for CSV export).
@@ -593,7 +595,8 @@ impl StateIndex {
                     COALESCE(SUM(cached_input_tokens),0) AS cached_input_tokens,
                     COALESCE(SUM(output_tokens),0)  AS output_tokens,
                     COALESCE(SUM(reasoning_tokens),0) AS reasoning_tokens,
-                    COALESCE(SUM(cost_usd),0.0)     AS cost_usd
+                    COALESCE(SUM(cost_usd),0.0)     AS cost_usd,
+                    COUNT(*)                        AS turns
              FROM usage_ledger {where_clause}
              GROUP BY key
              ORDER BY cost_usd DESC, key ASC",
@@ -617,6 +620,7 @@ impl StateIndex {
                     output_tokens: row.get::<_, i64>(3)? as u64,
                     reasoning_tokens: row.get::<_, i64>(4)? as u64,
                     cost_usd: row.get::<_, f64>(5)?,
+                    turns: row.get::<_, i64>(6)? as u64,
                 })
             })
             .map_err(|e| StorageError::Sqlite {

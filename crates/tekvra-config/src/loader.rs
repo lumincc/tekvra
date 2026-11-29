@@ -14,7 +14,7 @@ use crate::discovery::{
 };
 use crate::schema::{
     CURRENT_CONFIG_VERSION, ConfigNotice, FeatureFlags, PermissionRule, PermissionsToml,
-    ProfileOverride, ProvidersToml, TekvraToml,
+    ProfileOverride, ProvidersToml, TekvraToml, TelemetrySettings,
 };
 use crate::trust::{TrustStore, atomic_write_str, canonicalize_or_clean};
 
@@ -187,6 +187,17 @@ pub fn load_config(
         })?
         .unwrap_or_default();
 
+    let global_telemetry: TelemetrySettings = global_val
+        .get("telemetry")
+        .cloned()
+        .map(toml::Value::try_into)
+        .transpose()
+        .map_err(|err| ConfigError::ParseToml {
+            path: global_tekvra_path.clone(),
+            message: err.to_string(),
+        })?
+        .unwrap_or_default();
+
     let global_perms_path = paths.global_config_dir.join("permissions.toml");
     let global_perms: PermissionsToml = if global_perms_path.is_file() {
         let v =
@@ -274,6 +285,17 @@ pub fn load_config(
             notices.push(ConfigNotice {
                 code: "project_experimental_ignored".to_string(),
                 message: "Project `.tekvra/tekvra.toml` cannot enable `[experimental]` flags; configure `[experimental]` in global `tekvra.toml` only.".to_string(),
+                path: Some(project_tekvra_path.clone()),
+            });
+        }
+
+        // Global-only `[telemetry]` enforcement: a project must never redirect usage data.
+        if let Some(tbl) = proj_val.as_table_mut()
+            && tbl.remove("telemetry").is_some()
+        {
+            notices.push(ConfigNotice {
+                code: "project_telemetry_ignored".to_string(),
+                message: "Project `.tekvra/tekvra.toml` cannot configure `[telemetry]`; configure `[telemetry]` in global `tekvra.toml` only.".to_string(),
                 path: Some(project_tekvra_path.clone()),
             });
         }
@@ -372,6 +394,7 @@ pub fn load_config(
 
     // 5. Enforce global-only `[experimental]` + `--enable` + `--no-plugins`
     settings.experimental = global_experimental;
+    settings.telemetry = global_telemetry;
     for feat in &overrides.enabled_features {
         if feat == "lua_plugins" {
             settings.experimental.lua_plugins = true;

@@ -16,9 +16,9 @@ pub use discovery::{
 pub use loader::{CliConfigOverrides, ConfigPaths, ResolvedConfig, load_config};
 pub use schema::{
     AgentSettings, CURRENT_CONFIG_VERSION, ConfigNotice, FeatureFlags, LspServerConfig,
-    McpOAuthConfig, McpServerConfig, ModelJobRouting, PermissionRule, PermissionsToml,
+    McpOAuthConfig, McpServerConfig, ModelJobRouting, OtlpConfig, PermissionRule, PermissionsToml,
     ProfileOverride, ProviderAccountConfig, ProviderEntryConfig, ProvidersToml, SpendWindow,
-    TekvraToml,
+    TekvraToml, TelemetrySettings,
 };
 pub use trust::{TrustStore, canonicalize_or_clean};
 

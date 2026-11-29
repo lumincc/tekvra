@@ -21,6 +21,42 @@ pub struct FeatureFlags {
     pub mcp_sampling: bool,
 }
 
+/// Opt-in usage-metrics export (`[telemetry]`, global only — project tables are ignored).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelemetrySettings {
+    /// OTLP/HTTP JSON metrics export; absent means nothing is exported.
+    pub otlp: Option<OtlpConfig>,
+}
+
+/// OTLP/HTTP JSON collector settings (`[telemetry.otlp]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OtlpConfig {
+    /// Metrics endpoint, e.g. `https://collector.example/v1/metrics`.
+    pub endpoint: String,
+    /// Seconds between exports.
+    pub interval_secs: u64,
+    /// Extra HTTP headers sent with every export.
+    pub headers: BTreeMap<String, String>,
+    /// Environment variable holding a bearer token (`Authorization: Bearer <value>`).
+    pub auth_token_env_var: Option<String>,
+    /// Per-request timeout in seconds.
+    pub timeout_secs: u64,
+}
+
+impl Default for OtlpConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            interval_secs: 300,
+            headers: BTreeMap::new(),
+            auth_token_env_var: None,
+            timeout_secs: 10,
+        }
+    }
+}
+
 /// Role-based model routing table (`[models]`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -205,6 +241,8 @@ pub struct TekvraToml {
     pub profiles: IndexMap<String, ProfileOverride>,
     /// Global-only experimental feature flags.
     pub experimental: FeatureFlags,
+    /// Global-only usage-metrics export settings.
+    pub telemetry: TelemetrySettings,
 }
 
 impl Default for TekvraToml {
@@ -218,6 +256,7 @@ impl Default for TekvraToml {
             lsp_servers: IndexMap::new(),
             profiles: IndexMap::new(),
             experimental: FeatureFlags::default(),
+            telemetry: TelemetrySettings::default(),
         }
     }
 }

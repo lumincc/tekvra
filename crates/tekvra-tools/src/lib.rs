@@ -13,6 +13,7 @@ pub mod permissions;
 pub mod powershell_syntax;
 pub mod pty;
 pub mod registry;
+pub mod telemetry;
 pub mod web_and_code;
 pub mod web_search;
 
