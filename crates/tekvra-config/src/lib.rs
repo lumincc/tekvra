@@ -10,8 +10,10 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub use discovery::{
-    InstructionDoc, SkillDiscovery, SkillMetadata, discover_instructions, discover_skills,
-    find_git_root, load_skill_body, merge_instructions_markdown, strip_yaml_frontmatter,
+    InstructionDoc, MAX_MARKDOWN_COMMAND_BYTES, MarkdownCommand, MarkdownCommandDiscovery,
+    SkillDiscovery, SkillMetadata, discover_instructions, discover_markdown_commands,
+    discover_skills, find_git_root, is_valid_command_name, load_skill_body,
+    merge_instructions_markdown, strip_yaml_frontmatter,
 };
 pub use loader::{CliConfigOverrides, ConfigPaths, ResolvedConfig, load_config};
 pub use schema::{

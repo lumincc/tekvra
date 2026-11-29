@@ -44,6 +44,15 @@ Inside the TUI, `/trust <status|allow|revoke>` dispatches the same operations ag
 - Project-scope packages (`<repo>/.agents/skills/`, `<repo>/.claude/skills/`) are withheld until the folder is trusted: the loader emits `untrusted_project_skills_withheld` ("Withheld {n} project skill(s) until folder trust is granted.") and `/skill`, `--skill`, the `<available_skills>` roster, TUI completion, `skills/list`, and the model's `skill` tool all see one trusted roster. `/trust allow` followed by `/reload` makes them available in-session without a restart; a global skill shadowed by a withheld project skill stays visible.
 - The model loads a skill itself with the `skill { name }` tool (the exact `<skill_instructions>` block `/skill` injects, bounded at 64 KiB); `/reload` re-runs discovery, re-evaluates folder trust, and refreshes `/skill` completion (see `docs/tools-and-permissions.md`).
 
+## Markdown Commands
+
+Reusable prompts can live as Markdown files:
+
+- `<repo>/.tekvra/commands/<name>.md` (project scope) and `~/.config/tekvra/commands/<name>.md` (global scope), where `<name>` matches `[a-z0-9_-]+`.
+- Optional frontmatter sets `description` (shown in `/help` and completion) and `argument-hint`; everything after the frontmatter is the body, capped at 64 KiB.
+- Typing `/<name> [args]` submits the body as a normal user prompt with `$ARGUMENTS` replaced by the raw argument text (empty when omitted).
+- Precedence is built-in → plugin → Markdown; a Markdown command colliding with an earlier source is dropped with a `command_name_conflict` notice. Project-scope commands are withheld until the folder is trusted (`untrusted_project_commands_withheld`), like other project-controlled content.
+
 ## External MCP Servers (`[mcp_servers.<name>]`)
 
 Trusted `tekvra.toml` files can configure child-process `stdio` or remote HTTP JSON-RPC 2.0 MCP servers:

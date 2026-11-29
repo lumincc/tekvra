@@ -10,18 +10,19 @@ use std::sync::{Arc, Mutex};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use tekvra_core::SubagentEntry;
+use tekvra_core::{FrameSnapshot, SubagentEntry};
 use tekvra_protocol::tools::{TodoItem, TodoStatus};
 use tekvra_protocol::{
     ApprovalPrompt, ApprovalResolution, ApprovalScope, GrantLifetime, InputDeliveryMode,
     KeymapSpec, PermissionMode, QUEUE_MAX_ITEMS, QueueChange, QueueEdit, QueuedPrompt,
-    ScopeLadderOption, SessionCommand, SessionEvent, ToolOutput,
+    ScopeLadderOption, SessionCommand, SessionEvent, TokenUsage, ToolOutput,
 };
 use tekvra_storage::RolloutRecord;
 use tekvra_tui::app::todo_status_segment;
 use tekvra_tui::{
-    ActiveOverlay, BUILTIN_SLASH_COMMANDS, CodeHighlighter, SearchOverlayState, ToolCardState,
-    TranscriptEntry, TuiApp, TuiCommand, TuiRuntimeHooks, build_completion_popup, render_tool_card,
+    ActiveOverlay, BUILTIN_SLASH_COMMANDS, CodeHighlighter, MarkdownCommandSpec, PermissionsReport,
+    SearchOverlayState, ToolCardState, TranscriptEntry, TuiApp, TuiCommand, TuiRuntimeHooks,
+    build_completion_popup, render_tool_card,
 };
 
 fn render_screen_text(app: &TuiApp, width: u16, height: u16) -> String {
@@ -2219,4 +2220,528 @@ fn turn_refused_renders_a_warning_banner() {
     });
     assert_eq!(last_banner_tag(&app), Some("warning"));
     assert_eq!(last_banner(&app), Some("Spend cap reached: $5.00 of $5.00"));
+}
+
+fn context_overlay(app: &TuiApp) -> &tekvra_tui::ContextOverlayState {
+    match &app.overlay {
+        ActiveOverlay::Context(context) => context,
+        other => panic!("expected /context overlay, got {other:?}"),
+    }
+}
+
+fn permissions_overlay(app: &TuiApp) -> &tekvra_tui::PermissionsOverlayState {
+    match &app.overlay {
+        ActiveOverlay::Permissions(permissions) => permissions,
+        other => panic!("expected /permissions overlay, got {other:?}"),
+    }
+}
+
+#[test]
+fn context_overlay_reports_frame_composition_and_closes_read_only() {
+    let mut app = TuiApp::new("thr_ctx_01", "openai/gpt-5.4-codex", PermissionMode::Build);
+    app.set_model_catalog(Vec::new(), 200_000);
+
+    // Before the first request there is no snapshot: the overlay says so.
+    assert_eq!(
+        submit_text(&mut app, "/context", KeyModifiers::NONE),
+        TuiCommand::Noop
+    );
+    let screen = render_screen_text(&app, 140, 40);
+    assert!(
+        screen
+            .contains("no request yet — the frame snapshot appears after the first model request."),
+        "{screen}"
+    );
+    assert_eq!(context_overlay(&app).frame, None);
+
+    // Close: no state change.
+    let transcript_before = app.main_transcript.len();
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        TuiCommand::Noop
+    );
+    assert!(matches!(app.overlay, ActiveOverlay::None));
+    assert_eq!(app.main_transcript.len(), transcript_before);
+
+    // Scripted turn: user prompt + assistant reply.
+    let _ = submit_text(&mut app, "hello", KeyModifiers::NONE);
+    app.apply_session_event(SessionEvent::ItemStarted {
+        thread_id: "thr_ctx_01".to_string(),
+        turn_id: "turn_1".to_string(),
+        item_id: "item_1".to_string(),
+        kind: "agent_message".to_string(),
+    });
+    app.apply_session_event(SessionEvent::ItemCompleted {
+        thread_id: "thr_ctx_01".to_string(),
+        turn_id: "turn_1".to_string(),
+        item_id: "item_1".to_string(),
+        text: "hi".to_string(),
+        tool_output: None,
+    });
+    let transcript_messages = app.main_transcript.len();
+    assert_eq!(transcript_messages, 2);
+    app.set_frame_snapshot(Some(FrameSnapshot {
+        generation: 3,
+        developer_hash: "abcdef0123456789abcdef".to_string(),
+        message_hashes: Vec::new(),
+        tools_hash: "0123456789abcdef0123".to_string(),
+        uses_apply_patch: true,
+        developer_prefix_bytes: 4096,
+        tools_bytes: 2048,
+        message_count: transcript_messages,
+        message_bytes: 8192,
+        estimated_tokens: 3000,
+    }));
+
+    assert_eq!(
+        submit_text(&mut app, "/context", KeyModifiers::NONE),
+        TuiCommand::Noop
+    );
+    let lines = context_overlay(&app).lines();
+    assert!(lines.len() <= 40, "{lines:?}");
+    let text = lines.join("\n");
+    assert!(text.contains("model: openai/gpt-5.4-codex"), "{text}");
+    assert!(text.contains("context window: 200000 tokens"), "{text}");
+    assert!(
+        text.contains("developer prefix: 4096 B (hash abcdef01)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("tools: 2048 B · family apply_patch (hash 01234567)"),
+        "{text}"
+    );
+    assert!(text.contains("messages: 2 · 8192 B"), "{text}");
+    assert!(
+        text.contains("estimated tokens: 3000 · 1.5% of window"),
+        "{text}"
+    );
+    assert!(
+        text.contains("compaction trigger: 160000 tokens (80% of window)"),
+        "{text}"
+    );
+    assert!(text.contains("generation: 3"), "{text}");
+    assert!(text.contains("session: thr_ctx_01"), "{text}");
+
+    let screen = render_screen_text(&app, 140, 40);
+    assert!(screen.contains("developer prefix: 4096 B"), "{screen}");
+
+    // Closing leaves every session field untouched.
+    let usage_before = app.usage;
+    let mode_before = app.mode;
+    let generation_before = app.frame_snapshot.as_ref().map(|s| s.generation);
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(app.overlay, ActiveOverlay::None));
+    assert_eq!(app.usage, usage_before);
+    assert_eq!(app.mode, mode_before);
+    assert_eq!(
+        app.frame_snapshot.as_ref().map(|s| s.generation),
+        generation_before
+    );
+    assert_eq!(app.main_transcript.len(), transcript_messages);
+}
+
+#[test]
+fn usage_overlay_matches_status_cost_caps_rollup_and_refreshes_on_open() {
+    let mut app = TuiApp::new(
+        "thr_usage_01",
+        "openai/gpt-5.4-codex",
+        PermissionMode::Build,
+    );
+    app.set_model_catalog(Vec::new(), 200_000);
+    app.usage = TokenUsage {
+        input_tokens: 12_345,
+        cached_input_tokens: 2_000,
+        output_tokens: 678,
+        reasoning_tokens: 90,
+        cost_usd: 0.1234,
+    };
+    let calls = Arc::new(Mutex::new(0usize));
+    let counter = Arc::clone(&calls);
+    app.set_usage_report(Box::new(move || {
+        let mut n = counter.lock().unwrap();
+        *n += 1;
+        format!("ROLLUP_CALL_{n}\nmodel-a 1 2 3 4 $0.5000")
+    }));
+
+    // The status bar renders the same `${:.4}` cost the overlay does.
+    let status_screen = render_screen_text(&app, 140, 30);
+    assert!(status_screen.contains("$0.1234"), "{status_screen}");
+
+    assert_eq!(
+        submit_text(&mut app, "/usage", KeyModifiers::NONE),
+        TuiCommand::Noop
+    );
+    let screen = render_screen_text(&app, 140, 40);
+    assert_eq!(screen.matches("$0.1234").count(), 2, "{screen}");
+    assert!(screen.contains("cost: $0.1234"), "{screen}");
+    assert_eq!(screen.matches("ROLLUP_CALL_1").count(), 1, "{screen}");
+    assert!(screen.contains("global rollup (tekvra usage):"), "{screen}");
+
+    // Reopening calls the host again and shows the refreshed text.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(
+        submit_text(&mut app, "/usage", KeyModifiers::NONE),
+        TuiCommand::Noop
+    );
+    let refreshed = render_screen_text(&app, 140, 40);
+    assert!(refreshed.contains("ROLLUP_CALL_2"), "{refreshed}");
+    assert!(!refreshed.contains("ROLLUP_CALL_1"), "{refreshed}");
+
+    // The rollup body is bounded even if a host returns too many lines.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.set_usage_report(Box::new(|| {
+        (0..35)
+            .map(|i| format!("row-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }));
+    assert_eq!(
+        submit_text(&mut app, "/usage", KeyModifiers::NONE),
+        TuiCommand::Noop
+    );
+    let capped = match &app.overlay {
+        ActiveOverlay::Usage(usage) => usage.lines().join("\n"),
+        other => panic!("expected /usage overlay, got {other:?}"),
+    };
+    assert!(capped.contains("row-29"), "{capped}");
+    assert!(!capped.contains("row-30"), "{capped}");
+    assert!(capped.contains("… 5 more rollup lines"), "{capped}");
+    assert_eq!(*calls.lock().unwrap(), 2);
+}
+
+#[test]
+fn permissions_overlay_shows_mode_rules_grants_and_trust() {
+    let mut app = TuiApp::new("thr_perm_01", "openai/gpt-5.4-codex", PermissionMode::Auto);
+    app.set_permissions_report(Box::new(|| PermissionsReport {
+        rules: vec![
+            "deny exec_command `rm -rf *` [global]".to_string(),
+            "allow exec_command `cargo test` [project]".to_string(),
+        ],
+        grants: vec![
+            "project prefix `cargo test`".to_string(),
+            "global url `https://example.com`".to_string(),
+        ],
+        trust: "trusted /work/repo".to_string(),
+        untrusted_note: None,
+    }));
+    assert_eq!(
+        submit_text(&mut app, "/permissions", KeyModifiers::NONE),
+        TuiCommand::Noop
+    );
+    let screen = render_screen_text(&app, 140, 40);
+    assert!(screen.contains("mode: Auto"), "{screen}");
+    assert!(
+        screen.contains("deny exec_command `rm -rf *` [global]"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("allow exec_command `cargo test` [project]"),
+        "{screen}"
+    );
+    assert!(screen.contains("project prefix `cargo test`"), "{screen}");
+    assert!(screen.contains("trust: trusted /work/repo"), "{screen}");
+
+    // Closing changes nothing.
+    let usage_before = app.usage;
+    let mode_before = app.mode;
+    let transcript_before = app.main_transcript.len();
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(app.overlay, ActiveOverlay::None));
+    assert_eq!(app.usage, usage_before);
+    assert_eq!(app.mode, mode_before);
+    assert_eq!(app.main_transcript.len(), transcript_before);
+}
+
+#[test]
+fn permissions_overlay_untrusted_withholds_project_rules_and_caps_the_list() {
+    let mut app = TuiApp::new("thr_perm_02", "openai/gpt-5.4-codex", PermissionMode::Build);
+    app.set_permissions_report(Box::new(|| PermissionsReport {
+        rules: vec!["deny exec_command `git push --force` [global]".to_string()],
+        grants: Vec::new(),
+        trust: "untrusted /work/repo".to_string(),
+        untrusted_note: Some(
+            "project rules other than `deny` and project commands are withheld until the folder is trusted; project `deny` rules remain enforced."
+                .to_string(),
+        ),
+    }));
+    assert_eq!(
+        submit_text(&mut app, "/permissions", KeyModifiers::NONE),
+        TuiCommand::Noop
+    );
+    let screen = render_screen_text(&app, 160, 40);
+    assert!(screen.contains("trust: untrusted /work/repo"), "{screen}");
+    assert!(screen.contains("project commands are withheld"), "{screen}");
+    assert!(
+        screen.contains("deny exec_command `git push --force` [global]"),
+        "{screen}"
+    );
+    assert!(!screen.contains("[project]"), "{screen}");
+
+    // 45 rules collapse to 40 rows plus `… 5 more`.
+    let _ = app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.set_permissions_report(Box::new(|| PermissionsReport {
+        rules: (0..45)
+            .map(|i| format!("deny tool{i} `pattern{i}` [global]"))
+            .collect(),
+        grants: Vec::new(),
+        trust: "trusted /work/repo".to_string(),
+        untrusted_note: None,
+    }));
+    let _ = submit_text(&mut app, "/permissions", KeyModifiers::NONE);
+    let lines = permissions_overlay(&app).lines();
+    assert_eq!(
+        lines.iter().filter(|line| line.starts_with("  ")).count(),
+        40,
+        "{lines:?}"
+    );
+    assert!(lines.iter().any(|line| line == "… 5 more"), "{lines:?}");
+    assert!(
+        !lines.iter().any(|line| line.contains("tool44")),
+        "{lines:?}"
+    );
+}
+
+fn markdown_spec(
+    name: &str,
+    description: &str,
+    argument_hint: &str,
+    body: &str,
+) -> MarkdownCommandSpec {
+    MarkdownCommandSpec {
+        name: name.to_string(),
+        description: description.to_string(),
+        argument_hint: argument_hint.to_string(),
+        body: body.to_string(),
+        scope: "project".to_string(),
+    }
+}
+
+#[test]
+fn markdown_commands_expand_dispatch_complete_and_list_in_help() {
+    let mut app = TuiApp::new("thr_md_01", "openai/gpt-5.4-codex", PermissionMode::Build);
+    app.set_extra_slash_commands(vec![("deploy".to_string(), "Deploy it".to_string())]);
+    app.set_markdown_commands(vec![
+        markdown_spec(
+            "review-diff",
+            "Review the diff",
+            "<branch>",
+            "Review the diff against $ARGUMENTS and list issues by file.",
+        ),
+        markdown_spec("release", "Draft release notes", "", "Draft release notes."),
+        markdown_spec("usage", "Shadowed built-in", "", "Should never run."),
+        markdown_spec("deploy", "Shadowed plugin", "", "Should never run."),
+    ]);
+
+    // Precedence: built-in and plugin names win; colliding Markdown commands are dropped once.
+    assert_eq!(
+        app.active_markdown_commands
+            .iter()
+            .map(|command| command.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["review-diff", "release"]
+    );
+    let conflicts: Vec<&str> = app
+        .main_transcript
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptEntry::SystemBanner { text, .. }
+                if text.contains("command_name_conflict") =>
+            {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(conflicts.len(), 2, "{conflicts:?}");
+    assert!(
+        conflicts.iter().any(|text| text.contains("`usage`")),
+        "{conflicts:?}"
+    );
+    assert!(
+        conflicts
+            .iter()
+            .any(|text| text.contains("`deploy`") && text.contains("plugin")),
+        "{conflicts:?}"
+    );
+
+    // Completion and `/help` come from the same dynamic roster.
+    app.input_buffer.clear();
+    app.cursor_byte_pos = 0;
+    type_text(&mut app, "/rev");
+    let popup = app.completion.as_ref().expect("markdown completion popup");
+    assert!(
+        popup
+            .candidates
+            .iter()
+            .any(|candidate| candidate.label == "/review-diff"),
+        "{:?}",
+        popup.candidates
+    );
+    app.input_buffer.clear();
+    app.cursor_byte_pos = 0;
+    app.completion = None;
+    let _ = submit_text(&mut app, "/help", KeyModifiers::NONE);
+    let help = last_banner(&app).expect("help banner");
+    assert!(help.contains("Custom commands:"), "{help}");
+    assert!(
+        help.contains("/review-diff <branch> — Review the diff"),
+        "{help}"
+    );
+    assert!(help.contains("/release — Draft release notes"), "{help}");
+
+    // `$ARGUMENTS` substitution submits the exact expanded prompt through `SubmitInput`.
+    match submit_text(&mut app, "/review-diff main", KeyModifiers::NONE) {
+        TuiCommand::Session(SessionCommand::SubmitInput {
+            prompt, delivery, ..
+        }) => {
+            assert_eq!(
+                prompt,
+                "Review the diff against main and list issues by file."
+            );
+            assert_eq!(delivery, InputDeliveryMode::Next);
+        }
+        other => panic!("expected SubmitInput, got {other:?}"),
+    }
+    assert!(matches!(
+        app.main_transcript.last(),
+        Some(TranscriptEntry::UserMessage(text))
+            if text == "Review the diff against main and list issues by file."
+    ));
+
+    // Empty arguments replace `$ARGUMENTS` with the empty string.
+    match submit_text(&mut app, "/review-diff", KeyModifiers::NONE) {
+        TuiCommand::Session(SessionCommand::SubmitInput { prompt, .. }) => {
+            assert_eq!(prompt, "Review the diff against  and list issues by file.");
+        }
+        other => panic!("expected SubmitInput, got {other:?}"),
+    }
+
+    // Shadows: the plugin command still routes to the plugin host; the built-in opens its overlay.
+    assert_eq!(
+        submit_text(&mut app, "/deploy prod", KeyModifiers::NONE),
+        TuiCommand::InvokePluginCommand {
+            name: "deploy".to_string(),
+            args: "prod".to_string(),
+        }
+    );
+    assert_eq!(
+        submit_text(&mut app, "/usage", KeyModifiers::NONE),
+        TuiCommand::Noop
+    );
+    assert!(matches!(app.overlay, ActiveOverlay::Usage(_)));
+}
+
+#[test]
+fn shell_block_dispatches_streams_binds_cancels_and_renders() {
+    let mut app = TuiApp::new("thr_sh_01", "openai/gpt-5.4-codex", PermissionMode::Build);
+    type_text(&mut app, "!cargo test");
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        TuiCommand::Session(SessionCommand::RunShell {
+            command_line: "cargo test".to_string(),
+        })
+    );
+    assert!(app.input_buffer.is_empty());
+    assert!(matches!(
+        app.main_transcript.last(),
+        Some(TranscriptEntry::ShellBlock { command, running: true, shell_id, .. })
+            if command == "cargo test" && shell_id.is_empty()
+    ));
+
+    // The actor's leading empty `ShellOutput` binds the id before any text arrives.
+    app.apply_session_event(SessionEvent::ShellOutput {
+        shell_id: "sh_1".to_string(),
+        chunk: String::new(),
+    });
+    assert_eq!(app.running_shell_id(), Some("sh_1".to_string()));
+    app.apply_session_event(SessionEvent::ShellOutput {
+        shell_id: "sh_1".to_string(),
+        chunk: "running 2 tests\n".to_string(),
+    });
+    app.apply_session_event(SessionEvent::ShellOutput {
+        shell_id: "sh_1".to_string(),
+        chunk: "test result: ok\n".to_string(),
+    });
+    let running_screen = render_screen_text(&app, 120, 30);
+    assert!(
+        running_screen.contains("cargo test [running…]"),
+        "{running_screen}"
+    );
+    assert!(
+        running_screen.contains("running 2 tests"),
+        "{running_screen}"
+    );
+    assert!(
+        running_screen.contains("test result: ok"),
+        "{running_screen}"
+    );
+
+    // `Ctrl-C` while the block runs cancels that shell instead of interrupting or quitting.
+    assert_eq!(
+        app.handle_key(ctrl('c')),
+        TuiCommand::Session(SessionCommand::CancelShell {
+            shell_id: "sh_1".to_string(),
+        })
+    );
+    app.apply_session_event(SessionEvent::ShellCompleted {
+        shell_id: "sh_1".to_string(),
+        exit_code: None,
+        status: "cancelled".to_string(),
+    });
+    assert_eq!(app.running_shell_id(), None);
+    let cancelled_screen = render_screen_text(&app, 120, 30);
+    assert!(
+        cancelled_screen.contains("cargo test [cancelled]"),
+        "{cancelled_screen}"
+    );
+    assert!(
+        cancelled_screen.contains("test result: ok"),
+        "{cancelled_screen}"
+    );
+
+    // A second shell finishes with its exit code, and nothing leaks into the next prompt.
+    type_text(&mut app, "!echo hi");
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        TuiCommand::Session(SessionCommand::RunShell {
+            command_line: "echo hi".to_string(),
+        })
+    );
+    app.apply_session_event(SessionEvent::ShellOutput {
+        shell_id: "sh_2".to_string(),
+        chunk: String::new(),
+    });
+    app.apply_session_event(SessionEvent::ShellOutput {
+        shell_id: "sh_2".to_string(),
+        chunk: "hi\n".to_string(),
+    });
+    app.apply_session_event(SessionEvent::ShellCompleted {
+        shell_id: "sh_2".to_string(),
+        exit_code: Some(0),
+        status: "completed".to_string(),
+    });
+    let finished_screen = render_screen_text(&app, 120, 30);
+    assert!(
+        finished_screen.contains("echo hi [exit 0]"),
+        "{finished_screen}"
+    );
+
+    match submit_text(&mut app, "next question", KeyModifiers::NONE) {
+        TuiCommand::Session(SessionCommand::SubmitInput { prompt, .. }) => {
+            assert_eq!(prompt, "next question");
+            assert!(!prompt.contains("cargo test"));
+        }
+        other => panic!("expected SubmitInput, got {other:?}"),
+    }
+
+    // A bare `!` is a usage banner and never reaches the actor.
+    assert_eq!(
+        submit_text(&mut app, "!", KeyModifiers::NONE),
+        TuiCommand::Noop
+    );
+    assert!(
+        last_banner(&app)
+            .expect("usage banner")
+            .contains("Usage: `!<command>`")
+    );
 }

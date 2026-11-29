@@ -21,11 +21,13 @@ pub use cards::{ToolCardState, render_tool_card};
 pub use highlight::{CodeHighlighter, highlight_unified_diff};
 pub use markdown::render_markdown_lines;
 pub use modals::{
-    ApprovalModalState, BUILTIN_SLASH_COMMANDS, BuiltinSlashCommand, CompletionCandidate,
-    CompletionKind, CompletionPopupState, ModelPickerState, QuestionModalState, QueueEditDraft,
+    ApprovalModalState, BUILTIN_SLASH_COMMANDS, BuiltinSlashCommand, CONTEXT_OVERLAY_MAX_LINES,
+    CompletionCandidate, CompletionKind, CompletionPopupState, ContextOverlayState,
+    MarkdownCommandSpec, ModelPickerState, PERMISSIONS_OVERLAY_MAX_ENTRIES,
+    PermissionsOverlayState, PermissionsReport, QuestionModalState, QueueEditDraft,
     QueueOverlayState, RevertOverlayState, RevertPreviewItem, SearchOverlayState,
-    SessionsOverlayState, TasksOverlayState, TrustUiCommand, build_completion_popup,
-    is_excluded_mention_path,
+    SessionsOverlayState, TasksOverlayState, TrustUiCommand, UsageOverlayState,
+    build_completion_popup, expand_markdown_body, is_excluded_mention_path,
 };
 
 /// Errors produced by `tekvra-tui`.

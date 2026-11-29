@@ -21,7 +21,7 @@ use tekvra_core::{
     run_code_review, spawn_session,
 };
 use tekvra_lua::{LuaHostOptions, PluginHost};
-use tekvra_protocol::PermissionMode;
+use tekvra_protocol::{ApprovalScope, GrantLifetime, PermissionMode};
 use tekvra_providers::{
     AccountCandidate, AccountPin, AccountPool, CredentialStore, HttpProviderDriver,
     LoopbackOAuthListener, ModelRouter, OAuthProviderEndpoints, ProviderDriver, ProviderRegistry,
@@ -1183,6 +1183,28 @@ async fn launch_interactive_tui(
     let review_router = router.clone();
     let review_driver = Arc::clone(&driver);
     let review_agent_cfg = resolved.settings.agent.clone();
+    // Inspector state captured before `resolved` moves into the switch-session hook.
+    let markdown_commands: Vec<tekvra_tui::MarkdownCommandSpec> = resolved
+        .markdown_commands
+        .iter()
+        .map(|command| tekvra_tui::MarkdownCommandSpec {
+            name: command.name.clone(),
+            description: command.description.clone(),
+            argument_hint: command.argument_hint.clone(),
+            body: command.body.clone(),
+            scope: command.scope.clone(),
+        })
+        .collect();
+    let perms_state_dir = resolved.paths.state_dir.clone();
+    let perms_global_file = resolved.paths.global_config_dir.join("permissions.toml");
+    let perms_project_file = resolved
+        .project_root
+        .join(".tekvra")
+        .join("permissions.toml");
+    let perms_project_root = resolved.project_root.clone();
+    let perms_trusted = resolved.project_trusted;
+    let usage_index = Arc::clone(&state_index);
+    let grants_index = Arc::clone(&state_index);
 
     let sw_resolved = resolved;
     let sw_router = router;
@@ -1270,6 +1292,56 @@ async fn launch_interactive_tui(
         on_mcp_auth: Some(Box::new(move |action, server, notices| {
             start_mcp_auth(action, server, &mcp_for_auth, notices)
         })),
+        on_usage_report: Some(Box::new(move || {
+            const MAX_ROWS: usize = 20;
+            let index = usage_index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let rows = match index.usage_aggregate(None, tekvra_storage::UsageGroupBy::Model) {
+                Ok(rows) => rows,
+                Err(err) => return format!("global usage unavailable: {err}"),
+            };
+            let total = rows.len();
+            let shown = rows.len().min(MAX_ROWS);
+            let mut text = ops::format_usage_table(&rows[..shown]);
+            if total > shown {
+                text.push_str(&format!("… {} more model/role rows\n", total - shown));
+            }
+            text.push_str("see `tekvra usage` for all rows\n");
+            text
+        })),
+        on_permissions_report: Some(Box::new(move || {
+            let canonical = tekvra_config::canonicalize_or_clean(&perms_project_root);
+            let trusted = tekvra_config::TrustStore::load(&perms_state_dir)
+                .map(|store| store.is_trusted(&canonical))
+                .unwrap_or(false);
+            let mut rules = permission_rule_lines(&perms_global_file, "global", true);
+            rules.extend(permission_rule_lines(
+                &perms_project_file,
+                "project",
+                perms_trusted,
+            ));
+            let grants = grants_index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .load_permission_grants(&canonical)
+                .map(|grants| grants.iter().map(format_stored_grant).collect())
+                .unwrap_or_default();
+            tekvra_tui::PermissionsReport {
+                rules,
+                grants,
+                trust: format!(
+                    "{} {}",
+                    if trusted { "trusted" } else { "untrusted" },
+                    canonical.display()
+                ),
+                untrusted_note: (!trusted).then(|| {
+                    "project rules other than `deny` and project commands are withheld until the folder is trusted; project `deny` rules remain enforced.".to_string()
+                }),
+            }
+        })),
+        markdown_commands,
+        compaction: CompactionConfig::default(),
         on_run_review: Some(Box::new(move |target| {
             let cwd_cl = review_cwd.clone();
             let router_cl = review_router.clone();
@@ -1332,6 +1404,68 @@ async fn launch_interactive_tui(
 
     tekvra_tui::run_fullscreen_tui(handle, state_index, snapshots, hooks).await?;
     Ok(())
+}
+
+/// Renders `permissions.toml` rules as ``<action> <tool> `<pattern>` [<scope>]``.
+///
+/// Project rules mirror the loader's trust gate: an untrusted project contributes only `deny`
+/// rules (the loader keeps them enforced and withholds everything else).
+fn permission_rule_lines(path: &Path, scope: &str, include_non_deny: bool) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = raw.parse::<toml_edit::DocumentMut>() else {
+        return Vec::new();
+    };
+    let Some(rules) = doc
+        .get("rules")
+        .and_then(toml_edit::Item::as_array_of_tables)
+    else {
+        return Vec::new();
+    };
+    rules
+        .iter()
+        .filter_map(|rule| {
+            let action = rule
+                .get("action")
+                .and_then(toml_edit::Item::as_str)
+                .unwrap_or("ask");
+            if !include_non_deny && action != "deny" {
+                return None;
+            }
+            let tool = rule
+                .get("tool")
+                .and_then(toml_edit::Item::as_str)
+                .unwrap_or("*");
+            let pattern = rule
+                .get("pattern")
+                .and_then(toml_edit::Item::as_str)
+                .unwrap_or("*");
+            Some(format!("{action} {tool} `{pattern}` [{scope}]"))
+        })
+        .collect()
+}
+
+/// Renders one persisted grant as `<lifetime> <scope>`.
+fn format_stored_grant(grant: &tekvra_storage::StoredPermissionGrant) -> String {
+    let lifetime = match grant.lifetime {
+        GrantLifetime::Global => "global",
+        GrantLifetime::Project => "project",
+        GrantLifetime::Conversation => "conversation",
+        GrantLifetime::Once => "once",
+    };
+    format!("{lifetime} {}", format_approval_scope(&grant.scope))
+}
+
+fn format_approval_scope(scope: &ApprovalScope) -> String {
+    match scope {
+        ApprovalScope::ExactCommand { command } => format!("exact `{command}`"),
+        ApprovalScope::CommandPrefix { tokens } => format!("prefix `{}`", tokens.join(" ")),
+        ApprovalScope::PathPrefix { path } => format!("path `{}`", path.display()),
+        ApprovalScope::UrlPrefix { prefix } => format!("url `{prefix}`"),
+        ApprovalScope::McpTool { server, tool } => format!("mcp `{server}/{tool}`"),
+        ApprovalScope::SessionTool { tool } => format!("session tool `{tool}`"),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

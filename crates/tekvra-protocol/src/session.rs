@@ -173,6 +173,18 @@ pub enum SessionCommand {
     /// Only interactive resume hosts (`tekvra resume` and the TUI `/resume` switch) send this;
     /// the actor enforces `agent.resume_interrupted` and fires at most once per spawn.
     ContinueInterrupted,
+    /// Run a user-initiated `!` shell command outside the model frame.
+    RunShell {
+        /// Raw command line, executed through the platform shell after the normal ladder.
+        ///
+        /// Named `command_line` because `SessionCommand` is internally tagged on `command`.
+        command_line: String,
+    },
+    /// Cancel a running user shell command.
+    CancelShell {
+        /// Correlating shell id from the `!` dispatch.
+        shell_id: String,
+    },
     /// Resolve a pending permission prompt.
     ResolveApproval {
         /// Correlating approval request id.
@@ -393,6 +405,22 @@ pub enum SessionEvent {
         removed: Vec<String>,
         /// Project-scope skill count withheld until the folder is trusted.
         withheld: usize,
+    },
+    /// A user-initiated `!` shell command produced output (bounded; not part of the frame).
+    ShellOutput {
+        /// Correlating shell id.
+        shell_id: String,
+        /// Incremental stdout/stderr chunk.
+        chunk: String,
+    },
+    /// A user-initiated `!` shell command finished, was cancelled, or failed to start.
+    ShellCompleted {
+        /// Correlating shell id.
+        shell_id: String,
+        /// Process exit code when the child exited normally.
+        exit_code: Option<i32>,
+        /// `completed`, `cancelled`, or `failed`.
+        status: String,
     },
     /// A session message-queue snapshot after a change (always the full ordered queue).
     QueueUpdated {

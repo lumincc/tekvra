@@ -3679,3 +3679,31 @@ async fn tool_json_repair_off_skips_repair_and_notice() {
         "the tool reports its usual missing-argument error: {followup}"
     );
 }
+
+#[test]
+fn frame_snapshot_reports_prompt_composition() {
+    let tools = vec![tekvra_providers::ToolDefinition {
+        name: "file_read".to_string(),
+        description: "Read a file".to_string(),
+        parameters: json!({ "type": "object" }),
+    }];
+    let mut frame = Frame::new("DEVELOPER PREFIX BODY", tools, false);
+
+    let empty = frame.snapshot();
+    assert_eq!(empty.message_count, 0);
+    assert_eq!(empty.message_bytes, 0);
+    assert!(empty.developer_prefix_bytes > 0, "prefix bytes are counted");
+    assert!(empty.tools_bytes > 0, "tool roster bytes are counted");
+    assert_eq!(empty.estimated_tokens, frame.estimated_tokens());
+
+    frame.push_message(ProviderMessage::user_text("hello frame"));
+    let filled = frame.snapshot();
+    assert_eq!(filled.message_count, 1);
+    assert!(filled.message_bytes > 0);
+    assert!(
+        filled.estimated_tokens > empty.estimated_tokens,
+        "an appended message raises the estimate"
+    );
+    assert_eq!(filled.estimated_tokens, frame.estimated_tokens());
+    assert!(filled.estimated_tokens >= 1);
+}

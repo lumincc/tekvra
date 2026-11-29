@@ -1,4 +1,5 @@
-//! Hierarchical `AGENTS.md` / `AGENTS.override.md` instruction discovery and `SKILL.md` scanning.
+//! Hierarchical `AGENTS.md` / `AGENTS.override.md` instruction discovery, `SKILL.md` scanning,
+//! and Markdown slash-command discovery.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -7,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::ConfigError;
+use crate::schema::ConfigNotice;
 use crate::trust::canonicalize_or_clean;
 
 /// Single discovered instruction file (`AGENTS.md` or `AGENTS.override.md`).
@@ -250,4 +252,200 @@ pub fn load_skill_body(skill: &SkillMetadata) -> Result<String, ConfigError> {
         source,
     })?;
     Ok(strip_yaml_frontmatter(&raw))
+}
+
+/// Maximum accepted body size of a Markdown command file (64 KiB).
+pub const MAX_MARKDOWN_COMMAND_BYTES: usize = 64 * 1024;
+
+/// A discovered Markdown slash command backed by `<dir>/commands/<name>.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkdownCommand {
+    /// Command name (file stem), restricted to `[a-z0-9_-]+`.
+    pub name: String,
+    /// Completion/`/help` description from optional frontmatter `description`.
+    pub description: String,
+    /// Optional frontmatter `argument-hint` shown next to `/<name>`.
+    pub argument_hint: String,
+    /// Markdown body with frontmatter removed; `$ARGUMENTS` is expanded at submit.
+    pub body: String,
+    /// Path to the discovered `.md` file.
+    pub path: PathBuf,
+    /// Origin (`"global"` or `"project"`).
+    pub scope: String,
+}
+
+/// Result of Markdown command discovery.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MarkdownCommandDiscovery {
+    /// Available commands, name-sorted (project commands override global ones).
+    pub commands: Vec<MarkdownCommand>,
+    /// Number of project command files withheld because the project is untrusted.
+    pub withheld: usize,
+    /// Non-fatal notices for skipped files (invalid names, oversized bodies).
+    pub notices: Vec<ConfigNotice>,
+}
+
+/// Discovers `/<name>` Markdown commands from `<global_config_dir>/commands/*.md` (scope
+/// `global`) and `<project_root>/.tekvra/commands/*.md` (scope `project`).
+///
+/// Only `<name>.md` stems matching `[a-z0-9_-]+` are accepted. Files larger than
+/// [`MAX_MARKDOWN_COMMAND_BYTES`] are skipped. Optional frontmatter supplies `description` and
+/// `argument-hint`; unknown keys are ignored and a missing block is allowed.
+///
+/// When `project_trusted` is `false`, project command files are never read: their count is
+/// reported in [`MarkdownCommandDiscovery::withheld`] and no project command can shadow a global
+/// command of the same name.
+#[must_use]
+pub fn discover_markdown_commands(
+    global_config_dir: &Path,
+    project_root: &Path,
+    project_trusted: bool,
+) -> MarkdownCommandDiscovery {
+    let mut discovery = MarkdownCommandDiscovery::default();
+    let mut by_name: BTreeMap<String, MarkdownCommand> = BTreeMap::new();
+
+    scan_command_dir(
+        &global_config_dir.join("commands"),
+        "global",
+        &mut by_name,
+        &mut discovery.notices,
+    );
+
+    let project_commands = project_root.join(".tekvra").join("commands");
+    if project_commands.is_dir() {
+        if project_trusted {
+            scan_command_dir(
+                &project_commands,
+                "project",
+                &mut by_name,
+                &mut discovery.notices,
+            );
+        } else {
+            discovery.withheld = count_command_files(&project_commands);
+        }
+    }
+
+    discovery.commands = by_name.into_values().collect();
+    discovery
+}
+
+/// Returns whether a Markdown command file stem is an acceptable command name.
+#[must_use]
+pub fn is_valid_command_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn scan_command_dir(
+    dir: &Path,
+    scope: &str,
+    by_name: &mut BTreeMap<String, MarkdownCommand>,
+    notices: &mut Vec<ConfigNotice>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|d| d.path()))
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md"))
+        .collect();
+    files.sort();
+
+    for path in files {
+        let stem = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned);
+        let Some(name) = stem else {
+            notices.push(ConfigNotice {
+                code: "invalid_markdown_command_name".to_string(),
+                message: format!(
+                    "Skipped `{}`: command file names must be valid UTF-8 matching `[a-z0-9_-]+`.",
+                    path.display()
+                ),
+                path: Some(path),
+            });
+            continue;
+        };
+        if !is_valid_command_name(&name) {
+            notices.push(ConfigNotice {
+                code: "invalid_markdown_command_name".to_string(),
+                message: format!(
+                    "Skipped `{}`: command names must match `[a-z0-9_-]+`.",
+                    path.display()
+                ),
+                path: Some(path),
+            });
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(&path)
+            && meta.len() > MAX_MARKDOWN_COMMAND_BYTES as u64
+        {
+            notices.push(ConfigNotice {
+                code: "markdown_command_too_large".to_string(),
+                message: format!(
+                    "Skipped `{}`: command body exceeds the {MAX_MARKDOWN_COMMAND_BYTES} byte limit.",
+                    path.display()
+                ),
+                path: Some(path),
+            });
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let (description, argument_hint) = parse_command_frontmatter(&raw);
+        by_name.insert(
+            name.clone(),
+            MarkdownCommand {
+                name,
+                description,
+                argument_hint,
+                body: strip_yaml_frontmatter(&raw).trim().to_string(),
+                path,
+                scope: scope.to_string(),
+            },
+        );
+    }
+}
+
+fn count_command_files(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(|e| e.ok().map(|d| d.path()))
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md"))
+        .filter(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(is_valid_command_name)
+        })
+        .count()
+}
+
+fn parse_command_frontmatter(raw: &str) -> (String, String) {
+    let mut description = String::new();
+    let mut argument_hint = String::new();
+
+    if let Some(rest) = raw
+        .strip_prefix("---\n")
+        .or_else(|| raw.strip_prefix("---\r\n"))
+        && let Some((yaml_block, _body)) = rest.split_once("\n---")
+    {
+        for line in yaml_block.lines() {
+            let trimmed = line.trim();
+            if let Some(v) = trimmed.strip_prefix("description:") {
+                let cleaned = v.trim().trim_matches('"').trim_matches('\'');
+                if !cleaned.is_empty() {
+                    description = cleaned.to_string();
+                }
+            } else if let Some(v) = trimmed.strip_prefix("argument-hint:") {
+                let cleaned = v.trim().trim_matches('"').trim_matches('\'');
+                if !cleaned.is_empty() {
+                    argument_hint = cleaned.to_string();
+                }
+            }
+        }
+    }
+    (description, argument_hint)
 }

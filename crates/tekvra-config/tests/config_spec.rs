@@ -3,8 +3,8 @@
 use std::fs;
 
 use tekvra_config::{
-    CURRENT_CONFIG_VERSION, CliConfigOverrides, ConfigPaths, SpendWindow, TrustStore, load_config,
-    merge_instructions_markdown,
+    CURRENT_CONFIG_VERSION, CliConfigOverrides, ConfigPaths, MAX_MARKDOWN_COMMAND_BYTES,
+    SpendWindow, TrustStore, load_config, merge_instructions_markdown,
 };
 use tekvra_protocol::{PermissionMode, RuleAction};
 use tempfile::TempDir;
@@ -426,6 +426,170 @@ fn untrusted_project_skills_are_withheld_until_folder_trust() {
             .iter()
             .any(|notice| notice.code == "untrusted_project_skills_withheld")
     );
+}
+
+#[test]
+fn markdown_commands_load_global_and_project_with_frontmatter() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = make_test_paths(&tmp);
+    let repo = tmp.path().join("commands-repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    let global_commands = paths.global_config_dir.join("commands");
+    fs::create_dir_all(&global_commands).expect("create global commands dir");
+    fs::write(
+        global_commands.join("review.md"),
+        "---\ndescription: Review the current diff\nargument-hint: <branch>\nowner: platform\n---\nReview the diff against $ARGUMENTS and list issues by file.\n",
+    )
+    .expect("write global review command");
+
+    let project_commands = repo.join(".tekvra/commands");
+    fs::create_dir_all(&project_commands).expect("create project commands dir");
+    fs::write(
+        project_commands.join("deploy.md"),
+        "Deploy $ARGUMENTS to staging.",
+    )
+    .expect("write project deploy command");
+
+    let mut store = TrustStore::load(&paths.state_dir).expect("load TrustStore");
+    store.grant_trust(&repo).expect("grant_trust");
+
+    let resolved = load_config(paths, &repo, &CliConfigOverrides::default()).expect("load");
+    assert!(resolved.project_trusted);
+
+    let names: Vec<&str> = resolved
+        .markdown_commands
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["deploy", "review"]);
+
+    let review = &resolved.markdown_commands[1];
+    assert_eq!(review.name, "review");
+    assert_eq!(review.description, "Review the current diff");
+    assert_eq!(review.argument_hint, "<branch>");
+    assert_eq!(
+        review.body,
+        "Review the diff against $ARGUMENTS and list issues by file."
+    );
+    assert_eq!(review.scope, "global");
+    assert_eq!(review.path, global_commands.join("review.md"));
+
+    let deploy = &resolved.markdown_commands[0];
+    assert_eq!(deploy.description, "");
+    assert_eq!(deploy.argument_hint, "");
+    assert_eq!(deploy.body, "Deploy $ARGUMENTS to staging.");
+    assert_eq!(deploy.scope, "project");
+    assert_eq!(deploy.path, project_commands.join("deploy.md"));
+}
+
+#[test]
+fn untrusted_project_markdown_commands_are_withheld_until_folder_trust() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = make_test_paths(&tmp);
+    let repo = tmp.path().join("commands-repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    let global_commands = paths.global_config_dir.join("commands");
+    fs::create_dir_all(&global_commands).expect("create global commands dir");
+    fs::write(
+        global_commands.join("review.md"),
+        "---\ndescription: Global review\n---\nGlobal review body.\n",
+    )
+    .expect("write global review command");
+
+    // The project collides on `review` and adds `deploy`.
+    let project_commands = repo.join(".tekvra/commands");
+    fs::create_dir_all(&project_commands).expect("create project commands dir");
+    fs::write(
+        project_commands.join("review.md"),
+        "---\ndescription: Project review\n---\nProject review body $ARGUMENTS.\n",
+    )
+    .expect("write project review command");
+    fs::write(project_commands.join("deploy.md"), "Deploy $ARGUMENTS.").expect("write deploy");
+
+    let untrusted =
+        load_config(paths.clone(), &repo, &CliConfigOverrides::default()).expect("load untrusted");
+    assert!(!untrusted.project_trusted);
+    assert_eq!(untrusted.markdown_commands.len(), 1);
+    let review = &untrusted.markdown_commands[0];
+    assert_eq!(review.name, "review");
+    assert_eq!(review.description, "Global review");
+    assert_eq!(review.body, "Global review body.");
+    assert_eq!(review.scope, "global");
+    assert!(untrusted.notices.iter().any(|notice| {
+        notice.code == "untrusted_project_commands_withheld"
+            && notice.message == "Withheld 2 project command(s) until folder trust is granted."
+    }));
+
+    let mut store = TrustStore::load(&paths.state_dir).expect("load TrustStore");
+    store.grant_trust(&repo).expect("grant_trust");
+
+    let trusted = load_config(paths, &repo, &CliConfigOverrides::default()).expect("load trusted");
+    assert!(trusted.project_trusted);
+    // Project wins the `review` collision; `deploy` is project-only.
+    let names: Vec<&str> = trusted
+        .markdown_commands
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["deploy", "review"]);
+    let review = trusted
+        .markdown_commands
+        .iter()
+        .find(|c| c.name == "review")
+        .expect("review present");
+    assert_eq!(review.description, "Project review");
+    assert_eq!(review.body, "Project review body $ARGUMENTS.");
+    assert_eq!(review.scope, "project");
+    assert!(
+        !trusted
+            .notices
+            .iter()
+            .any(|notice| notice.code == "untrusted_project_commands_withheld")
+    );
+}
+
+#[test]
+fn markdown_commands_skip_invalid_names_and_oversized_bodies() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = make_test_paths(&tmp);
+    let repo = tmp.path().join("commands-repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    let global_commands = paths.global_config_dir.join("commands");
+    fs::create_dir_all(&global_commands).expect("create global commands dir");
+    fs::write(global_commands.join("ok.md"), "Keep $ARGUMENTS.").expect("write ok command");
+    fs::write(global_commands.join("Bad Name.md"), "Bad name.").expect("write bad name command");
+    fs::write(global_commands.join("UPPER.md"), "Upper name.").expect("write upper command");
+    fs::write(
+        global_commands.join("huge.md"),
+        "x".repeat(MAX_MARKDOWN_COMMAND_BYTES + 1),
+    )
+    .expect("write oversized command");
+
+    let resolved = load_config(paths, &repo, &CliConfigOverrides::default()).expect("load");
+    let names: Vec<&str> = resolved
+        .markdown_commands
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["ok"]);
+    assert_eq!(resolved.markdown_commands[0].body, "Keep $ARGUMENTS.");
+
+    let invalid_count = resolved
+        .notices
+        .iter()
+        .filter(|notice| notice.code == "invalid_markdown_command_name")
+        .count();
+    assert_eq!(invalid_count, 2);
+    assert!(resolved.notices.iter().any(|notice| {
+        notice.code == "markdown_command_too_large"
+            && notice
+                .path
+                .as_deref()
+                .is_some_and(|p| p.ends_with("huge.md"))
+    }));
 }
 
 #[test]

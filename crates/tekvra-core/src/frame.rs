@@ -26,6 +26,16 @@ pub struct FrameSnapshot {
     pub tools_hash: String,
     /// Whether the snapshot was bound to an `apply_patch` model family.
     pub uses_apply_patch: bool,
+    /// Estimated bytes of the cached `developer_prefix` message.
+    pub developer_prefix_bytes: usize,
+    /// Bytes of the serialized `tools` roster (the same bytes `tools_hash` digests).
+    pub tools_bytes: usize,
+    /// Number of appended conversation messages at snapshot time.
+    pub message_count: usize,
+    /// Estimated bytes of every appended conversation message.
+    pub message_bytes: usize,
+    /// Estimated prompt tokens including `developer_prefix` (see [`Frame::estimated_tokens`]).
+    pub estimated_tokens: u64,
 }
 
 /// Threshold configuration controlling automatic context compaction.
@@ -139,6 +149,11 @@ impl Frame {
             message_hashes: self.message_hashes.clone(),
             tools_hash: self.tools_hash.clone(),
             uses_apply_patch: self.uses_apply_patch,
+            developer_prefix_bytes: message_byte_estimate(&self.developer_prefix),
+            tools_bytes: serde_json::to_vec(&self.tools).map_or(0, |bytes| bytes.len()),
+            message_count: self.messages.len(),
+            message_bytes: self.messages.iter().map(message_byte_estimate).sum(),
+            estimated_tokens: self.estimated_tokens(),
         }
     }
 

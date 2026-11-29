@@ -3,12 +3,292 @@
 
 use std::collections::BTreeMap;
 
-use tekvra_core::SubagentEntry;
+use tekvra_core::{FrameSnapshot, SubagentEntry};
 use tekvra_protocol::{
-    ApprovalPrompt, ApprovalResolution, GrantLifetime, InputDeliveryMode, QueueEdit, QueuedPrompt,
-    RevertScope,
+    ApprovalPrompt, ApprovalResolution, GrantLifetime, InputDeliveryMode, PermissionMode,
+    QueueEdit, QueuedPrompt, RevertScope, TokenUsage,
 };
 use tekvra_storage::{FilePreImage, HistorySearchHit, SessionSummary, SnapshotManifest};
+
+/// Maximum number of body lines the `/context` inspector renders.
+pub const CONTEXT_OVERLAY_MAX_LINES: usize = 40;
+
+/// Maximum number of combined permission rules and grants the `/permissions` inspector lists
+/// before collapsing the remainder into `… N more`.
+pub const PERMISSIONS_OVERLAY_MAX_ENTRIES: usize = 40;
+
+/// Read-only `/context` inspector state assembled from the last `FrameSnapshot`.
+#[derive(Debug, Clone)]
+pub struct ContextOverlayState {
+    /// Active session id (footer).
+    pub session_id: String,
+    /// Active `provider/model` spec.
+    pub model: String,
+    /// Context window of the active model in tokens.
+    pub context_window: u64,
+    /// Snapshot captured at the last request boundary, if any request ran yet.
+    pub frame: Option<FrameSnapshot>,
+    /// Compaction trigger fraction of the context window (`CompactionConfig.window_fraction`).
+    pub window_fraction: f64,
+    /// Explicit compaction token ceiling overriding the fraction, when configured.
+    pub max_tokens_override: Option<u64>,
+}
+
+impl ContextOverlayState {
+    /// Renders the bounded inspector body (`≤ 40` lines).
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!("model: {}", self.model),
+            format!("context window: {} tokens", self.context_window),
+        ];
+        match &self.frame {
+            None => lines.push(
+                "no request yet — the frame snapshot appears after the first model request."
+                    .to_string(),
+            ),
+            Some(frame) => {
+                lines.push(format!(
+                    "developer prefix: {} B (hash {})",
+                    frame.developer_prefix_bytes,
+                    short_hash(&frame.developer_hash)
+                ));
+                lines.push(format!(
+                    "tools: {} B · family {} (hash {})",
+                    frame.tools_bytes,
+                    if frame.uses_apply_patch {
+                        "apply_patch"
+                    } else {
+                        "file_edit"
+                    },
+                    short_hash(&frame.tools_hash)
+                ));
+                lines.push(format!(
+                    "messages: {} · {} B",
+                    frame.message_count, frame.message_bytes
+                ));
+                let share = if self.context_window > 0 {
+                    format!(
+                        "{:.1}% of window",
+                        frame.estimated_tokens as f64 / self.context_window as f64 * 100.0
+                    )
+                } else {
+                    "window unknown".to_string()
+                };
+                lines.push(format!(
+                    "estimated tokens: {} · {share}",
+                    frame.estimated_tokens
+                ));
+                lines.push(self.compaction_line());
+                lines.push(format!("generation: {}", frame.generation));
+            }
+        }
+        lines.push(format!("session: {}", self.session_id));
+        lines.truncate(CONTEXT_OVERLAY_MAX_LINES);
+        lines
+    }
+
+    fn compaction_line(&self) -> String {
+        if let Some(over) = self.max_tokens_override {
+            return format!(
+                "compaction trigger: {over} tokens (explicit ceiling, {:.0}% window fraction ignored)",
+                self.window_fraction * 100.0
+            );
+        }
+        if self.context_window == 0 {
+            return "compaction trigger: unknown (no context window)".to_string();
+        }
+        let trigger = (self.context_window as f64 * self.window_fraction).round() as u64;
+        format!(
+            "compaction trigger: {trigger} tokens ({:.0}% of window)",
+            self.window_fraction * 100.0
+        )
+    }
+}
+
+fn short_hash(hash: &str) -> String {
+    if hash.is_empty() {
+        "—".to_string()
+    } else {
+        hash.chars().take(8).collect()
+    }
+}
+
+/// Read-only `/usage` inspector state: the live session ledger plus the host's global rollup.
+#[derive(Debug, Clone)]
+pub struct UsageOverlayState {
+    /// Active session id.
+    pub session_id: String,
+    /// Active `provider/model` spec.
+    pub model: String,
+    /// Context window of the active model in tokens.
+    pub context_window: u64,
+    /// Session-cumulative token/cost ledger.
+    pub usage: TokenUsage,
+    /// Host-rendered global rollup (`tekvra usage` rows, already capped with a footer).
+    pub global_report: String,
+}
+
+impl UsageOverlayState {
+    /// Renders the session ledger followed by the global rollup.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        let usage = &self.usage;
+        let mut lines = vec![
+            format!("session: {} · model {}", self.session_id, self.model),
+            format!("input tokens: {}", usage.input_tokens),
+            format!(
+                "cached input: {} ({:.1}% cache hit)",
+                usage.cached_input_tokens,
+                usage.cache_hit_ratio() * 100.0
+            ),
+            format!("output tokens: {}", usage.output_tokens),
+            format!("reasoning tokens: {}", usage.reasoning_tokens),
+            format!("cost: ${:.4}", usage.cost_usd),
+        ];
+        if self.context_window > 0 {
+            lines.push(format!(
+                "context: {} / {} tokens ({:.1}%)",
+                usage.input_tokens.min(self.context_window),
+                self.context_window,
+                usage.input_tokens.min(self.context_window) as f64 / self.context_window as f64
+                    * 100.0
+            ));
+        } else {
+            lines.push(format!("context: {} tokens", usage.input_tokens));
+        }
+        lines.push("global rollup (tekvra usage):".to_string());
+        const MAX_REPORT_LINES: usize = 30;
+        let report_lines: Vec<&str> = self.global_report.lines().collect();
+        for line in report_lines.iter().take(MAX_REPORT_LINES) {
+            lines.push((*line).to_string());
+        }
+        if report_lines.len() > MAX_REPORT_LINES {
+            lines.push(format!(
+                "… {} more rollup lines",
+                report_lines.len() - MAX_REPORT_LINES
+            ));
+        }
+        lines
+    }
+}
+
+/// Host-composed `/permissions` report: pre-rendered rules, persisted grants, and trust state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PermissionsReport {
+    /// Effective `permissions.toml` rules as `"<action> <tool> `<pattern>` [<scope>]"`.
+    pub rules: Vec<String>,
+    /// Persisted grants for the canonical workspace as `"<lifetime> <scope>"`.
+    pub grants: Vec<String>,
+    /// `trusted <canonical root>` or `untrusted <canonical root>`.
+    pub trust: String,
+    /// Note shown when project rules/commands are withheld for an untrusted folder.
+    pub untrusted_note: Option<String>,
+}
+
+/// Read-only `/permissions` inspector state: the host report plus the live permission mode.
+#[derive(Debug, Clone)]
+pub struct PermissionsOverlayState {
+    /// Live permission mode mirrored from the session.
+    pub mode: PermissionMode,
+    /// Active `provider/model` spec.
+    pub model: String,
+    /// Host-composed rules/grants/trust report.
+    pub report: PermissionsReport,
+}
+
+impl PermissionsOverlayState {
+    /// Creates a [`PermissionsOverlayState`] from the live mode/model and a host report.
+    #[must_use]
+    pub fn new(mode: PermissionMode, model: String, report: PermissionsReport) -> Self {
+        Self {
+            mode,
+            model,
+            report,
+        }
+    }
+
+    /// Renders the inspector body, listing at most
+    /// [`PERMISSIONS_OVERLAY_MAX_ENTRIES`] rules and grants with an `… N more` tail.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!("mode: {:?} · model {}", self.mode, self.model),
+            if self.report.trust.is_empty() {
+                "trust: unknown (no permissions hook attached by the host)".to_string()
+            } else {
+                format!("trust: {}", self.report.trust)
+            },
+        ];
+        if let Some(note) = &self.report.untrusted_note {
+            lines.push(format!("note: {note}"));
+        }
+        lines.push(format!("rules ({}):", self.report.rules.len()));
+        let mut budget = PERMISSIONS_OVERLAY_MAX_ENTRIES;
+        let mut listed = 0usize;
+        for rule in &self.report.rules {
+            if budget == 0 {
+                break;
+            }
+            lines.push(format!("  {rule}"));
+            budget -= 1;
+            listed += 1;
+        }
+        lines.push(format!("grants ({}):", self.report.grants.len()));
+        for grant in &self.report.grants {
+            if budget == 0 {
+                break;
+            }
+            lines.push(format!("  {grant}"));
+            budget -= 1;
+            listed += 1;
+        }
+        let total = self.report.rules.len() + self.report.grants.len();
+        if total > listed {
+            lines.push(format!("… {} more", total - listed));
+        }
+        lines
+    }
+}
+
+/// Repository-discovered Markdown slash command (`/<name> [args]`) handed to the TUI host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownCommandSpec {
+    /// Command name (`[a-z0-9_-]+` file stem).
+    pub name: String,
+    /// Optional frontmatter `description`.
+    pub description: String,
+    /// Optional frontmatter `argument-hint`.
+    pub argument_hint: String,
+    /// Markdown body with frontmatter stripped; `$ARGUMENTS` expands at submit.
+    pub body: String,
+    /// Origin (`"global"` or `"project"`).
+    pub scope: String,
+}
+
+impl MarkdownCommandSpec {
+    /// Completion/`/help` description with the argument hint appended when both exist.
+    #[must_use]
+    pub fn completion_description(&self) -> String {
+        if self.description.trim().is_empty() {
+            self.argument_hint.trim().to_string()
+        } else if self.argument_hint.trim().is_empty() {
+            self.description.trim().to_string()
+        } else {
+            format!(
+                "{} ({})",
+                self.description.trim(),
+                self.argument_hint.trim()
+            )
+        }
+    }
+}
+
+/// Replaces every `$ARGUMENTS` in `body` with the raw argument string (empty → empty string).
+#[must_use]
+pub fn expand_markdown_body(body: &str, args: &str) -> String {
+    body.replace("$ARGUMENTS", args)
+}
 
 /// Interactive state for the narrow-to-broad scope-ladder permission approval dialog.
 #[derive(Debug, Clone)]
@@ -694,6 +974,21 @@ pub const BUILTIN_SLASH_COMMANDS: &[BuiltinSlashCommand] = &[
         "reload",
         "",
         "Hot-reload Luau plugins and rediscover skills",
+    ),
+    (
+        "context",
+        "",
+        "Inspect the frame composition and estimated context tokens",
+    ),
+    (
+        "usage",
+        "",
+        "Show the session token/cost ledger and the global rollup",
+    ),
+    (
+        "permissions",
+        "",
+        "Show the permission mode, rules, grants, and folder trust",
     ),
     ("quit", "", "Exit Tekvra TUI"),
 ];

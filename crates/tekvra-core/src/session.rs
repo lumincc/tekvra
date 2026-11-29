@@ -3,8 +3,10 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -25,9 +27,11 @@ use tekvra_tools::elicit_form::{apply_answers, plan_elicitation};
 use tekvra_tools::{
     ApprovalCallback, LspManager, McpElicitationHook, McpGateway, McpProgressHook, McpSamplingHook,
     McpServerHooks, MontyCodeSandbox, NativeToolRegistry, PermissionEvaluator, PtyCompletionNotice,
-    PtySessionManager, QuestionCallback, ReadStamps, SafeWebFetcher, ToolExecutionContext,
-    ToolScope, WorkspacePathLocks, build_tool_definitions_for_model,
+    PtySessionManager, QuestionCallback, ReadStamps, SafeWebFetcher, ToolAction,
+    ToolExecutionContext, ToolScope, WorkspacePathLocks, build_sanitized_shell_env,
+    build_tool_definitions_for_model,
 };
+use tokio::io::AsyncReadExt;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -467,6 +471,352 @@ impl QuestionCallback for InteractiveBridge {
             })
             .collect()
     }
+}
+
+/// Hard byte cap on the accumulated text streamed for one user-initiated `!` shell command.
+pub const USER_SHELL_OUTPUT_CAP_BYTES: usize = 64 * 1024;
+/// Line emitted exactly once after a `!` command exceeds [`USER_SHELL_OUTPUT_CAP_BYTES`].
+pub const USER_SHELL_TRUNCATED_LINE: &str = "[output truncated]";
+/// How long the tail of a finished `!` command is drained for keep-alive grandchildren.
+const USER_SHELL_DRAIN: Duration = Duration::from_millis(250);
+
+/// Resolves the platform shell invocation used for `!` commands — the same one
+/// `exec_command` uses (`/bin/bash -c`, or `sh -c`; PowerShell `-Command` on Windows).
+fn user_shell_invocation(command_line: &str) -> (String, Vec<String>) {
+    #[cfg(unix)]
+    {
+        let shell = if std::path::Path::new("/bin/bash").is_file() {
+            "/bin/bash"
+        } else {
+            "sh"
+        };
+        (
+            shell.to_string(),
+            vec!["-c".to_string(), command_line.to_string()],
+        )
+    }
+    #[cfg(windows)]
+    {
+        let program = std::env::var_os("PATH")
+            .and_then(|path_var| {
+                std::env::split_paths(&path_var)
+                    .map(|dir| dir.join("pwsh.exe"))
+                    .find(|candidate| candidate.is_file())
+            })
+            .map_or_else(
+                || "powershell.exe".to_string(),
+                |p| p.to_string_lossy().into_owned(),
+            );
+        (
+            program,
+            vec![
+                "-NoLogo".to_string(),
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                command_line.to_string(),
+            ],
+        )
+    }
+}
+
+/// Applies the [`USER_SHELL_OUTPUT_CAP_BYTES`] cap to one chunk, returning the text to emit.
+///
+/// The first chunk that would cross the cap yields its final valid-UTF-8 prefix plus the
+/// single [`USER_SHELL_TRUNCATED_LINE`]; every later chunk is dropped while the child keeps
+/// running.
+fn cap_user_shell_chunk(emitted: &mut usize, truncated: &mut bool, chunk: &str) -> Option<String> {
+    if *truncated || chunk.is_empty() {
+        return None;
+    }
+    let remaining = USER_SHELL_OUTPUT_CAP_BYTES.saturating_sub(*emitted);
+    if chunk.len() <= remaining {
+        *emitted = emitted.saturating_add(chunk.len());
+        return Some(chunk.to_string());
+    }
+    let mut end = remaining.min(chunk.len());
+    while end > 0 && !chunk.is_char_boundary(end) {
+        end -= 1;
+    }
+    *emitted = emitted.saturating_add(end);
+    *truncated = true;
+    let mut text = String::from(chunk.get(..end).unwrap_or_default());
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(USER_SHELL_TRUNCATED_LINE);
+    text.push('\n');
+    Some(text)
+}
+
+/// Streams one pipe of a `!` command into `tx` as lossy UTF-8 chunks.
+fn spawn_user_shell_reader<R>(mut reader: R, tx: mpsc::UnboundedSender<String>)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let chunk =
+                        String::from_utf8_lossy(buf.get(..n).unwrap_or_default()).into_owned();
+                    if tx.send(chunk).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// A running `!` shell command registered so [`SessionCommand::CancelShell`] can reach it.
+struct RunningUserShell {
+    shell_id: String,
+    cancel: CancellationToken,
+}
+
+/// Session-scoped executor for user-initiated `!` shell commands.
+///
+/// A command is authorized through the `exec_command` ladder (the evaluator decomposes it with
+/// the platform shell syntax, so `deny` always wins and `once_only` commands need a single
+/// grant), then runs in its own task: the actor loop stays responsive and nothing is written to
+/// the frame, rollout, or transcript.
+#[derive(Clone)]
+struct UserShellController {
+    workspace_root: PathBuf,
+    settings: tekvra_config::AgentSettings,
+    permissions: Arc<Mutex<PermissionEvaluator>>,
+    state_index: Arc<Mutex<StateIndex>>,
+    approval: Arc<dyn ApprovalCallback>,
+    event_tx: broadcast::Sender<SessionEvent>,
+    is_turn_running: Arc<AtomicBool>,
+    running: Arc<Mutex<Option<RunningUserShell>>>,
+}
+
+impl UserShellController {
+    /// Handles [`SessionCommand::RunShell`]: announces the shell id, refuses mid-turn or when a
+    /// previous `!` command is still running, else spawns the detached run.
+    fn start(&self, command_line: String) {
+        let shell_id = format!("sh_{}", Uuid::now_v7().simple());
+        // Announce before any output so hosts can bind the transcript block to the id even when
+        // the command is silent, refused, or exits immediately.
+        let _ = self.event_tx.send(SessionEvent::ShellOutput {
+            shell_id: shell_id.clone(),
+            chunk: String::new(),
+        });
+        if self.is_turn_running.load(Ordering::SeqCst) {
+            self.fail(&shell_id, "a turn is running — interrupt the turn first");
+            return;
+        }
+        let cancel = CancellationToken::new();
+        {
+            let mut slot = self
+                .running
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_some() {
+                drop(slot);
+                self.fail(&shell_id, "another `!` command is already running");
+                return;
+            }
+            *slot = Some(RunningUserShell {
+                shell_id: shell_id.clone(),
+                cancel: cancel.clone(),
+            });
+        }
+        let controller = self.clone();
+        tokio::spawn(async move {
+            let outcome = run_user_shell(&controller, &shell_id, &command_line, &cancel).await;
+            controller.release(&shell_id);
+            let _ = controller.event_tx.send(SessionEvent::ShellCompleted {
+                shell_id,
+                exit_code: outcome.exit_code,
+                status: outcome.status,
+            });
+        });
+    }
+
+    /// Handles [`SessionCommand::CancelShell`]: kills the matching child, if still running.
+    fn cancel(&self, shell_id: &str) {
+        let slot = self
+            .running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(running) = slot.as_ref()
+            && running.shell_id == shell_id
+        {
+            running.cancel.cancel();
+        }
+    }
+
+    fn release(&self, shell_id: &str) {
+        let mut slot = self
+            .running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot
+            .as_ref()
+            .is_some_and(|running| running.shell_id == shell_id)
+        {
+            *slot = None;
+        }
+    }
+
+    /// Refuses a `!` command the ladder never authorized, closing its transcript block.
+    fn fail(&self, shell_id: &str, reason: &str) {
+        let _ = self.event_tx.send(SessionEvent::ConfigWarning {
+            summary: format!("shell: {reason}"),
+            details: None,
+        });
+        let _ = self.event_tx.send(SessionEvent::ShellCompleted {
+            shell_id: shell_id.to_string(),
+            exit_code: None,
+            status: "failed".to_string(),
+        });
+    }
+}
+
+struct UserShellOutcome {
+    exit_code: Option<i32>,
+    status: String,
+}
+
+/// Authorizes and runs one `!` command, streaming its merged stdout/stderr into `ShellOutput`.
+async fn run_user_shell(
+    controller: &UserShellController,
+    shell_id: &str,
+    command_line: &str,
+    cancel: &CancellationToken,
+) -> UserShellOutcome {
+    let action = ToolAction::Shell {
+        command: command_line.to_string(),
+        cwd: controller.workspace_root.clone(),
+    };
+    let approval = Arc::clone(&controller.approval);
+    if let Err(err) = tekvra_tools::run_permission_ladder(
+        &controller.permissions,
+        Some(&approval),
+        Some(&controller.state_index),
+        shell_id,
+        &action,
+    )
+    .await
+    {
+        let _ = controller.event_tx.send(SessionEvent::ConfigWarning {
+            summary: format!("shell: {err}"),
+            details: None,
+        });
+        return UserShellOutcome {
+            exit_code: None,
+            status: "failed".to_string(),
+        };
+    }
+    if cancel.is_cancelled() {
+        return UserShellOutcome {
+            exit_code: None,
+            status: "cancelled".to_string(),
+        };
+    }
+
+    let (program, args) = user_shell_invocation(command_line);
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .current_dir(&controller.workspace_root)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (key, value) in build_sanitized_shell_env(&controller.settings) {
+        cmd.env(key, value);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = controller.event_tx.send(SessionEvent::ConfigWarning {
+                summary: format!("shell: failed to start `{command_line}`: {err}"),
+                details: None,
+            });
+            return UserShellOutcome {
+                exit_code: None,
+                status: "failed".to_string(),
+            };
+        }
+    };
+
+    let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<String>();
+    if let Some(stdout) = child.stdout.take() {
+        spawn_user_shell_reader(stdout, chunk_tx.clone());
+    }
+    if let Some(stderr) = child.stderr.take() {
+        spawn_user_shell_reader(stderr, chunk_tx.clone());
+    }
+    drop(chunk_tx);
+
+    let mut emitted = 0usize;
+    let mut truncated = false;
+    let mut readers_open = 2usize;
+    let mut outcome = UserShellOutcome {
+        exit_code: None,
+        status: "completed".to_string(),
+    };
+    let emit = |text: String| {
+        let _ = controller.event_tx.send(SessionEvent::ShellOutput {
+            shell_id: shell_id.to_string(),
+            chunk: text,
+        });
+    };
+
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                outcome.status = "cancelled".to_string();
+                return outcome;
+            }
+            chunk = chunk_rx.recv(), if readers_open > 0 => {
+                match chunk {
+                    Some(chunk) => {
+                        if let Some(text) =
+                            cap_user_shell_chunk(&mut emitted, &mut truncated, &chunk)
+                        {
+                            emit(text);
+                        }
+                    }
+                    None => readers_open = 0,
+                }
+            }
+            status = child.wait() => {
+                match status {
+                    Ok(status) => outcome.exit_code = status.code(),
+                    Err(err) => {
+                        let _ = controller.event_tx.send(SessionEvent::ConfigWarning {
+                            summary: format!("shell: `{command_line}` wait failed: {err}"),
+                            details: None,
+                        });
+                        outcome.status = "failed".to_string();
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    // The child is gone; drain whatever the readers buffered, but never hang on a grandchild
+    // that inherited a pipe.
+    let drain = async {
+        while let Some(chunk) = chunk_rx.recv().await {
+            if let Some(text) = cap_user_shell_chunk(&mut emitted, &mut truncated, &chunk) {
+                emit(text);
+            }
+        }
+    };
+    let _ = tokio::time::timeout(USER_SHELL_DRAIN, drain).await;
+    outcome
 }
 
 /// Builds the session-scoped language-server manager from trusted `[lsp.<id>]` config.
@@ -926,6 +1276,25 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
     let pending_approvals: PendingApprovalsMap = Arc::new(Mutex::new(HashMap::new()));
     let pending_questions: PendingQuestionsMap = Arc::new(Mutex::new(HashMap::new()));
 
+    // User-initiated `!` shell commands: authorized through the `exec_command` ladder and run in
+    // their own task, so nothing enters the frame, the rollout, or the transcript.
+    let user_shell = UserShellController {
+        workspace_root: canonical_ws.clone(),
+        settings: bootstrap.config.settings.agent.clone(),
+        permissions: Arc::clone(&evaluator),
+        state_index: Arc::clone(&state_index),
+        approval: Arc::new(InteractiveBridge {
+            session_id: session_id.clone(),
+            turn_id: Mutex::new(String::new()),
+            event_tx: event_tx.clone(),
+            pending_approvals: Arc::clone(&pending_approvals),
+            pending_questions: Arc::clone(&pending_questions),
+        }) as Arc<dyn ApprovalCallback>,
+        event_tx: event_tx.clone(),
+        is_turn_running: Arc::clone(&is_turn_running),
+        running: Arc::new(Mutex::new(None)),
+    };
+
     // Spawn lightweight Command Router Task so `Guide`, `Replace`, `InterruptTurn`,
     // `ResolveApproval`, and `ResolveUserInput` take effect IMMEDIATELY during an active turn!
     {
@@ -940,6 +1309,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
         let router_state_index = Arc::clone(&state_index);
         let router_event_tx = event_tx.clone();
         let router_session_id = session_id.clone();
+        let router_user_shell = user_shell;
         let router_work_tx = work_tx;
 
         tokio::spawn(async move {
@@ -971,6 +1341,12 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .cancel();
+                    }
+                    SessionCommand::RunShell { command_line } => {
+                        router_user_shell.start(command_line);
+                    }
+                    SessionCommand::CancelShell { shell_id } => {
+                        router_user_shell.cancel(&shell_id);
                     }
                     SessionCommand::ContinueInterrupted => {
                         let _ = router_work_tx.send(RunnerWork::ContinueInterrupted);

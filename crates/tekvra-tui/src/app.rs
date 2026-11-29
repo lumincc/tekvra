@@ -25,7 +25,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use tekvra_core::session::{RESUME_INTERRUPTED_BANNER_TAG, RESUME_INTERRUPTED_BANNER_TEXT};
-use tekvra_core::{ReviewTarget, SessionHandle, SubagentEntry};
+use tekvra_core::{CompactionConfig, FrameSnapshot, ReviewTarget, SessionHandle, SubagentEntry};
 use tekvra_protocol::tools::{TodoItem, TodoStatus};
 use tekvra_protocol::{
     ApprovalResolution, InputDeliveryMode, KeyChord, KeySpec, KeymapSpec, PermissionMode,
@@ -39,9 +39,10 @@ use crate::cards::{ToolCardState, render_tool_card, truncate_chars};
 use crate::markdown::render_markdown_lines;
 use crate::modals::{
     ApprovalModalState, BUILTIN_SLASH_COMMANDS, CompletionKind, CompletionPopupState,
-    ModelPickerState, QuestionModalState, QueueOverlayState, RevertOverlayState,
-    SearchOverlayState, SessionsOverlayState, TasksOverlayState, TrustUiCommand,
-    build_completion_popup, is_excluded_mention_path,
+    ContextOverlayState, MarkdownCommandSpec, ModelPickerState, PermissionsOverlayState,
+    PermissionsReport, QuestionModalState, QueueOverlayState, RevertOverlayState,
+    SearchOverlayState, SessionsOverlayState, TasksOverlayState, TrustUiCommand, UsageOverlayState,
+    build_completion_popup, expand_markdown_body, is_excluded_mention_path,
 };
 
 /// Single entry in the TUI transcript view (main session or subagent).
@@ -67,6 +68,21 @@ pub enum TranscriptEntry {
         /// Message text.
         text: String,
     },
+    /// Session-local user shell (`!command`) output block; never enters the model frame.
+    ShellBlock {
+        /// Actor-assigned correlating shell id (`""` until the first event binds it).
+        shell_id: String,
+        /// Raw command line after `!`.
+        command: String,
+        /// Accumulated stdout+stderr text.
+        output: String,
+        /// Whether the child is still running.
+        running: bool,
+        /// Process exit code when the child exited normally.
+        exit_code: Option<i32>,
+        /// Terminal status (`""` while running, then `completed`, `cancelled`, or `failed`).
+        status: String,
+    },
 }
 
 /// Currently active modal overlay above the full-screen transcript.
@@ -90,6 +106,12 @@ pub enum ActiveOverlay {
     ModelPicker(ModelPickerState),
     /// `/queue` queued-prompt editor overlay.
     Queue(QueueOverlayState),
+    /// `/context` read-only frame composition inspector.
+    Context(ContextOverlayState),
+    /// `/usage` read-only session ledger + global rollup inspector.
+    Usage(UsageOverlayState),
+    /// `/permissions` read-only mode/rules/grants/trust inspector.
+    Permissions(PermissionsOverlayState),
 }
 
 /// Composer placement selected when a line is submitted.
@@ -271,6 +293,16 @@ pub struct TuiRuntimeHooks {
 
     /// `/memory` support: returns the project memory content plus its file path.
     pub on_memory_view: Option<Box<dyn FnMut() -> String + Send>>,
+    /// `/usage` support: renders the global per-model rollup from the host `StateIndex`
+    /// (called when the overlay opens, never per frame).
+    pub on_usage_report: Option<Box<dyn FnMut() -> String + Send>>,
+    /// `/permissions` support: renders effective rules, persisted grants, and trust state
+    /// (called when the overlay opens).
+    pub on_permissions_report: Option<Box<dyn FnMut() -> PermissionsReport + Send>>,
+    /// Discovered Markdown slash commands (`<name>.md`), already trust-gated by the loader.
+    pub markdown_commands: Vec<MarkdownCommandSpec>,
+    /// Automatic compaction thresholds shown by `/context`.
+    pub compaction: CompactionConfig,
     /// Invoked on `/review` to execute a read-only diff review pass.
     pub on_run_review: Option<Box<dyn FnMut(ReviewTarget) -> BoxReviewFuture + Send>>,
     /// Invoked when the user selects a session to resume or fork in `/sessions`.
@@ -345,8 +377,16 @@ pub struct TuiApp {
     pub cursor_byte_pos: usize,
     /// Cached non-sensitive workspace relative file paths for `@file` completion.
     pub workspace_files: Vec<String>,
-    /// Extra `(name, description)` slash commands from active Luau plugins.
+    /// Extra `(name, description)` slash commands from active Luau plugins and Markdown files.
     pub extra_slash_commands: Vec<(String, String)>,
+    /// Raw plugin-registered `(name, description)` slash commands (before Markdown merge).
+    pub plugin_slash_commands: Vec<(String, String)>,
+    /// All discovered Markdown commands, including ones shadowed by built-ins/plugins.
+    pub markdown_commands: Vec<MarkdownCommandSpec>,
+    /// Markdown commands that survived precedence (built-in → plugin → Markdown).
+    pub active_markdown_commands: Vec<MarkdownCommandSpec>,
+    /// Command names whose Markdown file was dropped for a collision (notice emitted once).
+    notified_command_conflicts: std::collections::BTreeSet<String>,
     /// Active plugin keybindings (`tekvra.keymap.set`), latest registration last.
     pub keymaps: Vec<KeymapSpec>,
     /// Discovered `(name, description)` SKILL.md packages for `/skill` completion.
@@ -357,6 +397,16 @@ pub struct TuiApp {
     pub memory_view: Option<Box<dyn FnMut() -> String + Send>>,
     /// Context window (tokens) of the active model for utilization telemetry.
     pub context_window: u64,
+    /// Last `FrameSnapshot` captured at a request boundary (feeds `/context`).
+    pub frame_snapshot: Option<FrameSnapshot>,
+    /// Compaction trigger fraction of the context window.
+    pub compaction_window_fraction: f64,
+    /// Explicit compaction token ceiling (`None` = window fraction only).
+    pub compaction_max_tokens: Option<u64>,
+    /// `/usage` global rollup provider.
+    pub usage_report: Option<Box<dyn FnMut() -> String + Send>>,
+    /// `/permissions` host report provider.
+    pub permissions_report: Option<Box<dyn FnMut() -> PermissionsReport + Send>>,
     /// Active inline `/` or `@file` fuzzy completion popup.
     pub completion: Option<CompletionPopupState>,
     /// Active modal overlay.
@@ -390,11 +440,20 @@ impl TuiApp {
             cursor_byte_pos: 0,
             workspace_files: Vec::new(),
             extra_slash_commands: Vec::new(),
+            plugin_slash_commands: Vec::new(),
+            markdown_commands: Vec::new(),
+            active_markdown_commands: Vec::new(),
+            notified_command_conflicts: std::collections::BTreeSet::new(),
             keymaps: Vec::new(),
             skills: Vec::new(),
             available_models: Vec::new(),
             memory_view: None,
             context_window: 0,
+            frame_snapshot: None,
+            compaction_window_fraction: 0.80,
+            compaction_max_tokens: None,
+            usage_report: None,
+            permissions_report: None,
             completion: None,
             overlay: ActiveOverlay::None,
             queue: Vec::new(),
@@ -415,9 +474,80 @@ impl TuiApp {
     }
 
     /// Sets custom Luau plugin slash commands `(name, description)` for `/` completion.
+    ///
+    /// The effective list is `plugin commands` followed by the Markdown commands that survive
+    /// precedence (built-in → plugin → Markdown); a Markdown collision is reported once as a
+    /// `command_name_conflict` banner.
     pub fn set_extra_slash_commands(&mut self, cmds: Vec<(String, String)>) {
-        self.extra_slash_commands = cmds;
+        self.plugin_slash_commands = cmds;
+        self.rebuild_slash_commands();
+    }
+
+    /// Sets the discovered Markdown slash commands (already trust-gated by the loader).
+    pub fn set_markdown_commands(&mut self, cmds: Vec<MarkdownCommandSpec>) {
+        self.markdown_commands = cmds;
+        self.rebuild_slash_commands();
+    }
+
+    fn rebuild_slash_commands(&mut self) {
+        let mut effective: Vec<(String, String)> = self.plugin_slash_commands.clone();
+        let mut active = Vec::new();
+        for command in &self.markdown_commands {
+            let builtin = BUILTIN_SLASH_COMMANDS
+                .iter()
+                .any(|(name, _, _)| *name == command.name);
+            let plugin = self
+                .plugin_slash_commands
+                .iter()
+                .any(|(name, _)| *name == command.name);
+            if builtin || plugin {
+                if self.notified_command_conflicts.insert(command.name.clone()) {
+                    let contenders = match (builtin, plugin) {
+                        (true, true) => "a built-in command and a plugin command",
+                        (true, false) => "a built-in command",
+                        (false, true) => "a plugin command",
+                        (false, false) => unreachable!("collision needs a contender"),
+                    };
+                    self.main_transcript.push(TranscriptEntry::SystemBanner {
+                        tag: "warning".to_string(),
+                        text: format!(
+                            "command_name_conflict: Markdown command `{}` ({}) collides with {contenders}; the Markdown command was dropped.",
+                            command.name, command.scope
+                        ),
+                    });
+                }
+                continue;
+            }
+            effective.push((command.name.clone(), command.completion_description()));
+            active.push(command.clone());
+        }
+        self.active_markdown_commands = active;
+        self.extra_slash_commands = effective;
         self.refresh_completions();
+    }
+
+    /// Sets the `/usage` global rollup provider (invoked when the overlay opens).
+    pub fn set_usage_report(&mut self, cb: Box<dyn FnMut() -> String + Send>) {
+        self.usage_report = Some(cb);
+    }
+
+    /// Sets the `/permissions` host report provider (invoked when the overlay opens).
+    pub fn set_permissions_report(&mut self, cb: Box<dyn FnMut() -> PermissionsReport + Send>) {
+        self.permissions_report = Some(cb);
+    }
+
+    /// Stores the latest frame snapshot for `/context` (refreshing an open overlay).
+    pub fn set_frame_snapshot(&mut self, snapshot: Option<FrameSnapshot>) {
+        self.frame_snapshot = snapshot;
+        if let ActiveOverlay::Context(overlay) = &mut self.overlay {
+            overlay.frame.clone_from(&self.frame_snapshot);
+        }
+    }
+
+    /// Sets the compaction thresholds shown by `/context`.
+    pub fn set_compaction(&mut self, config: CompactionConfig) {
+        self.compaction_window_fraction = config.window_fraction;
+        self.compaction_max_tokens = config.max_estimated_tokens_override;
     }
 
     /// Sets the active plugin keybindings; later registrations win on equal chords.
@@ -630,6 +760,67 @@ impl TuiApp {
         message: Option<&str>,
     ) {
         self.mcp_progress = Some(format_mcp_progress(server, tool, progress, total, message));
+    }
+
+    /// Appends a `!` shell output chunk to the newest running shell block, binding its actor
+    /// `shell_id` on the first (possibly empty) event, and caps the rendered text at 64 KiB.
+    pub fn apply_shell_output(&mut self, shell_id: &str, chunk: &str) {
+        const SHELL_OUTPUT_CAP: usize = 64 * 1024;
+        let Some(TranscriptEntry::ShellBlock {
+            shell_id: bound,
+            output,
+            ..
+        }) = self
+            .main_transcript
+            .iter_mut()
+            .rev()
+            .find(|entry| matches!(entry, TranscriptEntry::ShellBlock { running: true, .. }))
+        else {
+            return;
+        };
+        if bound.is_empty() {
+            bound.push_str(shell_id);
+        } else if !shell_id.is_empty() && bound != shell_id {
+            return;
+        }
+        if !chunk.is_empty() && output.len() < SHELL_OUTPUT_CAP {
+            let room = SHELL_OUTPUT_CAP.saturating_sub(output.len());
+            let take = chunk
+                .char_indices()
+                .take_while(|(idx, ch)| idx + ch.len_utf8() <= room)
+                .map(|(idx, ch)| idx + ch.len_utf8())
+                .last()
+                .unwrap_or(0);
+            output.push_str(&chunk[..take]);
+        }
+    }
+
+    /// Finishes the shell block matching `shell_id` (falling back to the newest running block
+    /// when the id is unknown, e.g. a refusal completion).
+    pub fn apply_shell_completed(&mut self, shell_id: &str, exit_code: Option<i32>, status: &str) {
+        let target = self.main_transcript.iter().rposition(|entry| {
+            matches!(
+                entry,
+                TranscriptEntry::ShellBlock { shell_id: id, running: true, .. }
+                    if id.is_empty() || shell_id.is_empty() || id == shell_id
+            )
+        });
+        if let Some(idx) = target
+            && let Some(TranscriptEntry::ShellBlock {
+                shell_id: bound,
+                running,
+                exit_code: code,
+                status: terminal,
+                ..
+            }) = self.main_transcript.get_mut(idx)
+        {
+            if bound.is_empty() {
+                bound.push_str(shell_id);
+            }
+            *running = false;
+            *code = exit_code;
+            *terminal = status.to_string();
+        }
     }
 
     /// Appends a formatted MCP server/tool status banner to the main transcript.
@@ -878,6 +1069,16 @@ impl TuiApp {
                     QueueChange::Changed => {}
                 }
             }
+            SessionEvent::ShellOutput { shell_id, chunk } => {
+                self.apply_shell_output(&shell_id, &chunk);
+            }
+            SessionEvent::ShellCompleted {
+                shell_id,
+                exit_code,
+                status,
+            } => {
+                self.apply_shell_completed(&shell_id, exit_code, &status);
+            }
             SessionEvent::TurnRefused { reason, .. } if !is_subagent => {
                 self.main_transcript.push(TranscriptEntry::SystemBanner {
                     tag: "warning".to_string(),
@@ -945,6 +1146,61 @@ impl TuiApp {
         self.overlay = ActiveOverlay::Sessions(SessionsOverlayState::new(sessions));
     }
 
+    /// Opens the read-only `/context` inspector from the latest frame snapshot.
+    pub fn open_context_overlay(&mut self) {
+        self.overlay = ActiveOverlay::Context(ContextOverlayState {
+            session_id: self.session_id.clone(),
+            model: self.active_model.clone(),
+            context_window: self.context_window,
+            frame: self.frame_snapshot.clone(),
+            window_fraction: self.compaction_window_fraction,
+            max_tokens_override: self.compaction_max_tokens,
+        });
+    }
+
+    /// Opens the read-only `/usage` inspector, calling the host rollup once.
+    pub fn open_usage_overlay(&mut self) {
+        let global_report = match self.usage_report.as_mut() {
+            Some(cb) => cb(),
+            None => "global usage unavailable (no usage hook attached by the host).".to_string(),
+        };
+        self.overlay = ActiveOverlay::Usage(UsageOverlayState {
+            session_id: self.session_id.clone(),
+            model: self.active_model.clone(),
+            context_window: self.context_window,
+            usage: self.usage,
+            global_report,
+        });
+    }
+
+    /// Opens the read-only `/permissions` inspector, calling the host report once.
+    pub fn open_permissions_overlay(&mut self) {
+        let report = match self.permissions_report.as_mut() {
+            Some(cb) => cb(),
+            None => PermissionsReport::default(),
+        };
+        self.overlay = ActiveOverlay::Permissions(PermissionsOverlayState::new(
+            self.mode,
+            self.active_model.clone(),
+            report,
+        ));
+    }
+
+    /// Returns the shell id of the newest running `!` shell block (empty until the first event
+    /// binds it), or `None` when no shell block is running.
+    #[must_use]
+    pub fn running_shell_id(&self) -> Option<String> {
+        self.main_transcript
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                TranscriptEntry::ShellBlock {
+                    shell_id, running, ..
+                } if *running => Some(shell_id.clone()),
+                _ => None,
+            })
+    }
+
     /// Handles a mouse event: wheel scrolling adjusts the transcript viewport by 3 lines
     /// without touching the composer buffer or cursor position.
     pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> TuiCommand {
@@ -1004,6 +1260,14 @@ impl TuiApp {
     /// Handles a single keyboard event and returns the resulting [`TuiCommand`].
     pub fn handle_key(&mut self, key: KeyEvent) -> TuiCommand {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            if let Some(shell_id) = self.running_shell_id() {
+                return if shell_id.is_empty() {
+                    // The actor's leading `ShellOutput` has not bound the id yet.
+                    TuiCommand::Noop
+                } else {
+                    TuiCommand::Session(SessionCommand::CancelShell { shell_id })
+                };
+            }
             if self.turn_running {
                 return TuiCommand::Session(SessionCommand::InterruptTurn);
             }
@@ -1344,6 +1608,12 @@ impl TuiApp {
                     }
                 }
             }
+            ActiveOverlay::Context(_) | ActiveOverlay::Usage(_) | ActiveOverlay::Permissions(_) => {
+                if key.code == KeyCode::Esc {
+                    self.overlay = ActiveOverlay::None;
+                }
+                TuiCommand::Noop
+            }
             ActiveOverlay::None => self.handle_normal_key(key),
         }
     }
@@ -1514,6 +1784,41 @@ impl TuiApp {
     /// or Ctrl-N delivery). Shared with plugin keymaps, which pass [`SubmitPlacement::Default`].
     fn dispatch_slash_input(&mut self, trimmed: &str, placement: SubmitPlacement) -> TuiCommand {
         if trimmed.is_empty() {
+            return TuiCommand::Noop;
+        }
+        // `!<command>` runs through the session actor's `exec_command` ladder, never the model.
+        if let Some(rest) = trimmed.strip_prefix('!') {
+            let command_line = rest.trim();
+            if command_line.is_empty() {
+                self.main_transcript.push(TranscriptEntry::SystemBanner {
+                    tag: "error".to_string(),
+                    text: "Usage: `!<command>` (the command runs in your workspace shell)."
+                        .to_string(),
+                });
+                return TuiCommand::Noop;
+            }
+            self.main_transcript.push(TranscriptEntry::ShellBlock {
+                shell_id: String::new(),
+                command: command_line.to_string(),
+                output: String::new(),
+                running: true,
+                exit_code: None,
+                status: String::new(),
+            });
+            return TuiCommand::Session(SessionCommand::RunShell {
+                command_line: command_line.to_string(),
+            });
+        }
+        if trimmed == "/context" {
+            self.open_context_overlay();
+            return TuiCommand::Noop;
+        }
+        if trimmed == "/usage" {
+            self.open_usage_overlay();
+            return TuiCommand::Noop;
+        }
+        if trimmed == "/permissions" {
+            self.open_permissions_overlay();
             return TuiCommand::Noop;
         }
         if trimmed == "/quit" || trimmed == "/exit" {
@@ -1793,6 +2098,19 @@ impl TuiApp {
                     .next()
                     .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             {
+                let plugin_registered = self
+                    .plugin_slash_commands
+                    .iter()
+                    .any(|(name, _)| name == cmd_name);
+                if !plugin_registered
+                    && let Some(command) = self
+                        .active_markdown_commands
+                        .iter()
+                        .find(|command| command.name == cmd_name)
+                        .cloned()
+                {
+                    return self.expand_markdown_command(&command, cmd_args, placement);
+                }
                 return TuiCommand::InvokePluginCommand {
                     name: cmd_name.to_string(),
                     args: cmd_args.to_string(),
@@ -1809,6 +2127,33 @@ impl TuiApp {
         }
 
         self.submit_prompt(trimmed, placement)
+    }
+
+    /// Expands a Markdown command body (`$ARGUMENTS` → raw args) and submits it as a normal
+    /// user prompt through the existing `SubmitInput` path. An empty body is a usage banner.
+    fn expand_markdown_command(
+        &mut self,
+        command: &MarkdownCommandSpec,
+        args: &str,
+        placement: SubmitPlacement,
+    ) -> TuiCommand {
+        if command.body.trim().is_empty() {
+            let hint = if command.argument_hint.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" {}", command.argument_hint.trim())
+            };
+            self.main_transcript.push(TranscriptEntry::SystemBanner {
+                tag: "error".to_string(),
+                text: format!(
+                    "Markdown command `/{}{hint}` has no body; add instructions to its file.",
+                    command.name
+                ),
+            });
+            return TuiCommand::Noop;
+        }
+        let expanded = expand_markdown_body(&command.body, args);
+        self.submit_prompt(&expanded, placement)
     }
 
     /// Dispatches one user prompt with `placement`.
@@ -1942,6 +2287,26 @@ impl TuiApp {
             text.push_str(" | Plugin keys: ");
             text.push_str(&keys.join(", "));
         }
+        if !self.active_markdown_commands.is_empty() {
+            let commands: Vec<String> = self
+                .active_markdown_commands
+                .iter()
+                .map(|command| {
+                    let usage = if command.argument_hint.trim().is_empty() {
+                        format!("/{}", command.name)
+                    } else {
+                        format!("/{} {}", command.name, command.argument_hint.trim())
+                    };
+                    if command.description.trim().is_empty() {
+                        usage
+                    } else {
+                        format!("{usage} — {}", command.description.trim())
+                    }
+                })
+                .collect();
+            text.push_str(" | Custom commands: ");
+            text.push_str(&commands.join("; "));
+        }
         text
     }
 
@@ -1977,7 +2342,50 @@ impl TuiApp {
             ActiveOverlay::Question(modal) => self.render_question_modal(frame, modal),
             ActiveOverlay::ModelPicker(picker) => self.render_model_picker(frame, picker),
             ActiveOverlay::Queue(queue) => self.render_queue_modal(frame, queue),
+            ActiveOverlay::Context(context) => self.render_inspector_modal(
+                frame,
+                " Context (/context) ",
+                context.lines(),
+                Color::Cyan,
+            ),
+            ActiveOverlay::Usage(usage) => {
+                self.render_inspector_modal(frame, " Usage (/usage) ", usage.lines(), Color::Green)
+            }
+            ActiveOverlay::Permissions(permissions) => self.render_inspector_modal(
+                frame,
+                " Permissions (/permissions) ",
+                permissions.lines(),
+                Color::Yellow,
+            ),
         }
+    }
+
+    fn render_inspector_modal(
+        &self,
+        frame: &mut Frame<'_>,
+        title: &str,
+        lines: Vec<String>,
+        accent: Color,
+    ) {
+        let area = centered_rect(84, 70, frame.area());
+        frame.render_widget(Clear, area);
+        let mut rendered: Vec<Line<'static>> = lines
+            .into_iter()
+            .map(|line| Line::from(Span::raw(line)))
+            .collect();
+        rendered.push(Line::from(Span::styled(
+            "Esc: close (read-only inspector)",
+            Style::default().fg(Color::DarkGray),
+        )));
+        let widget = Paragraph::new(rendered)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(title.to_string())
+                    .border_style(Style::default().fg(accent)),
+            )
+            .wrap(Wrap { trim: false });
+        frame.render_widget(widget, area);
     }
 
     fn render_status_bar(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -2081,6 +2489,51 @@ impl TuiApp {
                 TranscriptEntry::ToolCard(card) => {
                     let is_sel = self.selected_tool_card == Some(idx);
                     all_lines.extend(render_tool_card(card, is_sel));
+                }
+                TranscriptEntry::ShellBlock {
+                    command,
+                    output,
+                    running,
+                    exit_code,
+                    status,
+                    ..
+                } => {
+                    let outcome = if *running {
+                        "running…".to_string()
+                    } else {
+                        match (status.as_str(), exit_code) {
+                            ("cancelled", _) => "cancelled".to_string(),
+                            ("failed", _) => "failed".to_string(),
+                            (_, Some(code)) => format!("exit {code}"),
+                            _ => status.clone(),
+                        }
+                    };
+                    all_lines.push(Line::from(vec![
+                        Span::styled(
+                            "❯ ! ".to_string(),
+                            Style::default()
+                                .fg(Color::Magenta)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            command.clone(),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(" [{outcome}]"),
+                            Style::default().fg(if *running {
+                                Color::Yellow
+                            } else {
+                                Color::DarkGray
+                            }),
+                        ),
+                    ]));
+                    for line in output.lines() {
+                        all_lines.push(Line::from(Span::styled(
+                            format!("  {line}"),
+                            Style::default().fg(Color::Gray),
+                        )));
+                    }
                 }
                 TranscriptEntry::SystemBanner { tag, text } => {
                     // Multi-line text (e.g. `/mcp` catalogs): continuation lines align under
@@ -2660,6 +3113,15 @@ pub async fn run_fullscreen_tui(
         std::mem::take(&mut hooks.available_models),
         snap.context_window,
     );
+    app.set_frame_snapshot(snap.last_frame_snapshot.clone());
+    app.set_compaction(hooks.compaction);
+    app.set_markdown_commands(std::mem::take(&mut hooks.markdown_commands));
+    if let Some(cb) = hooks.on_usage_report.take() {
+        app.set_usage_report(cb);
+    }
+    if let Some(cb) = hooks.on_permissions_report.take() {
+        app.set_permissions_report(cb);
+    }
     app.load_queue(&handle.queue());
     let mut event_rx = handle.subscribe();
     if hooks.continue_interrupted {
@@ -2682,7 +3144,14 @@ pub async fn run_fullscreen_tui(
         tokio::select! {
             _ = tick.tick() => {}
             Ok(sev) = event_rx.recv() => {
+                let refresh_frame = matches!(
+                    sev,
+                    SessionEvent::TurnCompleted { .. } | SessionEvent::CompactionCompleted { .. }
+                );
                 app.apply_session_event(sev);
+                if refresh_frame {
+                    app.set_frame_snapshot(handle.state_snapshot().last_frame_snapshot);
+                }
             }
             Some(notice) = notice_rx.recv() => {
                 if let Some(server) = &notice.completed_login {
@@ -2740,6 +3209,7 @@ pub async fn run_fullscreen_tui(
                                         event_rx = handle.subscribe();
                                         let new_snap = handle.state_snapshot();
                                         app.mode = new_snap.mode;
+                                        app.set_frame_snapshot(new_snap.last_frame_snapshot);
                                         app.load_main_rollout(
                                             handle.session_id().to_string(),
                                             new_snap.active_model,
@@ -3061,7 +3531,10 @@ fn event_thread_id(ev: &SessionEvent) -> Option<&str> {
         | SessionEvent::SkillRosterUpdated { thread_id, .. }
         | SessionEvent::QueueUpdated { thread_id, .. }
         | SessionEvent::TurnCompleted { thread_id, .. } => Some(thread_id.as_str()),
-        SessionEvent::ConfigWarning { .. } => None,
+        // Session-local shell output/status carry no thread id.
+        SessionEvent::ConfigWarning { .. }
+        | SessionEvent::ShellOutput { .. }
+        | SessionEvent::ShellCompleted { .. } => None,
     }
 }
 

@@ -26,7 +26,8 @@ pub use goal_and_review::{
 pub use hooks::{HookEvent, HookEventPayload, HookOutcome};
 pub use queue::{MessageQueue, QueueError};
 pub use session::{
-    PluginToolExecutor, SessionBootstrap, SessionHandle, SessionRuntimeState, spawn_session,
+    PluginToolExecutor, SessionBootstrap, SessionHandle, SessionRuntimeState,
+    USER_SHELL_OUTPUT_CAP_BYTES, USER_SHELL_TRUNCATED_LINE, spawn_session,
 };
 pub use skills::{
     MAX_SKILL_BODY_BYTES, MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILL_ERROR_NAMES,

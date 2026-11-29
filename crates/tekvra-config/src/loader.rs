@@ -10,7 +10,8 @@ use uuid::Uuid;
 
 use crate::ConfigError;
 use crate::discovery::{
-    InstructionDoc, SkillMetadata, discover_instructions, discover_skills, find_git_root,
+    InstructionDoc, MarkdownCommand, SkillMetadata, discover_instructions,
+    discover_markdown_commands, discover_skills, find_git_root,
 };
 use crate::schema::{
     CURRENT_CONFIG_VERSION, ConfigNotice, FeatureFlags, PermissionRule, PermissionsToml,
@@ -117,6 +118,8 @@ pub struct ResolvedConfig {
     pub skills: Vec<SkillMetadata>,
     /// Number of project skill packages withheld because `project_root` is untrusted.
     pub withheld_skills: usize,
+    /// Discovered Markdown slash commands (`<name>.md`), project commands last.
+    pub markdown_commands: Vec<MarkdownCommand>,
     /// Candidate Lua entrypoints eligible to load ONLY when `lua_plugins_active()` is true.
     pub eligible_lua_entrypoints: Vec<PathBuf>,
     /// Diagnostic notices emitted during loading, migration, or trust filtering.
@@ -459,7 +462,7 @@ pub fn load_config(
         }
     }
 
-    // 7. Discover hierarchical `AGENTS.md` and `SKILL.md`
+    // 7. Discover hierarchical `AGENTS.md`, `SKILL.md`, and Markdown slash commands
     let instructions = discover_instructions(&paths.global_config_dir, &canonical_cwd);
     let skill_discovery = discover_skills(
         &paths.global_config_dir,
@@ -479,6 +482,21 @@ pub fn load_config(
     }
     let skills = skill_discovery.skills;
     let withheld_skills = skill_discovery.withheld;
+
+    let command_discovery =
+        discover_markdown_commands(&paths.global_config_dir, &project_root, project_trusted);
+    if command_discovery.withheld > 0 {
+        notices.push(ConfigNotice {
+            code: "untrusted_project_commands_withheld".to_string(),
+            message: format!(
+                "Withheld {} project command(s) until folder trust is granted.",
+                command_discovery.withheld
+            ),
+            path: None,
+        });
+    }
+    notices.extend(command_discovery.notices);
+    let markdown_commands = command_discovery.commands;
 
     // 8. Per-server MCP timeout sanity: `0` would make the streaming budget fire
     //    instantly, so keep the built-in default and tell the user.
@@ -511,6 +529,7 @@ pub fn load_config(
         instructions,
         skills,
         withheld_skills,
+        markdown_commands,
         eligible_lua_entrypoints,
         notices,
     })
