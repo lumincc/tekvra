@@ -2129,6 +2129,16 @@ async fn batch_admits_web_search_orders_mixed_results_and_keeps_lsp_out() {
         .await
         .expect_err("lsp_diagnostics must stay out of batch");
     assert!(err.to_string().contains("only accepts"), "got: {err}");
+    let err = reg
+        .execute(
+            &ctx,
+            "bws3",
+            "batch",
+            &json!({ "calls": [{ "tool": "lsp_request", "arguments": { "action": "hover", "path": "notes.txt", "line": 1, "column": 1 } }] }),
+        )
+        .await
+        .expect_err("lsp_request must stay out of batch");
+    assert!(err.to_string().contains("only accepts"), "got: {err}");
 
     // Endpoint deny rules hold inside batch sub-calls.
     let deny_rules = vec![PermissionRule {
