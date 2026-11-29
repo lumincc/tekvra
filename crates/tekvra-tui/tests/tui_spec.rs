@@ -441,7 +441,67 @@ fn fuzzy_slash_and_at_file_completion_excludes_secrets_and_sessions_picker_resum
         TuiCommand::SwitchSession {
             session_id: "thr_older_2".to_string(),
             fork: true,
+            fork_turn: None,
         }
+    );
+}
+
+#[test]
+fn fork_command_parses_optional_turn_and_renders_usage_for_malformed_input() {
+    let mut app = TuiApp::new("thr_ui_fork", "openai/gpt-5.4-codex", PermissionMode::Build);
+
+    // `/fork <id> <turn>` carries the raw turn selector through to the host callback.
+    assert_eq!(
+        submit_text(&mut app, "/fork thr_a 2", KeyModifiers::NONE),
+        TuiCommand::SwitchSession {
+            session_id: "thr_a".to_string(),
+            fork: true,
+            fork_turn: Some("2".to_string()),
+        }
+    );
+
+    // Bare `/fork <id>` copies the whole session.
+    app.input_buffer.clear();
+    app.cursor_byte_pos = 0;
+    assert_eq!(
+        submit_text(&mut app, "/fork thr_a", KeyModifiers::NONE),
+        TuiCommand::SwitchSession {
+            session_id: "thr_a".to_string(),
+            fork: true,
+            fork_turn: None,
+        }
+    );
+
+    // Zero or more than two arguments print usage and dispatch nothing.
+    for command in ["/fork", "/fork a b c"] {
+        app.input_buffer.clear();
+        app.cursor_byte_pos = 0;
+        assert_eq!(
+            submit_text(&mut app, command, KeyModifiers::NONE),
+            TuiCommand::Noop
+        );
+        assert!(
+            last_banner(&app)
+                .expect("usage banner")
+                .contains("/fork <id> [turn]"),
+            "usage banner for `{command}`: {:?}",
+            last_banner(&app)
+        );
+    }
+
+    // `/help` advertises the optional turn argument.
+    app.input_buffer.clear();
+    app.cursor_byte_pos = 0;
+    assert_eq!(
+        submit_text(&mut app, "/help", KeyModifiers::NONE),
+        TuiCommand::Noop
+    );
+    assert!(
+        last_banner(&app)
+            .expect("help banner")
+            .contains("/fork <id> [turn]"),
+        "help banner: {:?}",
+        last_banner(&app)
     );
 }
 
@@ -914,6 +974,7 @@ fn question_modal_answers_prompts_and_search_enter_jumps_to_session() {
         TuiCommand::SwitchSession {
             session_id: "thr_old_42".to_string(),
             fork: false,
+            fork_turn: None,
         }
     );
 }

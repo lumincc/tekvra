@@ -285,9 +285,13 @@ impl WorkspaceSnapshotStore {
                 .map(|p| p.project_id.clone())
                 .unwrap_or_else(|| "default".to_string()),
             model: parent_hdr.model,
-            title: parent_summary
-                .as_ref()
-                .and_then(|p| p.title.as_ref().map(|t| format!("{t} (fork)"))),
+            title: Some(
+                match parent_summary.as_ref().and_then(|p| p.title.as_deref()) {
+                    Some(title) if title.ends_with(" (fork)") => title.to_string(),
+                    Some(title) => format!("{title} (fork)"),
+                    None => "Forked session".to_string(),
+                },
+            ),
             preview: parent_summary
                 .map(|p| p.preview)
                 .unwrap_or_else(|| "Forked session".to_string()),
@@ -505,6 +509,49 @@ impl WorkspaceSnapshotStore {
     }
 }
 
+/// Returns the turn ids (`TurnStarted` records) in rollout order.
+#[must_use]
+pub fn list_turn_ids(records: &[RolloutRecord]) -> Vec<String> {
+    records
+        .iter()
+        .filter_map(|rec| match rec {
+            RolloutRecord::TurnStarted { turn_id, .. } => Some(turn_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Resolves a turn `selector` against `records`.
+///
+/// A selector made only of ASCII digits is a 1-based turn index; any other selector must match a
+/// turn id exactly.
+///
+/// # Errors
+/// Returns [`StorageError::TurnOutOfRange`] when a numeric selector is `< 1` or beyond the number
+/// of turns, and [`StorageError::TurnNotFound`] when a non-numeric selector matches no turn id.
+pub fn resolve_turn_id(records: &[RolloutRecord], selector: &str) -> Result<String, StorageError> {
+    let turn_ids = list_turn_ids(records);
+    let is_index = !selector.is_empty() && selector.bytes().all(|b| b.is_ascii_digit());
+    if is_index {
+        // A numeric selector too large for `u32` is necessarily out of range for any rollout.
+        let requested = selector.parse::<u32>().unwrap_or(u32::MAX);
+        let index = requested as usize;
+        if index == 0 || index > turn_ids.len() {
+            return Err(StorageError::TurnOutOfRange {
+                requested,
+                available: turn_ids.len(),
+            });
+        }
+        Ok(turn_ids[index - 1].clone())
+    } else if turn_ids.iter().any(|turn_id| turn_id == selector) {
+        Ok(selector.to_string())
+    } else {
+        Err(StorageError::TurnNotFound {
+            turn_id: selector.to_string(),
+        })
+    }
+}
+
 fn slice_records_through_turn(
     records: &[RolloutRecord],
     up_to_turn_id: Option<&str>,
@@ -611,4 +658,68 @@ fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), StorageError> {
         source: e.error,
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::StorageError;
+
+    use super::{RolloutRecord, list_turn_ids, resolve_turn_id};
+
+    fn turn_records(turn_ids: &[&str]) -> Vec<RolloutRecord> {
+        turn_ids
+            .iter()
+            .map(|turn_id| RolloutRecord::TurnStarted {
+                turn_id: (*turn_id).to_string(),
+                started_at: 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn list_turn_ids_returns_turn_started_ids_in_order() {
+        let records = turn_records(&["turn_a", "turn_b", "turn_c"]);
+        assert_eq!(list_turn_ids(&records), vec!["turn_a", "turn_b", "turn_c"]);
+    }
+
+    #[test]
+    fn resolve_turn_id_accepts_one_based_index_and_exact_id() {
+        let records = turn_records(&["turn_a", "turn_b", "turn_c"]);
+        assert_eq!(
+            resolve_turn_id(&records, "2").expect("index 2 resolves"),
+            "turn_b"
+        );
+        assert_eq!(
+            resolve_turn_id(&records, "turn_c").expect("exact id resolves"),
+            "turn_c"
+        );
+    }
+
+    #[test]
+    fn resolve_turn_id_rejects_out_of_range_indexes() {
+        let records = turn_records(&["turn_a", "turn_b"]);
+        assert!(matches!(
+            resolve_turn_id(&records, "0"),
+            Err(StorageError::TurnOutOfRange {
+                requested: 0,
+                available: 2
+            })
+        ));
+        assert!(matches!(
+            resolve_turn_id(&records, "3"),
+            Err(StorageError::TurnOutOfRange {
+                requested: 3,
+                available: 2
+            })
+        ));
+    }
+
+    #[test]
+    fn resolve_turn_id_rejects_unknown_id() {
+        let records = turn_records(&["turn_a"]);
+        match resolve_turn_id(&records, "turn_nope") {
+            Err(StorageError::TurnNotFound { turn_id }) => assert_eq!(turn_id, "turn_nope"),
+            other => panic!("expected TurnNotFound, got {other:?}"),
+        }
+    }
 }

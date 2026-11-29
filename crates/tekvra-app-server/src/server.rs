@@ -35,7 +35,8 @@ use tekvra_providers::{
     exchange_oauth_token, generate_pkce_pair,
 };
 use tekvra_storage::{
-    RolloutLog, SessionSummary, StateIndex, WorkspaceSnapshotStore, rollout_path,
+    RolloutLog, SessionSummary, StateIndex, StorageError, WorkspaceSnapshotStore,
+    snapshots::resolve_turn_id,
 };
 use tekvra_tools::{McpAuthStatus, McpGateway, PtyCommandRequest, PtySessionManager};
 use tokio::sync::{mpsc, oneshot};
@@ -498,31 +499,52 @@ impl JsonRpcConnection {
 
     async fn rpc_thread_fork(&self, params: Value) -> Result<Value, (i64, String)> {
         let parent_id = req_str(&params, "threadId")?;
-        let _last_turn = params.get("lastTurnId").and_then(Value::as_str);
-        let new_id = format!("thr_{}", Uuid::now_v7().simple());
-        let state_dir = self
-            .state
-            .config
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .paths
-            .state_dir
-            .clone();
+        let last_turn = match params.get("lastTurnId") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(selector)) => Some(selector.clone()),
+            Some(_) => {
+                return Err((
+                    -32602,
+                    "`lastTurnId` must be a string turn id or 1-based turn number".to_string(),
+                ));
+            }
+        };
 
-        if let Ok(records) = RolloutLog::read_records_readonly(&state_dir, &parent_id) {
-            let dst = rollout_path(&state_dir, &new_id);
-            if let Some(parent_dir) = dst.parent() {
-                let _ = fs::create_dir_all(parent_dir);
+        // Resolve the selector against the parent rollout before writing anything, so an unknown
+        // turn leaves no orphan fork behind.
+        let resolved_turn = match last_turn {
+            Some(selector) => {
+                let state_dir = self
+                    .state
+                    .config
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .paths
+                    .state_dir
+                    .clone();
+                let records = RolloutLog::read_records_readonly(&state_dir, &parent_id)
+                    .map_err(storage_error_rpc)?;
+                Some(resolve_turn_id(&records, &selector).map_err(storage_error_rpc)?)
             }
-            let mut body = String::new();
-            for rec in records {
-                if let Ok(line) = serde_json::to_string(&rec) {
-                    body.push_str(&line);
-                    body.push('\n');
-                }
-            }
-            let _ = fs::write(dst, body);
-        }
+            None => None,
+        };
+
+        let new_id = {
+            let index = self
+                .state
+                .state_index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.state
+                .snapshots()
+                .fork_session(
+                    &index,
+                    &parent_id,
+                    resolved_turn.as_deref(),
+                    Timestamp::now().as_second(),
+                )
+                .map_err(storage_error_rpc)?
+        };
 
         let cfg_snapshot = self
             .state
@@ -2377,6 +2399,18 @@ fn req_str(params: &Value, key: &str) -> Result<String, (i64, String)> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| (-32602, format!("missing string parameter `{key}`")))
+}
+
+/// Maps a storage failure to a JSON-RPC code: missing session/turn selectors are invalid params,
+/// every other storage failure is an internal error.
+fn storage_error_rpc(err: StorageError) -> (i64, String) {
+    let code = match &err {
+        StorageError::SessionNotFound { .. }
+        | StorageError::TurnNotFound { .. }
+        | StorageError::TurnOutOfRange { .. } => -32602,
+        _ => -32603,
+    };
+    (code, err.to_string())
 }
 
 /// Default `account/login/start` wait for the browser callback.

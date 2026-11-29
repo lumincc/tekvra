@@ -34,7 +34,6 @@ use tekvra_tools::{
     is_sensitive_credential_path,
 };
 use tekvra_tui::{McpAuthAction, TuiNotice, TuiNoticeSender, TuiRuntimeHooks};
-use uuid::Uuid;
 
 mod ops;
 
@@ -180,6 +179,9 @@ struct ResumeArgs {
 struct ForkArgs {
     /// Parent session ID to fork from.
     session_id: String,
+    /// Fork at `<TURN_ID>` or 1-based `<N>` (omit to copy the whole session).
+    #[arg(long)]
+    turn: Option<String>,
     /// Optional follow-up prompt to execute headlessly on the forked session.
     #[arg(long)]
     prompt: Option<String>,
@@ -820,9 +822,11 @@ async fn try_main() -> Result<()> {
                     bail!("pass a `<SESSION_ID>` or `--last` to `tekvra resume`");
                 };
 
-            let (handle, records) = open_resumed_or_forked_session(
+            let (handle, records, _) = open_resumed_or_forked_session(
                 &target_id,
                 false,
+                None,
+                &snapshots,
                 &resolved,
                 &router,
                 &driver,
@@ -869,9 +873,11 @@ async fn try_main() -> Result<()> {
             .await
         }
         Some(Commands::Fork(args)) => {
-            let (handle, records) = open_resumed_or_forked_session(
+            let (handle, records, forked_turn) = open_resumed_or_forked_session(
                 &args.session_id,
                 true,
+                args.turn.as_deref(),
+                &snapshots,
                 &resolved,
                 &router,
                 &driver,
@@ -881,8 +887,29 @@ async fn try_main() -> Result<()> {
                 extra_tools.clone(),
             )?;
 
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "type": "fork",
+                        "session_id": handle.session_id(),
+                        "parent_session_id": args.session_id,
+                        "forked_turn": forked_turn,
+                    })
+                );
+                if args.prompt.is_none() {
+                    return Ok(());
+                }
+            } else {
+                match &forked_turn {
+                    Some(turn) => {
+                        println!("Forked session: {} (at turn {turn})", handle.session_id());
+                    }
+                    None => println!("Forked session: {}", handle.session_id()),
+                }
+            }
+
             if let Some(prompt) = args.prompt {
-                println!("Forked session: {}", handle.session_id());
                 let images = load_image_attachments(&cli.image_paths)?;
                 let prompt =
                     apply_skill_flag(cli.skill.as_deref(), Some(prompt))?.expect("prompt present");
@@ -1069,6 +1096,7 @@ async fn launch_interactive_tui(
     let sw_router = router;
     let sw_driver = driver;
     let sw_index = Arc::clone(&state_index);
+    let sw_snapshots = snapshots.clone();
     let sw_mcp = mcp_gateway_opt;
     let sw_plug = plugin_exec_opt;
     let sw_tools = extra_tools;
@@ -1168,10 +1196,12 @@ async fn launch_interactive_tui(
                 Ok((out.summary, out.findings))
             })
         })),
-        on_switch_session: Some(Box::new(move |target_id, fork| {
+        on_switch_session: Some(Box::new(move |target_id, fork, fork_turn| {
             open_resumed_or_forked_session(
                 target_id,
                 fork,
+                fork_turn,
+                &sw_snapshots,
                 &sw_resolved,
                 &sw_router,
                 &sw_driver,
@@ -1180,6 +1210,7 @@ async fn launch_interactive_tui(
                 sw_plug.clone(),
                 sw_tools.clone(),
             )
+            .map(|(handle, records, _)| (handle, records))
             .map_err(|e| e.to_string())
         })),
         on_memory_view: {
@@ -1204,6 +1235,8 @@ async fn launch_interactive_tui(
 fn open_resumed_or_forked_session(
     source_session_id: &str,
     fork: bool,
+    fork_turn: Option<&str>,
+    snapshots: &WorkspaceSnapshotStore,
     resolved: &ResolvedConfig,
     router: &ModelRouter,
     driver: &Arc<dyn ProviderDriver>,
@@ -1211,30 +1244,33 @@ fn open_resumed_or_forked_session(
     mcp_gateway: Option<Arc<dyn McpGateway>>,
     plugin_executor: Option<Arc<dyn PluginToolExecutor>>,
     extra_plugin_tools: Vec<tekvra_providers::ToolDefinition>,
-) -> Result<(SessionHandle, Vec<RolloutRecord>)> {
+) -> Result<(SessionHandle, Vec<RolloutRecord>, Option<String>)> {
     let source_path = rollout_path(&resolved.paths.state_dir, source_session_id);
     if !source_path.is_file() {
         bail!("session `{source_session_id}` rollout file does not exist");
     }
-    let records = RolloutLog::read_records_readonly(&resolved.paths.state_dir, source_session_id)?;
+    let mut records =
+        RolloutLog::read_records_readonly(&resolved.paths.state_dir, source_session_id)?;
 
-    let (effective_id, parent_id) = if fork {
-        let new_id = format!("thr_{}", Uuid::now_v7().simple());
-        let dst = rollout_path(&resolved.paths.state_dir, &new_id);
-        if let Some(parent_dir) = dst.parent() {
-            std::fs::create_dir_all(parent_dir)?;
-        }
-        let mut body = String::new();
-        for rec in &records {
-            if let Ok(line) = serde_json::to_string(rec) {
-                body.push_str(&line);
-                body.push('\n');
-            }
-        }
-        std::fs::write(&dst, body)?;
-        (new_id, Some(source_session_id.to_string()))
+    let (effective_id, parent_id, forked_turn) = if fork {
+        let resolved_turn = fork_turn
+            .map(|selector| tekvra_storage::snapshots::resolve_turn_id(&records, selector))
+            .transpose()?;
+        let child_id = {
+            let index = state_index
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            snapshots.fork_session(
+                &index,
+                source_session_id,
+                resolved_turn.as_deref(),
+                now_epoch_secs(),
+            )?
+        };
+        records = RolloutLog::read_records_readonly(&resolved.paths.state_dir, &child_id)?;
+        (child_id, Some(source_session_id.to_string()), resolved_turn)
     } else {
-        (source_session_id.to_string(), None)
+        (source_session_id.to_string(), None, None)
     };
 
     let handle = spawn_cli_session(
@@ -1248,7 +1284,7 @@ fn open_resumed_or_forked_session(
         plugin_executor,
         extra_plugin_tools,
     )?;
-    Ok((handle, records))
+    Ok((handle, records, forked_turn))
 }
 
 fn scan_workspace_mention_files(root: &Path, max_files: usize) -> Vec<String> {

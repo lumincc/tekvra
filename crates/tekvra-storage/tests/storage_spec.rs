@@ -8,7 +8,7 @@ use tekvra_protocol::{ApprovalScope, GrantLifetime, RevertScope, TokenUsage};
 use tekvra_providers::ProviderMessage;
 use tekvra_storage::{
     RolloutHeader, RolloutLog, RolloutRecord, SessionSummary, StateIndex, StorageError,
-    WorkspaceSnapshotStore, rollout_path,
+    WorkspaceSnapshotStore, list_turn_ids, rollout_path,
 };
 use tempfile::TempDir;
 
@@ -413,4 +413,386 @@ fn usage_aggregates_group_by_model_day_session_with_windows_and_empty_zeros() {
         .usage_aggregate(None, tekvra_storage::UsageGroupBy::Model)
         .expect("by model after delete");
     assert_eq!(by_model_after.len(), 2);
+}
+
+#[test]
+fn fork_session_marks_title_once_and_names_untitled_forks() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let index = StateIndex::open(&state_dir).expect("open StateIndex");
+    let snapshots = WorkspaceSnapshotStore::new(&state_dir);
+
+    let titled_hdr = RolloutHeader {
+        format_version: 1,
+        session_id: "thr_titled".to_string(),
+        parent_session_id: None,
+        forked_from_turn_id: None,
+        cwd: PathBuf::from("/tmp/titled"),
+        model: "openai/gpt-5.4-codex".to_string(),
+        created_at_epoch_secs: 1_700_000_200,
+    };
+    let mut titled_log =
+        RolloutLog::create(&state_dir, &titled_hdr).expect("create titled rollout");
+    titled_log
+        .append(&RolloutRecord::TurnStarted {
+            turn_id: "turn_1".to_string(),
+            started_at: 1_700_000_201,
+        })
+        .expect("append turn_1");
+    drop(titled_log);
+    index
+        .upsert_session(&SessionSummary {
+            id: "thr_titled".to_string(),
+            parent_id: None,
+            forked_from_turn_id: None,
+            cwd: titled_hdr.cwd.clone(),
+            project_id: "proj".to_string(),
+            model: titled_hdr.model.clone(),
+            title: Some("Main".to_string()),
+            preview: "Turn 1".to_string(),
+            archived: false,
+            created_at: 1_700_000_200,
+            updated_at: 1_700_000_200,
+        })
+        .expect("upsert titled");
+
+    let first_fork = snapshots
+        .fork_session(&index, "thr_titled", None, 1_700_000_210)
+        .expect("fork titled parent");
+    assert_eq!(
+        index
+            .get_session(&first_fork)
+            .expect("get first fork")
+            .expect("first fork exists")
+            .title
+            .as_deref(),
+        Some("Main (fork)")
+    );
+
+    let second_fork = snapshots
+        .fork_session(&index, &first_fork, None, 1_700_000_220)
+        .expect("fork the fork");
+    assert_eq!(
+        index
+            .get_session(&second_fork)
+            .expect("get second fork")
+            .expect("second fork exists")
+            .title
+            .as_deref(),
+        Some("Main (fork)"),
+        "fork marker is not appended twice"
+    );
+
+    let untitled_hdr = RolloutHeader {
+        format_version: 1,
+        session_id: "thr_untitled".to_string(),
+        parent_session_id: None,
+        forked_from_turn_id: None,
+        cwd: PathBuf::from("/tmp/untitled"),
+        model: "openai/gpt-5.4-codex".to_string(),
+        created_at_epoch_secs: 1_700_000_300,
+    };
+    drop(RolloutLog::create(&state_dir, &untitled_hdr).expect("create untitled rollout"));
+    let untitled_fork = snapshots
+        .fork_session(&index, "thr_untitled", None, 1_700_000_310)
+        .expect("fork untitled parent");
+    assert_eq!(
+        index
+            .get_session(&untitled_fork)
+            .expect("get untitled fork")
+            .expect("untitled fork exists")
+            .title
+            .as_deref(),
+        Some("Forked session")
+    );
+}
+
+#[test]
+fn fork_at_turn_excludes_later_turn_and_snapshot() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    let edited = ws.join("notes.txt");
+    fs::write(&edited, "v1\n").expect("write notes.txt");
+
+    let index = StateIndex::open(&state_dir).expect("open StateIndex");
+    let snapshots = WorkspaceSnapshotStore::new(&state_dir);
+    let hdr = RolloutHeader {
+        format_version: 1,
+        session_id: "thr_parent".to_string(),
+        parent_session_id: None,
+        forked_from_turn_id: None,
+        cwd: fs::canonicalize(&ws).expect("canonical ws"),
+        model: "openai/gpt-5.4-codex".to_string(),
+        created_at_epoch_secs: 1_700_000_400,
+    };
+    let mut rollout = RolloutLog::create(&state_dir, &hdr).expect("create parent rollout");
+    index
+        .upsert_session(&SessionSummary {
+            id: "thr_parent".to_string(),
+            parent_id: None,
+            forked_from_turn_id: None,
+            cwd: hdr.cwd.clone(),
+            project_id: "proj".to_string(),
+            model: hdr.model.clone(),
+            title: Some("Main".to_string()),
+            preview: "Turn 1".to_string(),
+            archived: false,
+            created_at: 1_700_000_400,
+            updated_at: 1_700_000_400,
+        })
+        .expect("upsert parent");
+
+    rollout
+        .append(&RolloutRecord::TurnStarted {
+            turn_id: "turn_1".to_string(),
+            started_at: 1_700_000_401,
+        })
+        .expect("t1 start");
+    rollout
+        .append(&RolloutRecord::Message {
+            turn_id: "turn_1".to_string(),
+            message: ProviderMessage::user_text("first"),
+        })
+        .expect("t1 message");
+    rollout
+        .append(&RolloutRecord::TurnStarted {
+            turn_id: "turn_2".to_string(),
+            started_at: 1_700_000_410,
+        })
+        .expect("t2 start");
+    let snap2 = snapshots
+        .capture_paths("thr_parent", "turn_2", &ws, &[PathBuf::from("notes.txt")])
+        .expect("capture turn_2");
+    rollout
+        .append(&RolloutRecord::SnapshotRecorded {
+            turn_id: "turn_2".to_string(),
+            snapshot_id: snap2.snapshot_id.clone(),
+        })
+        .expect("record turn_2 snapshot");
+    fs::write(&edited, "v2\n").expect("edit notes.txt v2");
+    rollout
+        .append(&RolloutRecord::TurnStarted {
+            turn_id: "turn_3".to_string(),
+            started_at: 1_700_000_420,
+        })
+        .expect("t3 start");
+    let snap3 = snapshots
+        .capture_paths("thr_parent", "turn_3", &ws, &[PathBuf::from("notes.txt")])
+        .expect("capture turn_3");
+    rollout
+        .append(&RolloutRecord::SnapshotRecorded {
+            turn_id: "turn_3".to_string(),
+            snapshot_id: snap3.snapshot_id,
+        })
+        .expect("record turn_3 snapshot");
+    fs::write(&edited, "v3\n").expect("edit notes.txt v3");
+    rollout
+        .append(&RolloutRecord::TurnCompleted {
+            turn_id: "turn_3".to_string(),
+            status: "completed".to_string(),
+            usage: TokenUsage::default(),
+        })
+        .expect("t3 complete");
+    drop(rollout);
+
+    let parent_bytes_before =
+        fs::read(rollout_path(&state_dir, "thr_parent")).expect("read parent before fork");
+
+    let child_id = snapshots
+        .fork_session(&index, "thr_parent", Some("turn_2"), 1_700_000_430)
+        .expect("fork at turn_2");
+
+    let child_records =
+        RolloutLog::read_records_readonly(&state_dir, &child_id).expect("read child rollout");
+    let RolloutRecord::Header(child_hdr) = &child_records[0] else {
+        panic!("child rollout must start with a header");
+    };
+    assert_eq!(child_hdr.session_id, child_id);
+    assert_eq!(child_hdr.parent_session_id.as_deref(), Some("thr_parent"));
+    assert_eq!(child_hdr.forked_from_turn_id.as_deref(), Some("turn_2"));
+    assert_eq!(child_hdr.cwd, hdr.cwd);
+    assert_eq!(child_hdr.model, hdr.model);
+    assert!(
+        child_records.iter().all(|record| match record {
+            RolloutRecord::Header(_) => true,
+            RolloutRecord::TurnStarted { turn_id, .. }
+            | RolloutRecord::Message { turn_id, .. }
+            | RolloutRecord::ToolCard { turn_id, .. }
+            | RolloutRecord::SnapshotRecorded { turn_id, .. }
+            | RolloutRecord::SteeringNote { turn_id, .. }
+            | RolloutRecord::TurnCompleted { turn_id, .. } => turn_id != "turn_3",
+        }),
+        "child rollout must not contain any turn_3 record"
+    );
+    assert_eq!(
+        list_turn_ids(&child_records),
+        vec!["turn_1".to_string(), "turn_2".to_string()]
+    );
+
+    let child_summary = index
+        .get_session(&child_id)
+        .expect("get child")
+        .expect("child index row exists");
+    assert_eq!(child_summary.parent_id.as_deref(), Some("thr_parent"));
+    assert_eq!(child_summary.forked_from_turn_id.as_deref(), Some("turn_2"));
+
+    let parent_manifests = snapshots
+        .list_manifests("thr_parent")
+        .expect("parent manifests");
+    assert_eq!(parent_manifests.len(), 2);
+    let child_manifests = snapshots
+        .list_manifests(&child_id)
+        .expect("child manifests");
+    assert_eq!(child_manifests.len(), 1);
+    let mut expected_child_manifest = parent_manifests[0].clone();
+    assert_eq!(expected_child_manifest.turn_id, "turn_2");
+    expected_child_manifest.session_id.clone_from(&child_id);
+    assert_eq!(child_manifests[0], expected_child_manifest);
+
+    let parent_manifests_after = snapshots
+        .list_manifests("thr_parent")
+        .expect("parent manifests after");
+    assert_eq!(parent_manifests_after.len(), 2);
+    assert_eq!(
+        parent_manifests_after
+            .iter()
+            .map(|m| m.turn_id.clone())
+            .collect::<Vec<_>>(),
+        vec!["turn_2".to_string(), "turn_3".to_string()]
+    );
+
+    let parent_bytes_after =
+        fs::read(rollout_path(&state_dir, "thr_parent")).expect("read parent after fork");
+    assert_eq!(
+        parent_bytes_after, parent_bytes_before,
+        "parent rollout is untouched"
+    );
+}
+
+#[test]
+fn fork_session_without_turn_copies_all_records() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let index = StateIndex::open(&state_dir).expect("open StateIndex");
+    let snapshots = WorkspaceSnapshotStore::new(&state_dir);
+    let hdr = RolloutHeader {
+        format_version: 1,
+        session_id: "thr_full".to_string(),
+        parent_session_id: None,
+        forked_from_turn_id: None,
+        cwd: PathBuf::from("/tmp/full"),
+        model: "openai/gpt-5.4-codex".to_string(),
+        created_at_epoch_secs: 1_700_000_500,
+    };
+    let mut rollout = RolloutLog::create(&state_dir, &hdr).expect("create rollout");
+    for turn in ["turn_1", "turn_2"] {
+        rollout
+            .append(&RolloutRecord::TurnStarted {
+                turn_id: turn.to_string(),
+                started_at: 1_700_000_501,
+            })
+            .expect("append turn");
+        rollout
+            .append(&RolloutRecord::Message {
+                turn_id: turn.to_string(),
+                message: ProviderMessage::user_text(turn),
+            })
+            .expect("append message");
+    }
+    drop(rollout);
+
+    let parent_records =
+        RolloutLog::read_records_readonly(&state_dir, "thr_full").expect("read parent records");
+    let child_id = snapshots
+        .fork_session(&index, "thr_full", None, 1_700_000_510)
+        .expect("full fork");
+    let child_records =
+        RolloutLog::read_records_readonly(&state_dir, &child_id).expect("read child records");
+    assert_eq!(child_records.len(), parent_records.len());
+    assert_eq!(child_records[1..], parent_records[1..]);
+    let RolloutRecord::Header(child_hdr) = &child_records[0] else {
+        panic!("child rollout must start with a header");
+    };
+    assert_eq!(child_hdr.parent_session_id.as_deref(), Some("thr_full"));
+    assert_eq!(child_hdr.forked_from_turn_id, None);
+    let child_summary = index
+        .get_session(&child_id)
+        .expect("get child")
+        .expect("child index row exists");
+    assert_eq!(child_summary.forked_from_turn_id, None);
+}
+
+#[test]
+fn fork_session_unknown_turn_and_missing_parent_have_no_side_effects() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).expect("mkdir state");
+    let index = StateIndex::open(&state_dir).expect("open StateIndex");
+    let snapshots = WorkspaceSnapshotStore::new(&state_dir);
+    let hdr = RolloutHeader {
+        format_version: 1,
+        session_id: "thr_parent".to_string(),
+        parent_session_id: None,
+        forked_from_turn_id: None,
+        cwd: PathBuf::from("/tmp/parent"),
+        model: "openai/gpt-5.4-codex".to_string(),
+        created_at_epoch_secs: 1_700_000_600,
+    };
+    let mut rollout = RolloutLog::create(&state_dir, &hdr).expect("create rollout");
+    for turn in ["turn_1", "turn_2"] {
+        rollout
+            .append(&RolloutRecord::TurnStarted {
+                turn_id: turn.to_string(),
+                started_at: 1_700_000_601,
+            })
+            .expect("append turn");
+    }
+    drop(rollout);
+    index
+        .upsert_session(&SessionSummary {
+            id: "thr_parent".to_string(),
+            parent_id: None,
+            forked_from_turn_id: None,
+            cwd: hdr.cwd.clone(),
+            project_id: "proj".to_string(),
+            model: hdr.model.clone(),
+            title: Some("Main".to_string()),
+            preview: "Turn 1".to_string(),
+            archived: false,
+            created_at: 1_700_000_600,
+            updated_at: 1_700_000_600,
+        })
+        .expect("upsert parent");
+
+    let rollout_count = || {
+        fs::read_dir(state_dir.join("rollouts"))
+            .expect("read rollouts dir")
+            .count()
+    };
+    let files_before = rollout_count();
+    let sessions_before = index
+        .list_sessions(true, 100, 0)
+        .expect("list sessions before")
+        .len();
+
+    match snapshots.fork_session(&index, "thr_parent", Some("turn_nope"), 1_700_000_610) {
+        Err(StorageError::TurnNotFound { turn_id }) => assert_eq!(turn_id, "turn_nope"),
+        other => panic!("expected TurnNotFound, got {other:?}"),
+    }
+    match snapshots.fork_session(&index, "thr_missing", None, 1_700_000_620) {
+        Err(StorageError::SessionNotFound { session_id }) => assert_eq!(session_id, "thr_missing"),
+        other => panic!("expected SessionNotFound, got {other:?}"),
+    }
+
+    assert_eq!(rollout_count(), files_before, "no new rollout file written");
+    assert_eq!(
+        index
+            .list_sessions(true, 100, 0)
+            .expect("list sessions after")
+            .len(),
+        sessions_before,
+        "no new session row written"
+    );
 }

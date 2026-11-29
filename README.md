@@ -77,8 +77,10 @@ tekvra -m anthropic/claude-sonnet-4-5 --mode plan "Analyze the workspace archite
 
 # Resume the most recent session or fork from an existing session ID
 tekvra resume --last
-tekvra fork <SESSION_UUID>
+tekvra fork <SESSION_UUID> [--turn <TURN_ID|N>] [--prompt …] [--json]
 ```
+
+`--turn` forks the conversation through that turn (id or 1-based number) without touching the parent; omitted, the whole session is copied. `--json` without `--prompt` prints one `{"type":"fork", …}` line and exits instead of opening the TUI.
 
 ### Headless Automation, Code Review & Protocol Servers
 

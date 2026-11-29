@@ -581,6 +581,242 @@ async fn cli_exec_output_file_and_resume_last_and_fork_preserve_conversation() {
     );
 }
 
+struct ThreeTurnSeed {
+    _tmp: TempDir,
+    ws: std::path::PathBuf,
+    cfg_dir: std::path::PathBuf,
+    state_dir: std::path::PathBuf,
+    session_id: String,
+    turn_ids: Vec<String>,
+}
+
+async fn seed_three_turn_session() -> ThreeTurnSeed {
+    use tekvra_storage::{RolloutLog, RolloutRecord, StateIndex};
+
+    let base_url =
+        spawn_mock_openai_server(vec!["TURN_ONE_REPLY", "TURN_TWO_REPLY", "TURN_THREE_REPLY"])
+            .await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("repo");
+    let cfg_dir = tmp.path().join("cfg");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(ws.join(".git")).expect("mkdir .git");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+    std::fs::create_dir_all(&state_dir).expect("mkdir state");
+    std::fs::write(
+        cfg_dir.join("providers.toml"),
+        format!("version = 2\n\n[providers.openai]\nbase_url = \"{base_url}\"\n"),
+    )
+    .expect("write providers.toml");
+
+    let bin = env!("CARGO_BIN_EXE_tekvra");
+    let first = Command::new(bin)
+        .current_dir(&ws)
+        .env("TEKVRA_CONFIG_DIR", &cfg_dir)
+        .env("TEKVRA_STATE_DIR", &state_dir)
+        .env("OPENAI_API_KEY", "sk-test-fork-turn")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .args(["--no-plugins", "exec", "First prompt"])
+        .output()
+        .await
+        .expect("run turn 1");
+    assert!(
+        first.status.success(),
+        "turn 1 stderr={}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    let idx = StateIndex::open(&state_dir).expect("open state index");
+    let session_id = idx
+        .list_sessions(false, 1, 0)
+        .expect("list sessions")
+        .into_iter()
+        .next()
+        .expect("seeded session")
+        .id;
+    drop(idx);
+
+    for prompt in ["Second prompt", "Third prompt"] {
+        let out = Command::new(bin)
+            .current_dir(&ws)
+            .env("TEKVRA_CONFIG_DIR", &cfg_dir)
+            .env("TEKVRA_STATE_DIR", &state_dir)
+            .env("OPENAI_API_KEY", "sk-test-fork-turn")
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .args(["--no-plugins", "resume", &session_id, "--prompt", prompt])
+            .output()
+            .await
+            .expect("run follow-up turn");
+        assert!(
+            out.status.success(),
+            "follow-up turn stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let records =
+        RolloutLog::read_records_readonly(&state_dir, &session_id).expect("read parent rollout");
+    let turn_ids: Vec<String> = records
+        .iter()
+        .filter_map(|rec| match rec {
+            RolloutRecord::TurnStarted { turn_id, .. } => Some(turn_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(turn_ids.len(), 3, "expected 3 turns, got {turn_ids:?}");
+
+    ThreeTurnSeed {
+        _tmp: tmp,
+        ws,
+        cfg_dir,
+        state_dir,
+        session_id,
+        turn_ids,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_fork_at_turn_json_slices_rollout_and_links_parent_turn() {
+    use tekvra_storage::{RolloutLog, RolloutRecord, StateIndex};
+
+    let seed = seed_three_turn_session().await;
+    let bin = env!("CARGO_BIN_EXE_tekvra");
+    let forked = Command::new(bin)
+        .current_dir(&seed.ws)
+        .env("TEKVRA_CONFIG_DIR", &seed.cfg_dir)
+        .env("TEKVRA_STATE_DIR", &seed.state_dir)
+        .env("OPENAI_API_KEY", "sk-test-fork-turn")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .args([
+            "--no-plugins",
+            "fork",
+            &seed.session_id,
+            "--turn",
+            "2",
+            "--json",
+        ])
+        .output()
+        .await
+        .expect("run fork at turn");
+    assert!(
+        forked.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&forked.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&forked.stdout);
+    let lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(lines.len(), 1, "expected one JSON line, got {stdout:?}");
+    let obj: Value = serde_json::from_str(lines[0]).expect("parse fork json");
+    assert_eq!(obj["type"], "fork");
+    assert_eq!(obj["parent_session_id"], seed.session_id.as_str());
+    let expected_turn = seed.turn_ids[1].clone();
+    assert_eq!(obj["forked_turn"], expected_turn.as_str());
+    let child_id = obj["session_id"]
+        .as_str()
+        .expect("session_id is a string")
+        .to_string();
+    assert!(child_id.starts_with("thr_"), "child id={child_id}");
+    assert_ne!(child_id, seed.session_id);
+
+    let idx = StateIndex::open(&seed.state_dir).expect("open state index");
+    let sessions = idx.list_sessions(false, 10, 0).expect("list sessions");
+    assert_eq!(sessions.len(), 2);
+    let child = sessions
+        .iter()
+        .find(|s| s.id == child_id)
+        .expect("forked session row");
+    assert_eq!(child.parent_id.as_deref(), Some(seed.session_id.as_str()));
+    assert_eq!(
+        child.forked_from_turn_id.as_deref(),
+        Some(expected_turn.as_str())
+    );
+
+    let child_records =
+        RolloutLog::read_records_readonly(&seed.state_dir, &child_id).expect("read child rollout");
+    let child_turns: Vec<String> = child_records
+        .iter()
+        .filter_map(|rec| match rec {
+            RolloutRecord::TurnStarted { turn_id, .. } => Some(turn_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(child_turns, seed.turn_ids[..2].to_vec());
+    assert!(
+        !child_records.iter().any(
+            |rec| matches!(rec, RolloutRecord::TurnStarted { turn_id, .. } if turn_id == &seed.turn_ids[2])
+        ),
+        "fork must not contain turn 3"
+    );
+    match &child_records[0] {
+        RolloutRecord::Header(hdr) => {
+            assert_eq!(hdr.session_id, child_id);
+            assert_eq!(
+                hdr.parent_session_id.as_deref(),
+                Some(seed.session_id.as_str())
+            );
+            assert_eq!(
+                hdr.forked_from_turn_id.as_deref(),
+                Some(expected_turn.as_str())
+            );
+        }
+        other => panic!("expected child header, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_fork_at_unknown_turn_fails_without_creating_session() {
+    use tekvra_storage::StateIndex;
+
+    let seed = seed_three_turn_session().await;
+    let bin = env!("CARGO_BIN_EXE_tekvra");
+
+    let out_of_range = Command::new(bin)
+        .current_dir(&seed.ws)
+        .env("TEKVRA_CONFIG_DIR", &seed.cfg_dir)
+        .env("TEKVRA_STATE_DIR", &seed.state_dir)
+        .env("OPENAI_API_KEY", "sk-test-fork-turn")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .args(["--no-plugins", "fork", &seed.session_id, "--turn", "9"])
+        .output()
+        .await
+        .expect("run fork --turn 9");
+    assert!(!out_of_range.status.success());
+    let stderr = String::from_utf8_lossy(&out_of_range.stderr);
+    assert!(stderr.contains("turn 9"), "stderr={stderr}");
+    assert!(stderr.contains("3 turns"), "stderr={stderr}");
+
+    let unknown = Command::new(bin)
+        .current_dir(&seed.ws)
+        .env("TEKVRA_CONFIG_DIR", &seed.cfg_dir)
+        .env("TEKVRA_STATE_DIR", &seed.state_dir)
+        .env("OPENAI_API_KEY", "sk-test-fork-turn")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .args([
+            "--no-plugins",
+            "fork",
+            &seed.session_id,
+            "--turn",
+            "turn_nope",
+        ])
+        .output()
+        .await
+        .expect("run fork --turn turn_nope");
+    assert!(!unknown.status.success());
+    let stderr = String::from_utf8_lossy(&unknown.stderr);
+    assert!(stderr.contains("turn_nope"), "stderr={stderr}");
+    assert!(stderr.contains("not found"), "stderr={stderr}");
+
+    let idx = StateIndex::open(&seed.state_dir).expect("open state index");
+    let sessions = idx.list_sessions(false, 10, 0).expect("list sessions");
+    assert_eq!(sessions.len(), 1, "failed forks must not create sessions");
+    assert_eq!(sessions[0].id, seed.session_id);
+}
+
 fn tekvra_providers_url_query(raw_url: &str) -> std::collections::BTreeMap<String, String> {
     let (_, query) = raw_url.split_once('?').unwrap_or((raw_url, ""));
     let mut out = std::collections::BTreeMap::new();

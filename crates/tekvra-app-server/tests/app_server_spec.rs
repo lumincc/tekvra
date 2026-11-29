@@ -16,7 +16,9 @@ use tekvra_providers::{
     ModelCapabilities, ModelRouter, OAuthProviderEndpoints, ProviderDefinition, ProviderDriver,
     ProviderError, ProviderMessage, ProviderRegistry, SecretToken, StoredOAuthAccount, StreamDelta,
 };
-use tekvra_storage::{StateIndex, WorkspaceSnapshotStore};
+use tekvra_storage::{
+    RolloutHeader, RolloutLog, RolloutRecord, StateIndex, WorkspaceSnapshotStore,
+};
 use tekvra_tools::{
     McpAuthStatus, McpGateway, McpPromptArgument, McpPromptDescriptor, McpResourceDescriptor,
     McpResourceTemplateDescriptor, McpServerHooks, McpToolDescriptor, ToolsError,
@@ -2356,4 +2358,357 @@ async fn config_write_reports_io_failure() {
     {
         let _ = (&env, &mut client);
     }
+}
+
+type ForkClientWriter = tokio::io::WriteHalf<tokio::io::DuplexStream>;
+type ForkClientLines = tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>;
+
+async fn send_json(writer: &mut ForkClientWriter, frame: Value) {
+    writer
+        .write_all(format!("{frame}\n").as_bytes())
+        .await
+        .expect("write frame");
+}
+
+async fn next_json(lines: &mut ForkClientLines) -> Value {
+    let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+        .await
+        .expect("frame timeout")
+        .expect("frame io")
+        .expect("frame");
+    serde_json::from_str(&line).expect("frame json")
+}
+
+/// Starts a thread and returns its id, skipping the `thread/started` notification.
+async fn start_thread(writer: &mut ForkClientWriter, lines: &mut ForkClientLines) -> String {
+    send_json(
+        writer,
+        json!({ "id": 2, "method": "thread/start", "params": {} }),
+    )
+    .await;
+    loop {
+        let msg = next_json(lines).await;
+        if msg["id"] == json!(2) {
+            return msg["result"]["thread"]["id"]
+                .as_str()
+                .expect("thread id")
+                .to_string();
+        }
+    }
+}
+
+/// Runs one turn to completion and returns the turn id the session persisted.
+async fn run_turn(
+    writer: &mut ForkClientWriter,
+    lines: &mut ForkClientLines,
+    id: i64,
+    thread_id: &str,
+    text: &str,
+) -> String {
+    send_json(
+        writer,
+        json!({
+            "id": id,
+            "method": "turn/start",
+            "params": { "threadId": thread_id, "input": [{ "type": "text", "text": text }] }
+        }),
+    )
+    .await;
+    loop {
+        let msg = next_json(lines).await;
+        if msg["method"] == json!("turn/completed") {
+            assert_eq!(msg["params"]["threadId"], json!(thread_id));
+            assert_eq!(msg["params"]["turn"]["status"], json!("completed"), "{msg}");
+            return msg["params"]["turn"]["id"]
+                .as_str()
+                .expect("turn id")
+                .to_string();
+        }
+    }
+}
+
+/// Sends `thread/fork` and returns the response frame plus every `thread/started` notification
+/// observed before it.
+async fn fork(
+    writer: &mut ForkClientWriter,
+    lines: &mut ForkClientLines,
+    id: i64,
+    params: Value,
+) -> (Value, Vec<Value>) {
+    send_json(
+        writer,
+        json!({ "id": id, "method": "thread/fork", "params": params }),
+    )
+    .await;
+    let mut started = Vec::new();
+    loop {
+        let msg = next_json(lines).await;
+        if msg["method"] == json!("thread/started") {
+            started.push(msg["params"]["thread"].clone());
+            continue;
+        }
+        if msg["id"] == json!(id) {
+            return (msg, started);
+        }
+    }
+}
+
+fn rollout_turn_ids(records: &[RolloutRecord]) -> Vec<String> {
+    records
+        .iter()
+        .filter_map(|rec| match rec {
+            RolloutRecord::TurnStarted { turn_id, .. } => Some(turn_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn rollout_header(records: &[RolloutRecord]) -> RolloutHeader {
+    match records.first() {
+        Some(RolloutRecord::Header(header)) => header.clone(),
+        other => panic!("rollout must start with a header, got: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn thread_fork_at_turn_copies_only_kept_turns() {
+    let env = spec_env();
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let (srv_r, srv_w) = tokio::io::split(server_stream);
+    let state = env.state.clone();
+    tokio::spawn(async move {
+        let _ = serve_read_write(srv_r, srv_w, state).await;
+    });
+    let (read_half, mut writer) = tokio::io::split(client_stream);
+    let mut lines = BufReader::new(read_half).lines();
+
+    send_json(
+        &mut writer,
+        json!({ "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "fork-spec", "version": "0" } } }),
+    )
+    .await;
+    let init = next_json(&mut lines).await;
+    assert!(init.get("result").is_some(), "{init}");
+    send_json(&mut writer, json!({ "method": "initialized" })).await;
+
+    let parent = start_thread(&mut writer, &mut lines).await;
+    let turn_one = run_turn(&mut writer, &mut lines, 3, &parent, "first").await;
+    let turn_two = run_turn(&mut writer, &mut lines, 4, &parent, "second").await;
+    assert_ne!(turn_one, turn_two);
+
+    // Fork at the first turn: the child keeps turn 1 only and is parent-linked.
+    let (reply, started) = fork(
+        &mut writer,
+        &mut lines,
+        5,
+        json!({ "threadId": parent, "lastTurnId": turn_one }),
+    )
+    .await;
+    assert!(reply.get("error").is_none(), "fork failed: {reply}");
+    let child_thread = &reply["result"]["thread"];
+    assert_eq!(child_thread["forkedFromId"], json!(parent), "{reply}");
+    assert_eq!(started.len(), 1, "one thread/started expected: {started:?}");
+    assert_eq!(started[0]["id"], child_thread["id"]);
+    assert_eq!(started[0]["forkedFromId"], json!(parent));
+
+    let child_id = child_thread["id"].as_str().expect("child id").to_string();
+    let child_records =
+        RolloutLog::read_records_readonly(&env.state_dir, &child_id).expect("read child rollout");
+    assert_eq!(rollout_turn_ids(&child_records), vec![turn_one.clone()]);
+    assert!(
+        !format!("{child_records:?}").contains(&turn_two),
+        "child rollout leaked turn 2: {child_records:?}"
+    );
+    let child_header = rollout_header(&child_records);
+    assert_eq!(child_header.session_id, child_id);
+    assert_eq!(
+        child_header.parent_session_id.as_deref(),
+        Some(parent.as_str())
+    );
+    assert_eq!(
+        child_header.forked_from_turn_id.as_deref(),
+        Some(turn_one.as_str())
+    );
+    let parent_header = rollout_header(
+        &RolloutLog::read_records_readonly(&env.state_dir, &parent).expect("read parent rollout"),
+    );
+    assert_eq!(child_header.model, parent_header.model);
+
+    let index = StateIndex::open(&env.state_dir).expect("state index");
+    let child_row = index
+        .get_session(&child_id)
+        .expect("query child")
+        .expect("child index row");
+    assert_eq!(child_row.parent_id.as_deref(), Some(parent.as_str()));
+    assert_eq!(
+        child_row.forked_from_turn_id.as_deref(),
+        Some(turn_one.as_str())
+    );
+
+    // Omitted `lastTurnId` forks the whole session.
+    let (full_reply, full_started) =
+        fork(&mut writer, &mut lines, 6, json!({ "threadId": parent })).await;
+    assert!(
+        full_reply.get("error").is_none(),
+        "full fork failed: {full_reply}"
+    );
+    let full_thread = &full_reply["result"]["thread"];
+    assert_eq!(full_thread["forkedFromId"], json!(parent));
+    assert_eq!(
+        full_started.len(),
+        1,
+        "one thread/started expected: {full_started:?}"
+    );
+    let full_id = full_thread["id"]
+        .as_str()
+        .expect("full fork id")
+        .to_string();
+    let full_records =
+        RolloutLog::read_records_readonly(&env.state_dir, &full_id).expect("read full rollout");
+    assert_eq!(
+        rollout_turn_ids(&full_records),
+        vec![turn_one.clone(), turn_two.clone()]
+    );
+    assert_eq!(
+        rollout_header(&full_records).forked_from_turn_id,
+        None,
+        "a full copy must not name a fork turn"
+    );
+    let full_row = index
+        .get_session(&full_id)
+        .expect("query full fork")
+        .expect("full fork index row");
+    assert_eq!(full_row.parent_id.as_deref(), Some(parent.as_str()));
+    assert_eq!(full_row.forked_from_turn_id, None);
+
+    // The parent rollout is untouched by either fork.
+    let parent_records =
+        RolloutLog::read_records_readonly(&env.state_dir, &parent).expect("read parent rollout");
+    assert_eq!(rollout_turn_ids(&parent_records), vec![turn_one, turn_two]);
+}
+
+#[tokio::test]
+async fn thread_fork_rejects_unknown_turn_and_thread() {
+    let env = spec_env();
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let (srv_r, srv_w) = tokio::io::split(server_stream);
+    let state = env.state.clone();
+    tokio::spawn(async move {
+        let _ = serve_read_write(srv_r, srv_w, state).await;
+    });
+    let (read_half, mut writer) = tokio::io::split(client_stream);
+    let mut lines = BufReader::new(read_half).lines();
+
+    send_json(
+        &mut writer,
+        json!({ "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "fork-spec", "version": "0" } } }),
+    )
+    .await;
+    let init = next_json(&mut lines).await;
+    assert!(init.get("result").is_some(), "{init}");
+    send_json(&mut writer, json!({ "method": "initialized" })).await;
+
+    let parent = start_thread(&mut writer, &mut lines).await;
+    run_turn(&mut writer, &mut lines, 3, &parent, "first").await;
+    run_turn(&mut writer, &mut lines, 4, &parent, "second").await;
+
+    let sessions_before = StateIndex::open(&env.state_dir)
+        .expect("state index")
+        .list_sessions(false, 100, 0)
+        .expect("list sessions")
+        .len();
+
+    // 1-based index past the end names the requested turn and the available count.
+    let (reply, started) = fork(
+        &mut writer,
+        &mut lines,
+        5,
+        json!({ "threadId": parent, "lastTurnId": "7" }),
+    )
+    .await;
+    assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
+    let message = reply["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains('7'),
+        "message must name the turn: {message}"
+    );
+    assert!(
+        message.contains('2'),
+        "message must name the count: {message}"
+    );
+    assert!(
+        started.is_empty(),
+        "failed fork emitted thread/started: {started:?}"
+    );
+
+    // Unknown turn id.
+    let (reply, started) = fork(
+        &mut writer,
+        &mut lines,
+        6,
+        json!({ "threadId": parent, "lastTurnId": "turn_nope" }),
+    )
+    .await;
+    assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
+    let message = reply["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("turn_nope"),
+        "message must name the turn: {message}"
+    );
+    assert!(
+        started.is_empty(),
+        "failed fork emitted thread/started: {started:?}"
+    );
+
+    // Unknown parent thread.
+    let (reply, started) = fork(
+        &mut writer,
+        &mut lines,
+        7,
+        json!({ "threadId": "thr_missing" }),
+    )
+    .await;
+    assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
+    let message = reply["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("thr_missing"),
+        "message must name the thread: {message}"
+    );
+    assert!(
+        started.is_empty(),
+        "failed fork emitted thread/started: {started:?}"
+    );
+
+    // A non-string `lastTurnId` is invalid params, not a silent full copy.
+    let (reply, started) = fork(
+        &mut writer,
+        &mut lines,
+        8,
+        json!({ "threadId": parent, "lastTurnId": 2 }),
+    )
+    .await;
+    assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
+    let message = reply["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("lastTurnId"),
+        "message must name the field: {message}"
+    );
+    assert!(
+        started.is_empty(),
+        "failed fork emitted thread/started: {started:?}"
+    );
+
+    let sessions_after = StateIndex::open(&env.state_dir)
+        .expect("state index")
+        .list_sessions(false, 100, 0)
+        .expect("list sessions")
+        .len();
+    assert_eq!(
+        sessions_after, sessions_before,
+        "failed forks must not create session rows"
+    );
+    let rollouts = std::fs::read_dir(env.state_dir.join("rollouts"))
+        .expect("read rollouts dir")
+        .count();
+    assert_eq!(rollouts, 1, "only the parent rollout may exist");
 }

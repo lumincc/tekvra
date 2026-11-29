@@ -116,6 +116,8 @@ pub enum TuiCommand {
         session_id: String,
         /// `true` to fork a new session branch from `session_id`; `false` to resume `session_id`.
         fork: bool,
+        /// Raw turn selector (`<TURN_ID>` or 1-based `N`) to fork at; `None` copies the whole session.
+        fork_turn: Option<String>,
     },
     /// Execute FTS5 `/search <query>` against `StateIndex`.
     RunSearch {
@@ -183,7 +185,7 @@ pub type PluginSlashCommandsProvider = Box<dyn Fn() -> Vec<(String, String)> + S
 
 /// Boxed callback invoked when resuming or forking a session from `/sessions`.
 pub type SwitchSessionHandler =
-    Box<dyn FnMut(&str, bool) -> Result<SwitchSessionOutcome, String> + Send>;
+    Box<dyn FnMut(&str, bool, Option<&str>) -> Result<SwitchSessionOutcome, String> + Send>;
 
 /// Sign-in or sign-out requested through `/mcp login` / `/mcp logout`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1049,6 +1051,7 @@ impl TuiApp {
                         Some(session_id) => TuiCommand::SwitchSession {
                             session_id,
                             fork: false,
+                            fork_turn: None,
                         },
                         None => TuiCommand::Noop,
                     }
@@ -1077,7 +1080,11 @@ impl TuiApp {
                     let fork = sessions.fork_mode;
                     self.overlay = ActiveOverlay::None;
                     match target {
-                        Some(session_id) => TuiCommand::SwitchSession { session_id, fork },
+                        Some(session_id) => TuiCommand::SwitchSession {
+                            session_id,
+                            fork,
+                            fork_turn: None,
+                        },
                         None => TuiCommand::Noop,
                     }
                 }
@@ -1405,24 +1412,35 @@ impl TuiApp {
                 return TuiCommand::SwitchSession {
                     session_id: sid.to_string(),
                     fork: false,
+                    fork_turn: None,
                 };
             }
         }
-        if trimmed == "/fork" {
-            self.main_transcript.push(TranscriptEntry::SystemBanner {
-                tag: "error".to_string(),
-                text: "Usage: `/fork <session_id>`".to_string(),
-            });
-            return TuiCommand::Noop;
-        }
-        if let Some(rest) = trimmed.strip_prefix("/fork ") {
-            let sid = rest.trim();
-            if !sid.is_empty() {
-                return TuiCommand::SwitchSession {
-                    session_id: sid.to_string(),
+        if trimmed == "/fork" || trimmed.starts_with("/fork ") {
+            let mut parts = trimmed.split_whitespace();
+            let _command = parts.next();
+            let session_id = parts.next();
+            let fork_turn = parts.next();
+            let extra = parts.next();
+            return match (session_id, fork_turn, extra) {
+                (Some(session_id), None, None) => TuiCommand::SwitchSession {
+                    session_id: session_id.to_string(),
                     fork: true,
-                };
-            }
+                    fork_turn: None,
+                },
+                (Some(session_id), Some(turn), None) => TuiCommand::SwitchSession {
+                    session_id: session_id.to_string(),
+                    fork: true,
+                    fork_turn: Some(turn.to_string()),
+                },
+                _ => {
+                    self.main_transcript.push(TranscriptEntry::SystemBanner {
+                        tag: "error".to_string(),
+                        text: "Usage: `/fork <id> [turn]`".to_string(),
+                    });
+                    TuiCommand::Noop
+                }
+            };
         }
         if trimmed == "/tasks" {
             return TuiCommand::OpenTasksOverlay;
@@ -2392,9 +2410,13 @@ pub async fn run_fullscreen_tui(
                                 .unwrap_or_default();
                             app.open_sessions_overlay(sessions);
                         }
-                        TuiCommand::SwitchSession { session_id, fork } => {
+                        TuiCommand::SwitchSession {
+                            session_id,
+                            fork,
+                            fork_turn,
+                        } => {
                             if let Some(cb) = &mut hooks.on_switch_session {
-                                match cb(&session_id, fork) {
+                                match cb(&session_id, fork, fork_turn.as_deref()) {
                                     Ok((new_handle, records)) => {
                                         handle = new_handle;
                                         event_rx = handle.subscribe();
@@ -2406,9 +2428,16 @@ pub async fn run_fullscreen_tui(
                                             &records,
                                         );
                                         let verb = if fork { "Forked into" } else { "Resumed" };
+                                        let text = match fork_turn.as_deref() {
+                                            Some(turn) if fork => format!(
+                                                "{verb} session `{}` (at turn `{turn}`)",
+                                                handle.session_id()
+                                            ),
+                                            _ => format!("{verb} session `{}`", handle.session_id()),
+                                        };
                                         app.main_transcript.push(TranscriptEntry::SystemBanner {
                                             tag: "session".to_string(),
-                                            text: format!("{verb} session `{}`", handle.session_id()),
+                                            text,
                                         });
                                     }
                                     Err(err) => {

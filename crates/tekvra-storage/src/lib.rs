@@ -14,7 +14,10 @@ pub use index::{
     UsageGroupBy, UsageRecordRow, UsageRow,
 };
 pub use rollout::{RolloutHeader, RolloutLog, RolloutRecord, SessionLease, rollout_path};
-pub use snapshots::{FilePreImage, RevertOutcome, SnapshotManifest, WorkspaceSnapshotStore};
+pub use snapshots::{
+    FilePreImage, RevertOutcome, SnapshotManifest, WorkspaceSnapshotStore, list_turn_ids,
+    resolve_turn_id,
+};
 
 /// Errors produced by `tekvra-storage`.
 #[derive(Debug, Error)]
@@ -45,6 +48,14 @@ pub enum StorageError {
     TurnNotFound {
         /// Missing turn id.
         turn_id: String,
+    },
+    /// 1-based turn index selector is outside the rollout's turn range.
+    #[error("turn {requested} requested but the session has {available} turns")]
+    TurnOutOfRange {
+        /// Requested 1-based turn index.
+        requested: u32,
+        /// Number of turns available in the rollout.
+        available: usize,
     },
     /// Retained raw tool output id was not found.
     #[error("retained tool output `{output_id}` not found")]

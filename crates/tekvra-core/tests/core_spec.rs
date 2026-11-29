@@ -3102,7 +3102,12 @@ async fn untrusted_project_skills_are_withheld_until_trusted_and_refreshed() {
     // Pin the project root at the workspace (the host `/tmp` may itself contain a `.git`).
     std::fs::create_dir_all(tmp.path().join("repo").join(".git")).expect("mkdir .git");
     let bootstrap = setup_bootstrap_opts(&tmp, driver.clone(), PermissionMode::Build, false);
-    assert_eq!(bootstrap.config.project_root, tmp.path().join("repo"));
+    // `project_root` is canonicalized during discovery: compare canonically so the macOS
+    // `/var` → `/private/var` and Windows 8.3 → verbatim differences do not matter.
+    assert_eq!(
+        std::fs::canonicalize(&bootstrap.config.project_root).expect("canonical project root"),
+        std::fs::canonicalize(tmp.path().join("repo")).expect("canonical repo root")
+    );
     assert!(!bootstrap.config.project_trusted);
     assert_eq!(bootstrap.config.withheld_skills, 2);
     assert_eq!(

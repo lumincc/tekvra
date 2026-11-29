@@ -401,7 +401,11 @@ pub const BUILTIN_SLASH_COMMANDS: &[BuiltinSlashCommand] = &[
         "[id]",
         "Open interactive session picker or resume ID",
     ),
-    ("fork", "<id>", "Fork a new branch from a session ID"),
+    (
+        "fork",
+        "<id> [turn]",
+        "Fork a new branch from a session ID (/fork <id> [turn])",
+    ),
     (
         "undo",
         "",
