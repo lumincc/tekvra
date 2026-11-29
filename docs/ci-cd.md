@@ -1,19 +1,21 @@
 # CI/CD & Release Pipeline
 
-Tekvra ships two coordinated GitHub Actions workflows plus a zero-dependency packaging verifier script (`scripts/ci_verify_packaging.py`) and weekly Dependabot configuration.
+Tekvra ships three coordinated GitHub Actions workflows (`ci.yml`, `release.yml`, `flake-watch.yml`) plus two zero-dependency Python scripts: the packaging verifier (`scripts/ci_verify_packaging.py`) and the CI gate (`scripts/ci_gate.py`), with weekly Dependabot configuration.
 
 ## 1. Continuous Integration (`.github/workflows/ci.yml`)
 
-Triggered on every push to `main` / `release/**`, every pull request, and via `workflow_call` from `release.yml`:
+Triggered on every push to `main` / `release/**` / `ci/probe/**`, every pull request, via `workflow_dispatch`, and via `workflow_call` from `release.yml`. Superseded `ci/probe/**` runs and pull request runs are cancelled in progress; pushes to `main` and `release/**` never are.
 
 | Job | Runner | Responsibility |
 | --- | --- | --- |
 | `fmt` | `ubuntu-24.04` | `cargo fmt --all -- --check` + `python3 scripts/ci_verify_packaging.py --check-workflows` |
 | `lint` | `ubuntu-24.04` | `cargo clippy --locked --workspace --all-targets -- -D warnings` |
-| `test` | `ubuntu-24.04`, `macos-latest` | `cargo test --locked --workspace` across all 11 crates |
+| `test` | `ubuntu-24.04`, `macos-latest` | `cargo test --locked --workspace --no-fail-fast` across all 11 crates |
 | `windows` | `windows-latest` | Windows Clippy check + `cargo test --locked --workspace` + `cargo build --locked --bin tekvra` |
 | `deny` | `ubuntu-24.04` | `cargo deny --locked check advisories licenses bans sources` |
 | `ci-gate` | `ubuntu-24.04` | Single required branch-protection check (`CI`) aggregating all upstream jobs |
+
+Every test job runs with `--no-fail-fast`, so one failing test binary no longer hides the rest, and every job carries a `timeout-minutes` budget (`fmt` 15, `lint` 30, `test` 45, `windows` 60, `deny` 15, `ci-gate` 10) so a hung test cannot occupy a runner for the six-hour platform default. All third-party actions are pinned to commit SHAs with a `# <tag>` comment; `python3 scripts/ci_verify_packaging.py --check-workflows` rejects mutable refs such as `@master` or `@v7`, and Dependabot's weekly `github-actions` group re-pins them.
 
 ## 1b. Checksum-Verified Installers
 
@@ -25,6 +27,18 @@ Triggered on every push to `main` / `release/**`, every pull request, and via `w
 4. Extract the binary from the nested `tekvra-<tag>-<target>/` bundle directory produced by `ci_verify_packaging.py --package-release` (flat-root archives are supported as a fallback) and install `tekvra` into `$TEKVRA_INSTALL_PREFIX/bin` (default `~/.local/bin` on POSIX, `%LOCALAPPDATA%\Programs\tekvra\bin` on Windows).
 
 Environment knobs: `TEKVRA_VERSION` (tag, default `v0.1.0`), `TEKVRA_INSTALL_PREFIX`, `TEKVRA_FORCE_TARGET` (Windows target override), and `TEKVRA_DOWNLOAD_PREFIX` (override the release base URL; supports `file://` for offline smoke tests, e.g. the mismatch-rejection tests in `crates/tekvra-cli/tests/cli_spec.rs` — the POSIX test packages its fixture through `ci_verify_packaging.py --package-release` so installer/layout drift fails in CI, and a `#[cfg(windows)]` sibling smoke-tests `install.ps1`).
+
+## 1c. Gating a Push on a Probe Branch (`scripts/ci_gate.py`)
+
+`#[cfg(windows)]` code cannot be compiled locally, so the Windows job is the first place a Windows-only compile or lint error shows up. `scripts/ci_gate.py` (Python 3 standard library only) keeps those errors off `main`:
+
+```bash
+python3 scripts/ci_gate.py local              # the locally runnable gates, in CI order (--fast skips the tests)
+python3 scripts/ci_gate.py probe --push-main  # HEAD -> ci/probe/<branch>, wait for CI, push main when green
+python3 scripts/ci_gate.py watch --sha <sha>  # wait for the run of an already-pushed commit
+```
+
+Pushes to `ci/probe/**` run the full gate; a second probe from the same local branch force-pushes the same `ci/probe/<branch>` and cancels the superseded run. Red runs print each failed job with its failed steps, the failing `test <name> ... FAILED` lines, and compiler `error` lines; the probe branch is deleted after a green run and kept after a red one. Probe when `git diff origin/main...HEAD` touches `cfg(windows)`, `cfg(not(windows))`, or `target_os = "windows"` lines; a direct `git push origin main` stays valid for everything the local gates cover. The script reads a token from `GITHUB_TOKEN`/`GH_TOKEN` or from the stored `https://github.com` git credential.
 
 ## 2. Tagged Multi-Target Release CD (`.github/workflows/release.yml`)
 
@@ -41,6 +55,10 @@ Triggered on `v*` tags (e.g., `git tag v0.1.0 && git push origin v0.1.0`) or man
 4. **`publish`**: Verifies `SHA256SUMS.txt` and publishes archives, checksums, and generated release notes to GitHub Releases with scoped `contents: write` permission.
 
 The `build` job resolves the same portable `python3`/`python` interpreter before invoking the packager: on `windows-latest` (Git Bash) the bare `python3` name resolves to the Microsoft Store alias stub, so both candidates are probed with `--version` and the first working interpreter wins.
+
+## 2b. Flake Watch (`.github/workflows/flake-watch.yml`)
+
+Nightly at 03:17 UTC and on demand (`workflow_dispatch`, `iterations` input, default 5), the workspace tests run `iterations` times on `ubuntu-24.04`, `macos-latest`, and `windows-latest`. `scripts/flake_watch.py` collects every `test <name> ... FAILED` line, writes a per-test `failed/N` table to the job summary, and fails the job when any iteration failed. A test failing N/N is a deterministic platform bug the regular gate should have caught; one failing only some iterations is a flake to fix at the root, not to retry.
 
 ## 3. Running Packaging & Workflow Checks Locally
 

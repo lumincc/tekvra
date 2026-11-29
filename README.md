@@ -154,6 +154,10 @@ python3 scripts/ci_verify_packaging.py --check-workflows
 cargo test --locked -p tekvra-eval
 ```
 
+One command runs the gates that can run locally, in CI order: `python3 scripts/ci_gate.py local` (add `--fast` to skip the workspace tests).
+
+`#[cfg(windows)]` code cannot be compiled locally, so when a change touches `cfg(windows)` / `cfg(not(windows))` / `target_os = "windows"` lines, gate the push on a probe: `python3 scripts/ci_gate.py probe --push-main` pushes `HEAD` to `ci/probe/<branch>`, waits for the full `CI` gate including Windows, prints failed jobs, steps, and tests, and pushes `main` only after a green run; `python3 scripts/ci_gate.py watch --sha <sha>` waits for the run of an already-pushed commit. A nightly flake watch runs the tests five times per OS and summarizes intermittent failures. See [CI/CD & Multi-Platform Release Pipeline](docs/ci-cd.md).
+
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`).

@@ -92,12 +92,40 @@ def verify_workspace_and_attribution(root: Path) -> str:
     return version
 
 
+WORKFLOW_FILES = ("ci.yml", "release.yml", "flake-watch.yml")
+PINNED_USE = re.compile(r"^\s*(?:-\s+)?uses:\s*(?P<ref>\S+)(?:\s+#\s*(?P<tag>\S+))?\s*$")
+COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
+def verify_action_pins(label: str, lines: list[str], pinned_toolchain: str) -> None:
+    """Every third-party action is pinned to a commit SHA and carries a `# <tag>` comment."""
+    for idx, line in enumerate(lines):
+        match = PINNED_USE.match(line)
+        if match is None or match.group("ref").startswith("./"):
+            continue
+        action, _, version = match.group("ref").partition("@")
+        where = f"{label}:{idx + 1}"
+        if action == "dtolnay/rust-toolchain":
+            with_block = "\n".join(lines[idx : idx + 6])
+            if f'toolchain: "{pinned_toolchain}"' not in with_block:
+                fail(
+                    f"{where} invokes `dtolnay/rust-toolchain` without "
+                    f"`toolchain: \"{pinned_toolchain}\"` matching rust-toolchain.toml"
+                )
+        if not COMMIT_SHA.match(version) or match.group("tag") is None:
+            fail(
+                f"{where} uses `{match.group('ref')}`; pin third-party actions to a "
+                "40-character commit SHA followed by a `# <tag>` comment"
+            )
+
+
 def verify_workflows(root: Path) -> None:
-    ci_yml = root / ".github" / "workflows" / "ci.yml"
-    release_yml = root / ".github" / "workflows" / "release.yml"
+    workflows = {name: root / ".github" / "workflows" / name for name in WORKFLOW_FILES}
+    ci_yml = workflows["ci.yml"]
+    release_yml = workflows["release.yml"]
     dependabot_yml = root / ".github" / "dependabot.yml"
 
-    for wf in (ci_yml, release_yml, dependabot_yml):
+    for wf in (*workflows.values(), dependabot_yml):
         if not wf.is_file():
             fail(f"missing GitHub configuration file: {wf.relative_to(root)}")
         raw = wf.read_text(encoding="utf-8")
@@ -133,17 +161,12 @@ def verify_workflows(root: Path) -> None:
     if channel_match is None:
         fail('rust-toolchain.toml must pin a `channel = "..."` toolchain')
     pinned_toolchain = channel_match.group(1)
-    for wf in (ci_yml, release_yml):
-        lines = wf.read_text(encoding="utf-8").splitlines()
-        for idx, line in enumerate(lines):
-            if "uses: dtolnay/rust-toolchain@master" not in line:
-                continue
-            with_block = "\n".join(lines[idx : idx + 6])
-            if f'toolchain: "{pinned_toolchain}"' not in with_block:
-                fail(
-                    f"{wf.relative_to(root)} invokes `dtolnay/rust-toolchain@master` "
-                    f"without `toolchain: \"{pinned_toolchain}\"` matching rust-toolchain.toml"
-                )
+    for name in WORKFLOW_FILES:
+        verify_action_pins(
+            f".github/workflows/{name}",
+            (root / ".github" / "workflows" / name).read_text(encoding="utf-8").splitlines(),
+            pinned_toolchain,
+        )
 
 
 def sha256_file(path: Path) -> str:
