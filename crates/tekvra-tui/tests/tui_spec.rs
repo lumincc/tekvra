@@ -1063,3 +1063,71 @@ fn mcp_progress_status_line_is_latest_wins_cleared_on_completion_and_mcp_banner_
     );
     assert!(screen.contains("docs prompts: review"), "{screen}");
 }
+
+#[test]
+fn mcp_login_and_logout_dispatch_and_notices_render_as_banners() {
+    use tekvra_tui::{McpAuthAction, TuiNotice};
+
+    let mut app = TuiApp::new(
+        "thr_ui_mcp_02",
+        "openai/gpt-5.4-codex",
+        PermissionMode::Build,
+    );
+    match submit_text(&mut app, "/mcp login docs", KeyModifiers::NONE) {
+        TuiCommand::McpAuth { action, server } => {
+            assert_eq!((action, server.as_str()), (McpAuthAction::Login, "docs"));
+        }
+        other => panic!("expected login, got {other:?}"),
+    }
+    match submit_text(&mut app, "/mcp   logout  linear ", KeyModifiers::NONE) {
+        TuiCommand::McpAuth { action, server } => {
+            assert_eq!((action, server.as_str()), (McpAuthAction::Logout, "linear"));
+        }
+        other => panic!("expected logout, got {other:?}"),
+    }
+    assert_eq!(
+        submit_text(&mut app, "/mcp", KeyModifiers::NONE),
+        TuiCommand::ShowMcpStatus
+    );
+    assert_eq!(
+        submit_text(&mut app, "/mcp status", KeyModifiers::NONE),
+        TuiCommand::ShowMcpStatus
+    );
+
+    // Malformed input prints usage and starts nothing.
+    assert_eq!(
+        submit_text(&mut app, "/mcp login", KeyModifiers::NONE),
+        TuiCommand::Noop
+    );
+    assert!(
+        last_banner(&app).is_some_and(|text| text.contains("`/mcp login <server>`")),
+        "{:?}",
+        app.main_transcript.last()
+    );
+    assert_eq!(
+        submit_text(&mut app, "/mcp signin docs", KeyModifiers::NONE),
+        TuiCommand::Noop
+    );
+    assert!(
+        last_banner(&app)
+            .is_some_and(|text| text.contains("status | login <server> | logout <server>")),
+        "{:?}",
+        app.main_transcript.last()
+    );
+
+    // Host notices (authorization URL, outcome) render as `mcp` banners.
+    app.apply_notice(TuiNotice {
+        tag: "mcp".to_string(),
+        text: "MCP `docs`: open this URL to authorize tekvra:\nhttps://as.example/authorize"
+            .to_string(),
+        completed_login: None,
+    });
+    app.apply_notice(TuiNotice {
+        tag: "mcp".to_string(),
+        text: "Signed in to MCP `docs`: connected with 2 tool(s)".to_string(),
+        completed_login: Some("docs".to_string()),
+    });
+    let screen = render_screen_text(&app, 120, 30);
+    assert!(screen.contains("https://as.example/authorize"), "{screen}");
+    assert!(screen.contains("connected with 2 tool(s)"), "{screen}");
+}

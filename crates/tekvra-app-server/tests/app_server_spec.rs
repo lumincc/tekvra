@@ -1074,3 +1074,230 @@ async fn mcp_status_list_reports_auth_status_wire_names() {
         validate_against_codex_def(&v2_bundle, "ListMcpServerStatusResponse", &reply["result"]);
     }
 }
+
+/// Gateway whose `login_server` hands out an authorization URL, then waits for the "browser"
+/// (the `browser` receiver) before resolving to `outcome`; a success flips its tools and statuses.
+struct LoginGateway {
+    servers: Vec<String>,
+    tools: Mutex<Vec<McpToolDescriptor>>,
+    statuses: Mutex<Vec<(String, McpAuthStatus)>>,
+    outcome: Mutex<Result<(), String>>,
+    browser: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<()>>,
+}
+
+#[async_trait]
+impl McpGateway for LoginGateway {
+    fn list_tools(&self) -> Vec<McpToolDescriptor> {
+        self.tools.lock().expect("lock").clone()
+    }
+
+    async fn call_tool(
+        &self,
+        _server: &str,
+        _tool: &str,
+        _arguments: Value,
+    ) -> Result<Value, ToolsError> {
+        Ok(json!({ "content": [] }))
+    }
+
+    fn auth_statuses(&self) -> Vec<(String, McpAuthStatus)> {
+        self.statuses.lock().expect("lock").clone()
+    }
+
+    async fn login_server(
+        &self,
+        server: &str,
+        _scopes: Option<Vec<String>>,
+        _timeout: std::time::Duration,
+        on_url: Option<tekvra_tools::AuthorizationUrlSink>,
+    ) -> Result<Vec<McpToolDescriptor>, ToolsError> {
+        if !self.servers.iter().any(|s| s == server) {
+            return Err(ToolsError::invalid(format!(
+                "MCP server `{server}` is not configured or is disabled"
+            )));
+        }
+        if let Some(on_url) = on_url {
+            on_url(&format!(
+                "https://as.example/authorize?state=s1&resource=mcp%3A%2F%2F{server}"
+            ));
+        }
+        self.browser.lock().await.recv().await;
+        match self.outcome.lock().expect("lock").clone() {
+            Ok(()) => {
+                *self.statuses.lock().expect("lock") =
+                    vec![(server.to_string(), McpAuthStatus::OAuth)];
+                let tools = vec![McpToolDescriptor {
+                    server: server.to_string(),
+                    tool: "echo".to_string(),
+                    description: "Echoes text".to_string(),
+                    input_schema: json!({ "type": "object" }),
+                }];
+                *self.tools.lock().expect("lock") = tools.clone();
+                Ok(tools)
+            }
+            Err(message) => Err(ToolsError::invalid(message)),
+        }
+    }
+}
+
+/// `mcpServer/oauth/login` answers `{ authorizationUrl, loginId }` without waiting for the
+/// browser, the connection keeps answering meanwhile, and the outcome arrives as
+/// `mcpServer/oauthLogin/completed` on the same connection with the live status flipped; a
+/// denied login reports `success: false`; an unknown server fails the request with no
+/// notification.
+#[tokio::test]
+async fn mcp_server_oauth_login_returns_url_then_completion_notification() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (finish_tx, finish_rx) = tokio::sync::mpsc::unbounded_channel();
+    let gateway = Arc::new(LoginGateway {
+        servers: vec!["linear".to_string()],
+        tools: Mutex::new(Vec::new()),
+        statuses: Mutex::new(vec![("linear".to_string(), McpAuthStatus::NotLoggedIn)]),
+        outcome: Mutex::new(Ok(())),
+        browser: tokio::sync::Mutex::new(finish_rx),
+    });
+    let (state, _ws) = build_app_state_with(
+        &tmp,
+        Arc::new(ScriptedAppDriver::new(Vec::new())),
+        gateway.clone(),
+    );
+
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let (srv_r, srv_w) = tokio::io::split(server_stream);
+    tokio::spawn(async move {
+        let _ = serve_read_write(srv_r, srv_w, state).await;
+    });
+    let (cli_r, mut cli_w) = tokio::io::split(client_stream);
+    let mut lines = BufReader::new(cli_r).lines();
+    macro_rules! send {
+        ($json:expr) => {
+            cli_w
+                .write_all(format!("{}\n", $json).as_bytes())
+                .await
+                .expect("send")
+        };
+    }
+    macro_rules! next {
+        () => {{
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .expect("frame timeout")
+                .expect("io")
+                .expect("frame");
+            serde_json::from_str::<Value>(&line).expect("json")
+        }};
+    }
+    send!(
+        json!({ "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "test", "version": "0" } } })
+    );
+    let _: Value = next!();
+    send!(json!({ "method": "initialized" }));
+    let v2_bundle = std::path::Path::new(
+        "/home/jx03/.gemini/antigravity-cli/brain/6a8ba37d-5090-44d1-ada1-e77361ed465e/scratch/codex-schema/codex_app_server_protocol.v2.schemas.json",
+    )
+    .is_file()
+    .then(|| {
+        let raw = std::fs::read_to_string(
+            "/home/jx03/.gemini/antigravity-cli/brain/6a8ba37d-5090-44d1-ada1-e77361ed465e/scratch/codex-schema/codex_app_server_protocol.v2.schemas.json",
+        )
+        .expect("read v2");
+        serde_json::from_str::<Value>(&raw).expect("v2")
+    });
+
+    // Unknown server: the request itself fails and no notification follows.
+    send!(json!({ "id": 2, "method": "mcpServer/oauth/login", "params": { "name": "ghost" } }));
+    let reply: Value = next!();
+    assert_eq!(reply["id"], json!(2), "{reply}");
+    assert!(reply.get("result").is_none(), "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("`ghost`")),
+        "{reply}"
+    );
+
+    // The authorization URL comes back at once, before the browser does anything.
+    send!(
+        json!({ "id": 3, "method": "mcpServer/oauth/login", "params": { "name": "linear", "scopes": ["mcp:read"], "timeoutSecs": 60 } })
+    );
+    let reply: Value = next!();
+    assert_eq!(reply["id"], json!(3), "{reply}");
+    let url = reply["result"]["authorizationUrl"]
+        .as_str()
+        .expect("authorizationUrl");
+    assert!(
+        url.starts_with("https://as.example/authorize?state=s1&resource="),
+        "{url}"
+    );
+    let login_id = reply["result"]["loginId"].as_str().expect("loginId");
+    assert!(!login_id.is_empty());
+    if let Some(bundle) = &v2_bundle {
+        validate_against_codex_def(bundle, "McpServerOauthLoginResponse", &reply["result"]);
+    }
+
+    // Meanwhile the connection keeps answering; the server still needs sign-in.
+    send!(json!({ "id": 4, "method": "mcpServerStatus/list", "params": {} }));
+    let reply: Value = next!();
+    assert_eq!(reply["id"], json!(4), "{reply}");
+    let linear = &reply["result"]["data"][0];
+    assert_eq!(linear["authStatus"], "notLoggedIn");
+    assert!(linear["tools"].as_object().expect("tools").is_empty());
+
+    // Browser done: the completion notification reaches this connection and the status flips.
+    finish_tx.send(()).expect("finish");
+    let notif: Value = next!();
+    assert_eq!(notif["method"], "mcpServer/oauthLogin/completed", "{notif}");
+    assert_eq!(notif["params"]["name"], "linear");
+    assert_eq!(notif["params"]["success"], true);
+    assert_eq!(notif["params"]["error"], Value::Null);
+    assert_eq!(notif["params"]["loginId"], login_id);
+    if let Some(bundle) = &v2_bundle {
+        validate_against_codex_def(
+            bundle,
+            "McpServerOauthLoginCompletedNotification",
+            &notif["params"],
+        );
+    }
+    send!(json!({ "id": 5, "method": "mcpServerStatus/list", "params": {} }));
+    let reply: Value = next!();
+    assert_eq!(reply["id"], json!(5), "{reply}");
+    let linear = &reply["result"]["data"][0];
+    assert_eq!(linear["authStatus"], "oAuth");
+    assert!(linear["tools"].get("echo").is_some(), "{linear}");
+
+    // Denied: a new loginId, `success: false` with the error, status unchanged.
+    *gateway.outcome.lock().expect("lock") = Err("authorization denied: access_denied".to_string());
+    *gateway.statuses.lock().expect("lock") =
+        vec![("linear".to_string(), McpAuthStatus::NotLoggedIn)];
+    gateway.tools.lock().expect("lock").clear();
+    send!(json!({ "id": 6, "method": "mcpServer/oauth/login", "params": { "name": "linear" } }));
+    let reply: Value = next!();
+    assert_eq!(reply["id"], json!(6), "{reply}");
+    let second_id = reply["result"]["loginId"].as_str().expect("loginId");
+    assert_ne!(second_id, login_id);
+    finish_tx.send(()).expect("finish");
+    let notif: Value = next!();
+    assert_eq!(notif["method"], "mcpServer/oauthLogin/completed", "{notif}");
+    assert_eq!(notif["params"]["success"], false);
+    assert_eq!(
+        notif["params"]["error"],
+        "invalid tool input: authorization denied: access_denied"
+    );
+    assert_eq!(notif["params"]["loginId"], second_id);
+    send!(json!({ "id": 7, "method": "mcpServerStatus/list", "params": {} }));
+    let reply: Value = next!();
+    assert_eq!(reply["id"], json!(7), "{reply}");
+    assert_eq!(reply["result"]["data"][0]["authStatus"], "notLoggedIn");
+
+    // Malformed parameters are rejected before anything starts.
+    send!(json!({ "id": 8, "method": "mcpServer/oauth/login", "params": { "name": "" } }));
+    let reply: Value = next!();
+    assert_eq!(reply["id"], json!(8), "{reply}");
+    assert_eq!(reply["error"]["code"], -32602);
+    send!(
+        json!({ "id": 9, "method": "mcpServer/oauth/login", "params": { "name": "linear", "timeoutSecs": 0 } })
+    );
+    let reply: Value = next!();
+    assert_eq!(reply["id"], json!(9), "{reply}");
+    assert_eq!(reply["error"]["code"], -32602);
+}

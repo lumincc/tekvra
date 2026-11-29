@@ -3441,7 +3441,7 @@ use tekvra_tools::mcp_oauth::{
     LoginOptions, McpAuthStatus, McpOAuthError, McpOAuthStore, RegisteredClient, StoredMcpOAuth,
     discover_authorization_server, login,
 };
-use tekvra_tools::{ConfiguredMcpGateway, format_mcp_status};
+use tekvra_tools::{ConfiguredMcpGateway, McpLogout, format_mcp_status};
 use url::form_urlencoded;
 
 /// Script knobs of [`spawn_mcp_oauth_stack`].
@@ -4323,7 +4323,7 @@ async fn mcp_oauth_login_registers_reuses_registration_prefers_configured_client
     // nothing stored.
     for (authorize, needle) in [
         (Authorize::WrongState, "state"),
-        (Authorize::AccessDenied, "code"),
+        (Authorize::AccessDenied, "access_denied"),
     ] {
         let stack = spawn_mcp_oauth_stack(OAuthScript {
             authorize,
@@ -4863,9 +4863,209 @@ for raw in sys.stdin:
     );
     let text = format_mcp_status(gw.as_ref());
     assert!(
-        text.ends_with("locked_srv: sign-in required — run `tekvra mcp login locked_srv`"),
+        text.ends_with(
+            "locked_srv: sign-in required — run `/mcp login locked_srv` here or `tekvra mcp login locked_srv`"
+        ),
         "{text}"
     );
     assert!(!text.contains(&oauth_token), "{text}");
     assert!(!text.contains("static-bearer"), "{text}");
+}
+
+/// Runs [`ConfiguredMcpGateway::login_server`] for `name` with a scripted browser; the browser
+/// task is aborted when the login fails before producing a URL.
+async fn login_gateway(
+    gw: &ConfiguredMcpGateway,
+    name: &str,
+    timeout: Duration,
+) -> Result<tekvra_tools::McpReconnect, tekvra_tools::ToolsError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let browser = tokio::spawn(drive_browser(rx));
+    let result = gw
+        .login_server(
+            name,
+            None,
+            timeout,
+            Some(Box::new(move |url| {
+                let _ = tx.send(url.to_string());
+            })),
+        )
+        .await;
+    if !browser.is_finished() {
+        browser.abort();
+    }
+    let _ = browser.await;
+    result
+}
+
+/// In-session sign-in: a gateway that started against a `401` server signs in through
+/// `login_server`, swaps in a connected transport carrying the new token, reports `oAuth`, and
+/// serves tool calls without a restart; a denied login changes nothing; logout drops the
+/// credentials and the transport while a bearer-token server keeps its transport; an unknown
+/// server fails without a request.
+#[tokio::test]
+async fn mcp_oauth_in_session_login_reconnects_live_and_logout_disconnects() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+    let store = Arc::new(McpOAuthStore::load(&state).expect("store"));
+    let stack = spawn_mcp_oauth_stack(OAuthScript {
+        challenge_metadata: true,
+        ..OAuthScript::default()
+    })
+    .await;
+    let mut servers = IndexMap::new();
+    servers.insert("docs".to_string(), cfg_for(&stack));
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        true,
+        Some(Arc::clone(&store)),
+    )
+    .await;
+    assert_eq!(report.auth_required_servers, vec!["docs"]);
+    assert!(gw.is_empty());
+    assert_eq!(
+        gw.auth_statuses(),
+        vec![("docs".to_string(), McpAuthStatus::NotLoggedIn)]
+    );
+    let before = stack.mcp_calls().len();
+
+    // Unknown server: named error, no network request.
+    let err = gw
+        .login_server("nope", None, Duration::from_secs(20), None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("`nope`"), "{err}");
+    assert_eq!(stack.mcp_calls().len(), before);
+
+    // Denied authorization: nothing stored, nothing swapped in.
+    stack.script.lock().expect("lock").authorize = Authorize::AccessDenied;
+    let err = login_gateway(&gw, "docs", Duration::from_secs(20))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("access_denied"), "{err}");
+    assert!(gw.is_empty());
+    assert!(store.get("docs").is_none());
+    assert_eq!(
+        gw.auth_statuses(),
+        vec![("docs".to_string(), McpAuthStatus::NotLoggedIn)]
+    );
+
+    // Successful sign-in through the gateway: stored token, fresh handshake carrying it, live tools.
+    stack.script.lock().expect("lock").authorize = Authorize::RedirectWithCode;
+    let reconnect = login_gateway(&gw, "docs", Duration::from_secs(20))
+        .await
+        .expect("login");
+    assert_eq!(reconnect.auth_status, McpAuthStatus::OAuth);
+    let names: Vec<String> = reconnect
+        .tools
+        .iter()
+        .map(|t| format!("{}/{}", t.server, t.tool))
+        .collect();
+    assert_eq!(names, ["docs/echo", "docs/sample"]);
+    let token = store
+        .get("docs")
+        .and_then(|entry| entry.access_token.map(|t| t.expose().to_string()))
+        .expect("stored access token");
+    let bearer = format!("Bearer {token}");
+    let calls = stack.mcp_calls();
+    let handshake = &calls[calls.len() - 3..];
+    assert_eq!(
+        handshake
+            .iter()
+            .map(|(m, _)| m.as_str())
+            .collect::<Vec<_>>(),
+        ["initialize", "notifications/initialized", "tools/list"],
+        "{handshake:?}"
+    );
+    assert!(
+        handshake
+            .iter()
+            .all(|(_, a)| a.as_deref() == Some(bearer.as_str())),
+        "{handshake:?}"
+    );
+    assert_eq!(gw.len(), 1);
+    assert_eq!(
+        gw.auth_statuses(),
+        vec![("docs".to_string(), McpAuthStatus::OAuth)]
+    );
+    assert_eq!(
+        format_mcp_status(gw.as_ref()).lines().next(),
+        Some("Connected MCP tools (2): docs/echo, docs/sample")
+    );
+    let out = gw
+        .call_tool("docs", "echo", json!({ "text": "live" }))
+        .await
+        .expect("echo");
+    assert_eq!(out["content"][0]["text"], "echo:live");
+
+    // Logout: credentials gone, transport dropped, status back to sign-in required.
+    assert_eq!(
+        gw.logout_server("docs").await.expect("logout"),
+        McpLogout {
+            removed: true,
+            disconnected: true
+        }
+    );
+    assert!(gw.is_empty());
+    assert!(store.get("docs").is_none());
+    assert_eq!(
+        gw.auth_statuses(),
+        vec![("docs".to_string(), McpAuthStatus::NotLoggedIn)]
+    );
+    let err = gw
+        .call_tool("docs", "echo", json!({ "text": "x" }))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not connected"), "{err}");
+    assert_eq!(
+        gw.logout_server("docs").await.expect("logout"),
+        McpLogout {
+            removed: false,
+            disconnected: false
+        }
+    );
+    let status = format_mcp_status(gw.as_ref());
+    assert!(status.contains("`/mcp login docs`"), "{status}");
+    assert!(status.contains("`tekvra mcp login docs`"), "{status}");
+
+    // A server connected through `bearer_token_env_var` keeps its transport on logout.
+    let bearer_stack = spawn_mcp_oauth_stack(OAuthScript {
+        static_tokens: vec!["static-1".to_string()],
+        ..OAuthScript::default()
+    })
+    .await;
+    let mut bearer_cfg = cfg_for(&bearer_stack);
+    bearer_cfg.bearer_token_env_var = Some("DOCS_BEARER".to_string());
+    bearer_cfg
+        .env
+        .insert("DOCS_BEARER".to_string(), "static-1".to_string());
+    let mut servers = IndexMap::new();
+    servers.insert("bearer".to_string(), bearer_cfg);
+    let (gw, report) = ConfiguredMcpGateway::connect_all(
+        &servers,
+        &ws,
+        &AgentSettings::default(),
+        true,
+        Some(Arc::clone(&store)),
+    )
+    .await;
+    assert_eq!(report.connected_servers, vec!["bearer"]);
+    assert_eq!(
+        gw.logout_server("bearer").await.expect("logout"),
+        McpLogout {
+            removed: false,
+            disconnected: false
+        }
+    );
+    assert_eq!(gw.len(), 1);
+    let out = gw
+        .call_tool("bearer", "echo", json!({ "text": "kept" }))
+        .await
+        .expect("echo");
+    assert_eq!(out["content"][0]["text"], "echo:kept");
 }
