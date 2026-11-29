@@ -86,7 +86,7 @@ the idle budget instead of tripping the built-in one; the effective timeout is s
 
 ### Language Servers (`[lsp.<id>]`)
 
-Trusted `tekvra.toml` files configure read-only language servers for the `lsp_diagnostics` tool:
+Trusted `tekvra.toml` files configure read-only language servers for the `lsp_diagnostics` and `lsp_request` tools:
 
 ```toml
 [lsp.rust-analyzer]
@@ -95,7 +95,7 @@ languages = ["rs"]
 ```
 
 - Project `.tekvra/tekvra.toml` `[lsp]` tables inherit the existing trust gate (withheld from untrusted projects together with the rest of the project config).
-- Servers run as read-only guests over stdio (`initialize` → `didOpen`/`didChange` → `publishDiagnostics`), are reused across calls in a session, and are shut down on drop. Diagnostics settle inside a 500 ms quiet window bounded by 5 s.
+- Servers run as read-only guests over stdio (`initialize` → `didOpen`/`didChange` → `publishDiagnostics` and single feature requests such as hover, definition, references, completions, code actions), are reused across calls in a session, and are shut down on drop. Diagnostics settle inside a 500 ms quiet window bounded by 5 s; each feature request is bounded by 10 s. Nothing is ever applied: code actions are listed only.
 
 ### Web Search Endpoint (`agent.websearch_base_url`)
 

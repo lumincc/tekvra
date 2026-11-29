@@ -16,7 +16,7 @@ use crate::fs_tools::{
     FileEditSpec, WorkspacePathLocks, extract_file_outline, file_edit, file_glob, file_grep,
     file_read, file_write, view_image,
 };
-use crate::lsp_client::LspManager;
+use crate::lsp_client::{LspManager, build_feature_request, format_feature_result};
 use crate::memory::MemoryStore;
 use crate::patch::{PatchHunk, apply_patch_to_workspace, parse_patch};
 use crate::permissions::{PermissionDecision, PermissionEvaluator, ToolAction};
@@ -258,6 +258,23 @@ pub fn build_tool_definitions_for_model(model: &ModelCapabilities) -> Vec<ToolDe
                     "server": { "type": "string", "description": "Optional [lsp.<id>] key; auto-selected when omitted." }
                 },
                 "required": ["path"]
+            }),
+        ),
+        (
+            "lsp_request",
+            "Ask a configured language server about a workspace file: hover, definition, declaration, typeDefinition, implementation, references, documentSymbol, completion, or codeAction. Positions are 1-based (column in UTF-16 code units). Results are read-only text; code actions are listed, never applied.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["hover", "definition", "declaration", "typeDefinition", "implementation", "references", "documentSymbol", "completion", "codeAction"] },
+                    "path": { "type": "string", "description": "Workspace file to query." },
+                    "line": { "type": "integer", "minimum": 1, "description": "1-based line; required except for documentSymbol." },
+                    "column": { "type": "integer", "minimum": 1, "description": "1-based column in UTF-16 code units; required when `line` is." },
+                    "end_line": { "type": "integer", "minimum": 1, "description": "codeAction only: range end (defaults to `line`)." },
+                    "end_column": { "type": "integer", "minimum": 1, "description": "codeAction only: range end column (defaults to `column`)." },
+                    "server": { "type": "string", "description": "Optional [lsp.<id>] key; auto-selected when omitted." }
+                },
+                "required": ["action", "path"]
             }),
         ),
         (
@@ -744,6 +761,35 @@ impl NativeToolRegistry {
                         .join("\n");
                     Ok(ToolOutput::Text { text: body })
                 }
+            }
+            "lsp_request" => {
+                let action = req_str(args, "action")?;
+                let path = req_str(args, "path")?;
+                let server_id = args
+                    .get("server")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let file = ctx.workspace_root.join(path);
+                self.authorize(
+                    ctx,
+                    call_id,
+                    ToolAction::ReadWorkspace {
+                        tool_name: "lsp_request".to_string(),
+                        path: file.clone(),
+                    },
+                )
+                .await?;
+                let Some(manager) = &ctx.lsp_manager else {
+                    return Err(ToolsError::invalid(
+                        "`lsp_request` requires configured `[lsp.*]` servers",
+                    ));
+                };
+                let (method, params) = build_feature_request(action, args)?;
+                let result = manager.request(&server_id, &file, method, params).await?;
+                Ok(ToolOutput::Text {
+                    text: format_feature_result(action, &result, &ctx.workspace_root, path, args),
+                })
             }
             "memory_save" => {
                 let content = req_str(args, "content")?;
