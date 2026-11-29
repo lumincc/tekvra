@@ -2234,3 +2234,191 @@ async fn cli_mcp_login_logout_list_auth_column_and_test_hint() {
         assert!(err.contains(name) && err.contains(needle), "{err}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_login_positional_provider_stores_and_flag_agreement_proceeds() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    let cfg_dir = tmp.path().join("cfg");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(ws.join(".git")).expect("mkdir .git");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+    std::fs::create_dir_all(&state_dir).expect("mkdir state");
+
+    let bin = env!("CARGO_BIN_EXE_tekvra");
+    let run = |args: &[&str]| {
+        Command::new(bin)
+            .args(args)
+            .current_dir(&ws)
+            .env("TEKVRA_CONFIG_DIR", &cfg_dir)
+            .env("TEKVRA_STATE_DIR", &state_dir)
+            .output()
+    };
+
+    let out = run(&["auth", "login", "anthropic", "--api-key", "sk-ant-test"])
+        .await
+        .expect("run positional login");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("Saved credential `anthropic:default`"),
+        "stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let out = run(&[
+        "auth",
+        "login",
+        "openai",
+        "--provider",
+        "openai",
+        "--api-key",
+        "sk-openai-test",
+    ])
+    .await
+    .expect("run agreeing login");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("Saved credential `openai:default`"),
+        "stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let status = run(&["auth", "status"]).await.expect("run auth status");
+    let status_out = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status_out.contains("anthropic: 1 stored account(s)"),
+        "{status_out}"
+    );
+    assert!(
+        status_out.contains("openai: 1 stored account(s)"),
+        "{status_out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_login_conflicting_provider_positions_exit_two_and_help_shows_positional() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    let cfg_dir = tmp.path().join("cfg");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(ws.join(".git")).expect("mkdir .git");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+    std::fs::create_dir_all(&state_dir).expect("mkdir state");
+
+    let bin = env!("CARGO_BIN_EXE_tekvra");
+    let out = Command::new(bin)
+        .args([
+            "auth",
+            "login",
+            "anthropic",
+            "--provider",
+            "openai",
+            "--api-key",
+            "sk-must-not-store",
+        ])
+        .current_dir(&ws)
+        .env("TEKVRA_CONFIG_DIR", &cfg_dir)
+        .env("TEKVRA_STATE_DIR", &state_dir)
+        .output()
+        .await
+        .expect("run conflicting login");
+    assert_eq!(out.status.code(), Some(2), "clap usage error exit code");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("anthropic"), "stderr={stderr}");
+    assert!(stderr.contains("openai"), "stderr={stderr}");
+    assert!(
+        !state_dir.join("credentials.json").exists(),
+        "a conflicting invocation must not store a credential"
+    );
+
+    let out = Command::new(bin)
+        .args(["auth", "login", "--help"])
+        .current_dir(&ws)
+        .env("TEKVRA_CONFIG_DIR", &cfg_dir)
+        .env("TEKVRA_STATE_DIR", &state_dir)
+        .output()
+        .await
+        .expect("run auth login help");
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("[OPTIONS] [PROVIDER]"), "help={help}");
+    assert!(help.contains("openai"), "help={help}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enable_flags_apply_to_the_process_and_unknown_names_fail() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("ws");
+    let cfg_dir = tmp.path().join("cfg");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(ws.join(".git")).expect("mkdir .git");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+    std::fs::create_dir_all(&state_dir).expect("mkdir state");
+
+    let global_toml = cfg_dir.join("tekvra.toml");
+    std::fs::write(
+        &global_toml,
+        "version = 2\n# keep this comment\n\n[experimental]\nmcp_sampling = false\n",
+    )
+    .expect("write global tekvra.toml");
+    let before = std::fs::read(&global_toml).expect("read global before");
+
+    let bin = env!("CARGO_BIN_EXE_tekvra");
+    let out = Command::new(bin)
+        .args(["--enable", "mcp_sampling", "doctor", "--json"])
+        .current_dir(&ws)
+        .env("TEKVRA_CONFIG_DIR", &cfg_dir)
+        .env("TEKVRA_STATE_DIR", &state_dir)
+        .env("NO_PROXY", "*")
+        .output()
+        .await
+        .expect("run doctor with --enable");
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value =
+        serde_json::from_slice(&out.stdout).expect("doctor json parses with --enable");
+    assert_eq!(parsed["healthy"], json!(true));
+    assert_eq!(
+        std::fs::read(&global_toml).expect("read global after"),
+        before,
+        "`--enable` must not rewrite the global file"
+    );
+
+    let out = Command::new(bin)
+        .args(["--enable", "turbo", "exec", "noop"])
+        .current_dir(&ws)
+        .env("TEKVRA_CONFIG_DIR", &cfg_dir)
+        .env("TEKVRA_STATE_DIR", &state_dir)
+        .output()
+        .await
+        .expect("run with unknown --enable");
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "unknown feature must exit non-zero"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "unknown experimental feature `turbo` (known: `lua_plugins`, `mcp_sampling`)"
+        ),
+        "stderr={stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&global_toml).expect("read global after unknown enable"),
+        before,
+        "a rejected `--enable` must leave the file unchanged"
+    );
+}

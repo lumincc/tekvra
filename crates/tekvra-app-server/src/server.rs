@@ -3,14 +3,15 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tekvra_config::{CURRENT_CONFIG_VERSION, ResolvedConfig};
+use tekvra_config::{CURRENT_CONFIG_VERSION, ResolvedConfig, TekvraToml};
 use tekvra_core::{
     CompactionConfig, PluginToolExecutor, ReviewTarget, SessionBootstrap, SessionHandle,
     run_code_review, spawn_session,
@@ -29,8 +30,9 @@ use tekvra_protocol::{
     SessionCommand, SessionEvent, ToolOutput,
 };
 use tekvra_providers::{
-    CredentialStore, ModelRouter, ProviderDriver, ProviderRegistry, SecretToken,
-    StoredOAuthAccount, ToolDefinition,
+    CredentialStore, LoopbackOAuthListener, ModelRouter, OAuthProviderEndpoints, ProviderDriver,
+    ProviderRegistry, SecretToken, StoredOAuthAccount, ToolDefinition, build_oauth_http_client,
+    exchange_oauth_token, generate_pkce_pair,
 };
 use tekvra_storage::{
     RolloutLog, SessionSummary, StateIndex, WorkspaceSnapshotStore, rollout_path,
@@ -85,6 +87,7 @@ pub struct AppServerState {
     plugin_executor: Option<Arc<dyn PluginToolExecutor>>,
     extra_plugin_tools: Vec<ToolDefinition>,
     loaded: Arc<Mutex<BTreeMap<String, LoadedThread>>>,
+    login_endpoints: Option<OAuthProviderEndpoints>,
 }
 
 impl AppServerState {
@@ -103,6 +106,7 @@ impl AppServerState {
             plugin_executor: init.plugin_executor,
             extra_plugin_tools: init.extra_plugin_tools,
             loaded: Arc::new(Mutex::new(BTreeMap::new())),
+            login_endpoints: None,
         }
     }
 
@@ -110,6 +114,16 @@ impl AppServerState {
     #[must_use]
     pub const fn snapshots(&self) -> &WorkspaceSnapshotStore {
         &self.snapshots
+    }
+
+    /// Overrides the OAuth endpoints used by `account/login/start` (default: the built-in
+    /// `openai` endpoints from [`OAuthProviderEndpoints::for_provider`]).
+    ///
+    /// Lets embedders and tests point the loopback login at their own authorization server.
+    #[must_use]
+    pub fn with_login_endpoints(mut self, endpoints: OAuthProviderEndpoints) -> Self {
+        self.login_endpoints = Some(endpoints);
+        self
     }
 }
 
@@ -290,7 +304,7 @@ impl JsonRpcConnection {
             "config/value/write" => self.rpc_config_write_single(params),
             "config/batchWrite" => self.rpc_config_write_batch(params),
             "account/read" => self.rpc_account_read(),
-            "account/login/start" => self.rpc_account_login_start(params),
+            "account/login/start" => self.rpc_account_login_start(params).await,
             "account/logout" => self.rpc_account_logout(params),
             "account/rateLimits/read" => self.rpc_account_rate_limits(),
             "fuzzyFileSearch" => self.rpc_fuzzy_file_search(params),
@@ -1408,62 +1422,104 @@ impl JsonRpcConnection {
 
     fn rpc_config_write_single(&self, params: Value) -> Result<Value, (i64, String)> {
         let key_path = req_str(&params, "keyPath")?;
-        let val = params.get("value").cloned().unwrap_or(Value::Null);
-        self.apply_config_edits(&[(key_path, val)])
+        let value = params.get("value").cloned().unwrap_or(Value::Null);
+        let merge_strategy = parse_merge_strategy(params.get("mergeStrategy"))?;
+        self.apply_config_edits(&[ConfigEdit {
+            key_path,
+            value,
+            merge_strategy,
+        }])
     }
 
     fn rpc_config_write_batch(&self, params: Value) -> Result<Value, (i64, String)> {
-        let edits_arr = params
-            .get("edits")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let mut pairs = Vec::new();
-        for item in edits_arr {
-            if let Some(kp) = item.get("keyPath").and_then(Value::as_str) {
-                let v = item.get("value").cloned().unwrap_or(Value::Null);
-                pairs.push((kp.to_string(), v));
-            }
+        let Some(items) = params.get("edits").and_then(Value::as_array) else {
+            return Err((
+                -32602,
+                "Invalid params: `edits` must be an array".to_string(),
+            ));
+        };
+        let mut edits = Vec::with_capacity(items.len());
+        for item in items {
+            let key_path = item
+                .get("keyPath")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    (
+                        -32602,
+                        "Invalid params: every edit requires a string `keyPath`".to_string(),
+                    )
+                })?;
+            let value = item.get("value").cloned().unwrap_or(Value::Null);
+            let merge_strategy = parse_merge_strategy(item.get("mergeStrategy"))?;
+            edits.push(ConfigEdit {
+                key_path,
+                value,
+                merge_strategy,
+            });
         }
-        self.apply_config_edits(&pairs)
+        self.apply_config_edits(&edits)
     }
 
-    fn apply_config_edits(&self, edits: &[(String, Value)]) -> Result<Value, (i64, String)> {
+    fn apply_config_edits(&self, edits: &[ConfigEdit]) -> Result<Value, (i64, String)> {
         let mut cfg = self
             .state
             .config
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let file_path = cfg.paths.global_config_dir.join("tekvra.toml");
-        let existing = fs::read_to_string(&file_path)
-            .unwrap_or_else(|_| format!("version = {CURRENT_CONFIG_VERSION}\n"));
-        let mut doc = existing
-            .parse::<toml_edit::DocumentMut>()
-            .map_err(|e| (-32603, e.to_string()))?;
-
-        for (key_path, json_val) in edits {
-            if let Some(s) = json_val.as_str() {
-                doc[key_path.as_str()] = toml_edit::value(s);
-                if key_path == "model" {
-                    cfg.settings.model = s.to_string();
-                }
-            } else if let Some(b) = json_val.as_bool() {
-                doc[key_path.as_str()] = toml_edit::value(b);
-            } else if let Some(i) = json_val.as_i64() {
-                doc[key_path.as_str()] = toml_edit::value(i);
-            }
-        }
-
-        if let Some(parent) = file_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        fs::write(&file_path, doc.to_string()).map_err(|e| (-32603, e.to_string()))?;
-
-        Ok(json!({
+        let response = json!({
             "filePath": file_path.to_string_lossy(),
             "status": "ok",
             "version": CURRENT_CONFIG_VERSION.to_string(),
-        }))
+        });
+        if edits.is_empty() {
+            return Ok(response);
+        }
+        let existing = match fs::read_to_string(&file_path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                format!("version = {CURRENT_CONFIG_VERSION}\n")
+            }
+            Err(err) => {
+                return Err((
+                    -32603,
+                    format!("failed I/O on `{}`: {err}", file_path.display()),
+                ));
+            }
+        };
+        let mut doc = existing.parse::<toml_edit::DocumentMut>().map_err(|err| {
+            (
+                -32603,
+                format!("invalid TOML in `{}`: {err}", file_path.display()),
+            )
+        })?;
+        for edit in edits {
+            let value = json_to_toml_value(&edit.value, &edit.key_path)?;
+            apply_document_edit(&mut doc, &edit.key_path, value, edit.merge_strategy)?;
+        }
+        let serialized = doc.to_string();
+        let key_list = edits
+            .iter()
+            .map(|edit| edit.key_path.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let validated = toml::from_str::<TekvraToml>(&serialized).map_err(|err| {
+            (
+                -32602,
+                format!("invalid configuration for `{key_list}`: {err}"),
+            )
+        })?;
+        write_atomic_preserving(&file_path, &serialized).map_err(|err| {
+            (
+                -32603,
+                format!("failed I/O on `{}`: {err}", file_path.display()),
+            )
+        })?;
+        if edits.iter().any(|edit| edit.key_path == "model") {
+            cfg.settings.model = validated.model;
+        }
+        Ok(response)
     }
 
     fn rpc_account_read(&self) -> Result<Value, (i64, String)> {
@@ -1476,28 +1532,101 @@ impl JsonRpcConnection {
             .state_dir
             .clone();
         let store = CredentialStore::load(&state_dir).map_err(|e| (-32603, e.to_string()))?;
-        let openai_accts = store.list_for_provider("openai");
-        let has_env = std::env::var("OPENAI_API_KEY")
+        let openai_accounts = store.list_for_provider("openai");
+        let has_env_key = std::env::var("OPENAI_API_KEY")
             .ok()
-            .is_some_and(|s| !s.trim().is_empty());
-        let account_json = if let Some(first) = openai_accts.first() {
+            .is_some_and(|key| !key.trim().is_empty());
+        let oauth_account = openai_accounts
+            .iter()
+            .find(|account| is_oauth_credential(account));
+        let account = if let Some(stored) = oauth_account {
             json!({
                 "type": "chatgpt",
-                "email": format!("{}@openai.local", first.account_name),
-                "planType": first.plan_type.clone().unwrap_or_else(|| "plus".to_string()),
+                "email": Value::Null,
+                "planType": stored.plan_type.as_deref().unwrap_or("unknown"),
             })
-        } else if has_env {
+        } else if !openai_accounts.is_empty() || has_env_key {
             json!({ "type": "apiKey" })
         } else {
             Value::Null
         };
         Ok(json!({
-            "requiresOpenaiAuth": openai_accts.is_empty() && !has_env,
-            "account": account_json,
+            "requiresOpenaiAuth": openai_accounts.is_empty() && !has_env_key,
+            "account": account,
         }))
     }
 
-    fn rpc_account_login_start(&self, params: Value) -> Result<Value, (i64, String)> {
+    async fn rpc_account_login_start(&self, params: Value) -> Result<Value, (i64, String)> {
+        let invalid = |message: String| (-32602, format!("Invalid params: {message}"));
+        let provider = params
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("openai");
+        let login_type = params.get("type").and_then(Value::as_str);
+        let api_key = params
+            .get("apiKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|key| !key.is_empty());
+        let timeout_secs = parse_login_timeout_secs(&params)?;
+        let device_code_hint = if login_type == Some("chatgptDeviceCode") {
+            " --device-code"
+        } else {
+            ""
+        };
+        if provider != "openai" {
+            return Err(invalid(format!(
+                "provider `{provider}` is not supported by the app-server; run `tekvra auth login {provider}{device_code_hint}`"
+            )));
+        }
+        match login_type {
+            Some("chatgptDeviceCode") => {
+                return Err(invalid(
+                    "`chatgptDeviceCode` logins are not supported by the app-server; run `tekvra auth login openai --device-code`"
+                        .to_string(),
+                ));
+            }
+            Some("apiKey") => {
+                let key = api_key.ok_or_else(|| {
+                    invalid("`type: \"apiKey\"` requires a non-empty `apiKey`".to_string())
+                })?;
+                self.store_account_api_key(key)?;
+                return Ok(json!({ "type": "apiKey" }));
+            }
+            Some("chatgpt") => {
+                if api_key.is_some() {
+                    return Err(invalid(
+                        "`type: \"chatgpt\"` cannot be combined with `apiKey`".to_string(),
+                    ));
+                }
+            }
+            Some(other) => return Err(invalid(format!("unknown login `type` `{other}`"))),
+            None => {
+                if let Some(key) = api_key {
+                    self.store_account_api_key(key)?;
+                    return Ok(json!({ "type": "apiKey" }));
+                }
+            }
+        }
+
+        let endpoints = match self.state.login_endpoints.clone() {
+            Some(endpoints) => endpoints,
+            None => OAuthProviderEndpoints::for_provider("openai")
+                .map_err(|err| (-32603, err.to_string()))?,
+        };
+        let http = build_oauth_http_client(&endpoints.token_url)
+            .map_err(|err| (-32603, err.to_string()))?;
+        let (verifier, challenge) = generate_pkce_pair();
+        let (listener, auth_url) = LoopbackOAuthListener::bind(
+            &endpoints.authorize_url,
+            &endpoints.client_id,
+            &challenge,
+            Some(&endpoints.scope),
+            &[],
+        )
+        .await
+        .map_err(|err| (-32603, err.to_string()))?;
+        let redirect_uri = listener.redirect_uri().to_string();
         let state_dir = self
             .state
             .config
@@ -1506,28 +1635,85 @@ impl JsonRpcConnection {
             .paths
             .state_dir
             .clone();
-        if let Some(api_key) = params.get("apiKey").and_then(Value::as_str) {
-            let mut store =
-                CredentialStore::load(&state_dir).map_err(|e| (-32603, e.to_string()))?;
-            store
-                .upsert(StoredOAuthAccount {
-                    provider: "openai".to_string(),
-                    account_name: "default".to_string(),
-                    account_id: None,
-                    plan_type: None,
-                    access_token: SecretToken::new(api_key),
-                    refresh_token: None,
-                    expires_at_epoch_secs: None,
-                    remaining_quota_ratio: 1.0,
-                })
-                .map_err(|e| (-32603, e.to_string()))?;
-            return Ok(json!({ "type": "apiKey" }));
-        }
+        let login_id = Uuid::now_v7().to_string();
+        let notification_id = login_id.clone();
+        let out_tx = self.out_tx.clone();
+        tokio::spawn(async move {
+            let outcome = match tokio::time::timeout(
+                std::time::Duration::from_secs(timeout_secs),
+                listener.accept_authorization_code(),
+            )
+            .await
+            {
+                Err(_) => Err(format!("sign-in timed out after {timeout_secs} seconds")),
+                Ok(Err(err)) => Err(err.to_string()),
+                Ok(Ok(code)) => {
+                    let exchange = exchange_oauth_token(
+                        &http,
+                        &endpoints.token_url,
+                        "openai",
+                        "default",
+                        &[
+                            ("grant_type", "authorization_code"),
+                            ("code", &code),
+                            ("redirect_uri", &redirect_uri),
+                            ("client_id", &endpoints.client_id),
+                            ("code_verifier", &verifier),
+                        ],
+                        Timestamp::now().as_second(),
+                    )
+                    .await;
+                    match exchange {
+                        Ok(account) => CredentialStore::load(&state_dir)
+                            .and_then(|mut store| store.upsert(account))
+                            .map_err(|err| err.to_string()),
+                        Err(err) => Err(err.to_string()),
+                    }
+                }
+            };
+            let (success, error) = match outcome {
+                Ok(()) => (true, None),
+                Err(message) => (false, Some(message)),
+            };
+            emit_notif_raw(
+                &out_tx,
+                "account/login/completed",
+                json!({
+                    "loginId": notification_id,
+                    "success": success,
+                    "error": error,
+                }),
+            );
+        });
         Ok(json!({
             "type": "chatgpt",
-            "loginId": Uuid::now_v7().to_string(),
-            "authUrl": "https://auth.openai.com/authorize",
+            "loginId": login_id,
+            "authUrl": auth_url,
         }))
+    }
+
+    fn store_account_api_key(&self, api_key: &str) -> Result<(), (i64, String)> {
+        let state_dir = self
+            .state
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .paths
+            .state_dir
+            .clone();
+        let mut store = CredentialStore::load(&state_dir).map_err(|e| (-32603, e.to_string()))?;
+        store
+            .upsert(StoredOAuthAccount {
+                provider: "openai".to_string(),
+                account_name: "default".to_string(),
+                account_id: None,
+                plan_type: None,
+                access_token: SecretToken::new(api_key),
+                refresh_token: None,
+                expires_at_epoch_secs: None,
+                remaining_quota_ratio: 1.0,
+            })
+            .map_err(|e| (-32603, e.to_string()))
     }
 
     fn rpc_account_logout(&self, params: Value) -> Result<Value, (i64, String)> {
@@ -1548,7 +1734,11 @@ impl JsonRpcConnection {
             .and_then(Value::as_str)
             .unwrap_or("default");
         let mut store = CredentialStore::load(&state_dir).map_err(|e| (-32603, e.to_string()))?;
-        let _ = store.remove(provider, account_name);
+        // The in-memory view is derived from the store on every read, so only a successful
+        // write can change what `account/read` reports.
+        store
+            .remove(provider, account_name)
+            .map_err(|e| (-32603, e.to_string()))?;
         Ok(json!({}))
     }
 
@@ -2181,6 +2371,216 @@ fn req_str(params: &Value, key: &str) -> Result<String, (i64, String)> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| (-32602, format!("missing string parameter `{key}`")))
+}
+
+/// Default `account/login/start` wait for the browser callback.
+const ACCOUNT_LOGIN_TIMEOUT_SECS: u64 = 300;
+
+fn parse_login_timeout_secs(params: &Value) -> Result<u64, (i64, String)> {
+    match params.get("timeoutSecs") {
+        None | Some(Value::Null) => Ok(ACCOUNT_LOGIN_TIMEOUT_SECS),
+        Some(Value::Number(secs)) => secs.as_u64().filter(|secs| *secs > 0).ok_or_else(|| {
+            (
+                -32602,
+                "Invalid params: `timeoutSecs` must be a positive integer".to_string(),
+            )
+        }),
+        Some(_) => Err((
+            -32602,
+            "Invalid params: `timeoutSecs` must be a positive integer".to_string(),
+        )),
+    }
+}
+
+/// A stored credential is an OAuth account when the flow recorded any OAuth metadata; a bare
+/// API key carries none of it.
+fn is_oauth_credential(account: &StoredOAuthAccount) -> bool {
+    account.account_id.is_some()
+        || account.plan_type.is_some()
+        || account.refresh_token.is_some()
+        || account.expires_at_epoch_secs.is_some()
+}
+
+/// How a `config/value/write` or `config/batchWrite` edit combines with an existing table.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergeStrategy {
+    /// Sets the value at `keyPath`.
+    Replace,
+    /// Merges an object value into the table already at `keyPath`.
+    Upsert,
+}
+
+/// One validated `config/value/write`-style edit.
+struct ConfigEdit {
+    key_path: String,
+    value: Value,
+    merge_strategy: MergeStrategy,
+}
+
+fn parse_merge_strategy(value: Option<&Value>) -> Result<MergeStrategy, (i64, String)> {
+    match value {
+        None | Some(Value::Null) => Ok(MergeStrategy::Replace),
+        Some(Value::String(strategy)) if strategy == "replace" => Ok(MergeStrategy::Replace),
+        Some(Value::String(strategy)) if strategy == "upsert" => Ok(MergeStrategy::Upsert),
+        Some(other) => Err((
+            -32602,
+            format!(
+                "Invalid params: unsupported `mergeStrategy` `{other}`; expected `replace` or `upsert`"
+            ),
+        )),
+    }
+}
+
+fn json_to_toml_value(value: &Value, key_path: &str) -> Result<toml_edit::Value, (i64, String)> {
+    match value {
+        Value::String(text) => Ok(toml_edit::Value::from(text.clone())),
+        Value::Bool(flag) => Ok(toml_edit::Value::from(*flag)),
+        Value::Number(number) => {
+            if let Some(integer) = number.as_i64() {
+                Ok(toml_edit::Value::from(integer))
+            } else if let Some(float) = number.as_f64() {
+                Ok(toml_edit::Value::from(float))
+            } else {
+                Err(unsupported_config_value(key_path, value))
+            }
+        }
+        Value::Array(items) => {
+            let mut array = toml_edit::Array::new();
+            for item in items {
+                array.push(json_to_toml_value(item, key_path)?);
+            }
+            Ok(toml_edit::Value::Array(array))
+        }
+        Value::Object(entries) => {
+            let mut table = toml_edit::InlineTable::new();
+            for (name, entry) in entries {
+                table.insert(name, json_to_toml_value(entry, key_path)?);
+            }
+            Ok(toml_edit::Value::InlineTable(table))
+        }
+        Value::Null => Err(unsupported_config_value(key_path, value)),
+    }
+}
+
+fn unsupported_config_value(key_path: &str, value: &Value) -> (i64, String) {
+    (
+        -32602,
+        format!("invalid value for `{key_path}`: `{value}` is not a supported TOML value"),
+    )
+}
+
+/// Inserts or merges `value` at the dotted `key_path` of `doc`, creating missing parent tables.
+fn apply_document_edit(
+    doc: &mut toml_edit::DocumentMut,
+    key_path: &str,
+    value: toml_edit::Value,
+    merge_strategy: MergeStrategy,
+) -> Result<(), (i64, String)> {
+    let segments = key_path
+        .split('.')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    let Some((leaf, parents)) = segments.split_last() else {
+        return Err((
+            -32602,
+            format!("Invalid params: `keyPath` `{key_path}` is empty"),
+        ));
+    };
+    let leaf = *leaf;
+    let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
+    for &parent in parents {
+        let entry = table
+            .entry(parent)
+            .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+        table = entry.as_table_like_mut().ok_or_else(|| {
+            (
+                -32602,
+                format!("invalid configuration for `{key_path}`: `{parent}` is not a table"),
+            )
+        })?;
+    }
+    if merge_strategy == MergeStrategy::Upsert
+        && let toml_edit::Value::InlineTable(additions) = &value
+        && let Some(existing) = table
+            .get_mut(leaf)
+            .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        for (key, addition) in additions.iter() {
+            existing.insert(key, toml_edit::Item::Value(addition.clone()));
+        }
+        return Ok(());
+    }
+    // Replacing the item in place keeps the key's comments and leading blank lines.
+    if let Some(existing) = table.get_mut(leaf) {
+        *existing = toml_edit::Item::Value(value);
+    } else {
+        table.insert(leaf, toml_edit::Item::Value(value));
+    }
+    Ok(())
+}
+
+/// Replaces `path` with `contents` through a sibling temporary file created with
+/// `create_new(true)`, preserving the existing file's permissions (`0o600` for a new file).
+fn write_atomic_preserving(path: &Path, contents: &str) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = path.file_name().map_or_else(
+        || "tekvra.toml".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let mut temporary = None;
+    for attempt in 0..1000_u32 {
+        let candidate = parent.join(format!(".{file_name}.{}.{attempt}.tmp", std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(contents.as_bytes()) {
+                    drop(file);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(err);
+                }
+                temporary = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let Some(temporary) = temporary else {
+        return Err(std::io::Error::other(
+            "could not create a temporary configuration file",
+        ));
+    };
+    let permissions = match fs::metadata(path) {
+        Ok(metadata) => Some(metadata.permissions()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            let _ = fs::remove_file(&temporary);
+            return Err(err);
+        }
+    };
+    #[cfg(unix)]
+    let permissions = Some(permissions.unwrap_or_else(|| {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::Permissions::from_mode(0o600)
+    }));
+    if let Some(permissions) = permissions
+        && let Err(err) = fs::set_permissions(&temporary, permissions)
+    {
+        let _ = fs::remove_file(&temporary);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn parse_opt_field<T: serde::de::DeserializeOwned>(params: &Value, key: &str) -> Option<T> {

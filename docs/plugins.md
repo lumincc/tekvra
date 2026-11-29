@@ -67,7 +67,7 @@ env = ["CI"]
 `tekvra.keymap.set(mode, lhs, command)` is validated at load time, so an invalid binding fails only that plugin with a notice naming the reason:
 
 - `mode`: `"n"` (composer empty), `"i"` (draft being edited), or `"*"` (both).
-- `lhs`: one `<...>` chord — `<C-g>`, `<A-m>` / `<M-m>`, `<C-A-x>`, `<F1>`–`<F12>`, `<C-F5>`. Case-insensitive; matching ignores `Shift`. Rejected: `Shift` chords, bare keys (`<a>`), named non-function keys (`Tab`/`Esc`/`Enter`/arrows are built-in), multi-key sequences, and the reserved `<C-c>` (interrupt/quit), `<C-x>` (tasks overlay), `<C-j>` (newline).
+- `lhs`: one `<...>` chord — `<C-g>`, `<A-m>` / `<M-m>`, `<C-A-x>`, `<F1>`–`<F12>`, `<C-F5>`. Case-insensitive; matching ignores `Shift`. Rejected: `Shift` chords, bare keys (`<a>`), named non-function keys (`Tab`/`Esc`/`Enter`/arrows are built-in), multi-key sequences, and the reserved `<C-c>` (interrupt/quit), `<C-x>` (tasks overlay), `<C-j>` (newline), `<C-o>` (Raw/Filtered tool-output toggle).
 - `command`: must start with `/` and may carry arguments (`"/review"`, `"/hello world"`). Pressing the chord dispatches the command exactly as if it were typed, without touching the composer draft; open overlays keep their keys; later registrations win.
 - `/help` lists active bindings as `Plugin keys: <C-g> → /review (n)`.
 

@@ -5,15 +5,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tekvra_app_server::{AppServerState, AppServerStateInit, serve_read_write, serve_websocket};
 use tekvra_config::{CliConfigOverrides, ConfigPaths, TrustStore, load_config};
-use tekvra_protocol::TokenUsage;
+use tekvra_protocol::{PermissionMode, TokenUsage};
 use tekvra_providers::{
-    CompletionRequest, CompletionResponse, MessagePart, MessageRole, ModelCapabilities,
-    ModelRouter, ProviderDefinition, ProviderDriver, ProviderError, ProviderMessage,
-    ProviderRegistry, StreamDelta,
+    CompletionRequest, CompletionResponse, CredentialStore, MessagePart, MessageRole,
+    ModelCapabilities, ModelRouter, OAuthProviderEndpoints, ProviderDefinition, ProviderDriver,
+    ProviderError, ProviderMessage, ProviderRegistry, SecretToken, StoredOAuthAccount, StreamDelta,
 };
 use tekvra_storage::{StateIndex, WorkspaceSnapshotStore};
 use tekvra_tools::{
@@ -21,7 +22,7 @@ use tekvra_tools::{
     McpResourceTemplateDescriptor, McpServerHooks, McpToolDescriptor, ToolsError,
 };
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 struct StaticMcpGateway;
 
@@ -1300,4 +1301,1024 @@ async fn mcp_server_oauth_login_returns_url_then_completion_notification() {
     let reply: Value = next!();
     assert_eq!(reply["id"], json!(9), "{reply}");
     assert_eq!(reply["error"]["code"], -32602);
+}
+
+/// Stdio client harness for the Phase 9 account/config spec tests.
+struct AppClient {
+    writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    reader: tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+    next_id: i64,
+}
+
+impl AppClient {
+    async fn connect(state: AppServerState) -> Self {
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let (srv_r, srv_w) = tokio::io::split(server_stream);
+        tokio::spawn(async move {
+            let _ = serve_read_write(srv_r, srv_w, state).await;
+        });
+        let (read_half, write_half) = tokio::io::split(client_stream);
+        let mut client = Self {
+            writer: write_half,
+            reader: BufReader::new(read_half).lines(),
+            next_id: 0,
+        };
+        let reply = client
+            .call(
+                "initialize",
+                json!({ "clientInfo": { "name": "app-server-spec", "version": "0" } }),
+            )
+            .await;
+        assert!(reply.get("result").is_some(), "{reply}");
+        client.notify("initialized").await;
+        client
+    }
+
+    async fn send(&mut self, frame: Value) {
+        self.writer
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .expect("write frame");
+    }
+
+    async fn notify(&mut self, method: &str) {
+        self.send(json!({ "method": method })).await;
+    }
+
+    async fn next_frame(&mut self) -> Value {
+        let line =
+            tokio::time::timeout(std::time::Duration::from_secs(10), self.reader.next_line())
+                .await
+                .expect("frame timeout")
+                .expect("frame io")
+                .expect("frame");
+        serde_json::from_str(&line).expect("frame json")
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(json!({ "id": id, "method": method, "params": params }))
+            .await;
+        let frame = self.next_frame().await;
+        assert_eq!(frame["id"], json!(id), "unexpected frame: {frame}");
+        frame
+    }
+
+    async fn result(&mut self, method: &str, params: Value) -> Value {
+        let frame = self.call(method, params).await;
+        assert!(frame.get("result").is_some(), "{frame}");
+        frame["result"].clone()
+    }
+
+    async fn error(&mut self, method: &str, params: Value) -> (i64, String) {
+        let frame = self.call(method, params).await;
+        assert!(frame.get("result").is_none(), "{frame}");
+        (
+            frame["error"]["code"].as_i64().expect("error code"),
+            frame["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        )
+    }
+}
+
+struct SpecEnv {
+    _tmp: TempDir,
+    state: AppServerState,
+    workspace: PathBuf,
+    config_dir: PathBuf,
+    state_dir: PathBuf,
+}
+
+fn spec_env() -> SpecEnv {
+    let tmp = TempDir::new().expect("tempdir");
+    let (state, workspace) = build_app_state(&tmp, Vec::new());
+    let config_dir = tmp.path().join("cfg");
+    let state_dir = tmp.path().join("state");
+    SpecEnv {
+        _tmp: tmp,
+        state,
+        workspace,
+        config_dir,
+        state_dir,
+    }
+}
+
+impl SpecEnv {
+    fn config_file(&self) -> PathBuf {
+        self.config_dir.join("tekvra.toml")
+    }
+
+    fn reload(&self) -> tekvra_config::ResolvedConfig {
+        load_config(
+            ConfigPaths {
+                global_config_dir: self.config_dir.clone(),
+                state_dir: self.state_dir.clone(),
+                home_dir: Some(self.workspace.clone()),
+            },
+            &self.workspace,
+            &CliConfigOverrides::default(),
+        )
+        .expect("reload config")
+    }
+}
+
+fn openai_credential() -> StoredOAuthAccount {
+    StoredOAuthAccount {
+        provider: "openai".to_string(),
+        account_name: "default".to_string(),
+        account_id: None,
+        plan_type: None,
+        access_token: SecretToken::new("sk-test"),
+        refresh_token: None,
+        expires_at_epoch_secs: None,
+        remaining_quota_ratio: 1.0,
+    }
+}
+
+fn store_openai_credential(state_dir: &std::path::Path, credential: StoredOAuthAccount) {
+    let mut store = CredentialStore::load(state_dir).expect("load credential store");
+    store.upsert(credential).expect("store credential");
+}
+
+fn ambient_openai_key() -> bool {
+    std::env::var("OPENAI_API_KEY").is_ok_and(|key| !key.trim().is_empty())
+}
+
+struct TokenServer {
+    url: String,
+    request: Arc<Mutex<String>>,
+}
+
+fn test_jwt(claims: Value) -> String {
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&claims).expect("claims json"));
+    format!("{header}.{payload}.signature")
+}
+
+async fn spawn_token_server() -> TokenServer {
+    let request = Arc::new(Mutex::new(String::new()));
+    let captured = Arc::clone(&request);
+    let app = axum::Router::new().route(
+        "/oauth/token",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let captured = Arc::clone(&captured);
+            async move {
+                *captured
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    String::from_utf8_lossy(&body).into_owned();
+                axum::Json(json!({
+                    "access_token": "access-token",
+                    "refresh_token": "refresh-token",
+                    "id_token": test_jwt(json!({
+                        "https://api.openai.com/auth": {
+                            "chatgpt_account_id": "acct_test",
+                            "chatgpt_plan_type": "pro"
+                        }
+                    })),
+                    "expires_in": 3600
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind token server");
+    let url = format!(
+        "http://{}/oauth/token",
+        listener.local_addr().expect("addr")
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    TokenServer { url, request }
+}
+
+fn test_login_endpoints(token_url: String) -> OAuthProviderEndpoints {
+    OAuthProviderEndpoints {
+        authorize_url: "https://auth.example/oauth/authorize".to_string(),
+        device_code_url: "https://auth.example/oauth/device".to_string(),
+        token_url,
+        client_id: "tekvra-test-client".to_string(),
+        scope: "openid profile email offline_access".to_string(),
+    }
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' if index + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or_default();
+                match u8::from_str_radix(hex, 16) {
+                    Ok(byte) => {
+                        decoded.push(byte);
+                        index += 3;
+                    }
+                    Err(_) => {
+                        decoded.push(bytes[index]);
+                        index += 1;
+                    }
+                }
+            }
+            b'+' => {
+                decoded.push(b' ');
+                index += 1;
+            }
+            byte => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn query_param(url: &str, name: &str) -> Option<String> {
+    let query = url.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then(|| percent_decode(value))
+    })
+}
+
+async fn send_browser_callback(redirect_uri: &str, query: &str) -> String {
+    let endpoint = redirect_uri
+        .strip_prefix("http://")
+        .expect("loopback redirect URI");
+    let (authority, path) = endpoint.split_once('/').expect("redirect path");
+    let mut stream = tokio::net::TcpStream::connect(authority)
+        .await
+        .expect("connect loopback callback");
+    stream
+        .write_all(
+            format!(
+                "GET /{path}?{query} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write callback");
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response).await;
+    String::from_utf8_lossy(&response)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[cfg(unix)]
+fn make_dir_unwritable(dir: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).expect("chmod dir");
+    let probe = dir.join(".tekvra-write-probe");
+    let writable = std::fs::write(&probe, b"probe").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    !writable
+}
+
+#[tokio::test]
+async fn account_login_chatgpt_loopback_flow_completes_and_stores_credential() {
+    let env = spec_env();
+    let token_server = spawn_token_server().await;
+    let state = env
+        .state
+        .clone()
+        .with_login_endpoints(test_login_endpoints(token_server.url.clone()));
+    let mut client = AppClient::connect(state).await;
+
+    let result = client
+        .result("account/login/start", json!({ "type": "chatgpt" }))
+        .await;
+    assert_eq!(result["type"], "chatgpt", "{result}");
+    let login_id = result["loginId"].as_str().expect("loginId").to_string();
+    assert!(!login_id.is_empty());
+    let auth_url = result["authUrl"].as_str().expect("authUrl");
+    assert!(
+        auth_url.starts_with("https://auth.example/oauth/authorize?"),
+        "{auth_url}"
+    );
+    assert_eq!(
+        query_param(auth_url, "client_id").as_deref(),
+        Some("tekvra-test-client")
+    );
+    assert_eq!(
+        query_param(auth_url, "code_challenge_method").as_deref(),
+        Some("S256")
+    );
+    assert_eq!(
+        query_param(auth_url, "scope").as_deref(),
+        Some("openid profile email offline_access")
+    );
+    assert!(query_param(auth_url, "code_challenge").is_some_and(|challenge| !challenge.is_empty()));
+    let state_param = query_param(auth_url, "state").expect("state");
+    let redirect_uri = query_param(auth_url, "redirect_uri").expect("redirect_uri");
+    assert!(
+        redirect_uri.starts_with("http://127.0.0.1:"),
+        "{redirect_uri}"
+    );
+
+    // The connection keeps serving requests while the browser login is pending.
+    let config = client.result("config/read", json!({})).await;
+    assert!(config["config"]["model"].is_string(), "{config}");
+
+    let status = send_browser_callback(
+        &redirect_uri,
+        &format!("code=auth-code-123&state={state_param}"),
+    )
+    .await;
+    assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+
+    let notification = client.next_frame().await;
+    assert_eq!(
+        notification["method"], "account/login/completed",
+        "{notification}"
+    );
+    assert_eq!(notification["params"]["loginId"], json!(login_id));
+    assert_eq!(notification["params"]["success"], true, "{notification}");
+    assert_eq!(notification["params"]["error"], Value::Null);
+
+    // The token endpoint received the code together with the PKCE verifier.
+    let form = token_server
+        .request
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(form.contains("grant_type=authorization_code"), "{form}");
+    assert!(form.contains("code=auth-code-123"), "{form}");
+    assert!(form.contains("code_verifier="), "{form}");
+    assert!(form.contains("client_id=tekvra-test-client"), "{form}");
+
+    let account = client.result("account/read", json!({})).await;
+    assert_eq!(account["requiresOpenaiAuth"], false, "{account}");
+    assert_eq!(
+        account["account"],
+        json!({ "type": "chatgpt", "email": null, "planType": "pro" })
+    );
+}
+
+#[tokio::test]
+async fn account_login_denied_callback_reports_failure_and_stores_nothing() {
+    let env = spec_env();
+    let token_server = spawn_token_server().await;
+    let state = env
+        .state
+        .clone()
+        .with_login_endpoints(test_login_endpoints(token_server.url.clone()));
+    let mut client = AppClient::connect(state).await;
+
+    let result = client
+        .result("account/login/start", json!({ "type": "chatgpt" }))
+        .await;
+    let login_id = result["loginId"].as_str().expect("loginId").to_string();
+    let auth_url = result["authUrl"].as_str().expect("authUrl");
+    let state_param = query_param(auth_url, "state").expect("state");
+    let redirect_uri = query_param(auth_url, "redirect_uri").expect("redirect_uri");
+
+    let status = send_browser_callback(
+        &redirect_uri,
+        &format!("error=access_denied&state={state_param}"),
+    )
+    .await;
+    assert!(status.starts_with("HTTP/1.1 403"), "{status}");
+
+    let notification = client.next_frame().await;
+    assert_eq!(
+        notification["method"], "account/login/completed",
+        "{notification}"
+    );
+    assert_eq!(notification["params"]["loginId"], json!(login_id));
+    assert_eq!(notification["params"]["success"], false);
+    assert!(
+        notification["params"]["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty()),
+        "{notification}"
+    );
+    assert!(!env.state_dir.join("credentials.json").exists());
+
+    // A redirect whose `state` does not match the pending login also fails the flow.
+    let second = client
+        .result("account/login/start", json!({ "type": "chatgpt" }))
+        .await;
+    let second_id = second["loginId"].as_str().expect("loginId").to_string();
+    let second_url = second["authUrl"].as_str().expect("authUrl");
+    let second_redirect = query_param(second_url, "redirect_uri").expect("redirect_uri");
+    let status =
+        send_browser_callback(&second_redirect, "code=auth-code-123&state=wrong-state").await;
+    assert!(status.starts_with("HTTP/1.1 400"), "{status}");
+    let notification = client.next_frame().await;
+    assert_eq!(notification["params"]["loginId"], json!(second_id));
+    assert_eq!(notification["params"]["success"], false);
+    assert!(!env.state_dir.join("credentials.json").exists());
+}
+
+#[tokio::test]
+async fn account_login_timeout_reports_failure_without_credential() {
+    let env = spec_env();
+    let token_server = spawn_token_server().await;
+    let state = env
+        .state
+        .clone()
+        .with_login_endpoints(test_login_endpoints(token_server.url.clone()));
+    let mut client = AppClient::connect(state).await;
+
+    let result = client
+        .result(
+            "account/login/start",
+            json!({ "type": "chatgpt", "timeoutSecs": 1 }),
+        )
+        .await;
+    let login_id = result["loginId"].as_str().expect("loginId").to_string();
+
+    let notification = client.next_frame().await;
+    assert_eq!(
+        notification["method"], "account/login/completed",
+        "{notification}"
+    );
+    assert_eq!(notification["params"]["loginId"], json!(login_id));
+    assert_eq!(notification["params"]["success"], false);
+    assert!(
+        notification["params"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("timed out")),
+        "{notification}"
+    );
+    assert!(!env.state_dir.join("credentials.json").exists());
+}
+
+#[tokio::test]
+async fn account_login_rejects_other_providers_and_login_types() {
+    let env = spec_env();
+    let mut client = AppClient::connect(env.state.clone()).await;
+
+    let (code, message) = client
+        .error("account/login/start", json!({ "provider": "anthropic" }))
+        .await;
+    assert_eq!(code, -32602);
+    assert!(message.contains("tekvra auth login anthropic"), "{message}");
+
+    let (code, message) = client
+        .error(
+            "account/login/start",
+            json!({ "type": "chatgptDeviceCode" }),
+        )
+        .await;
+    assert_eq!(code, -32602);
+    assert!(
+        message.contains("tekvra auth login openai --device-code"),
+        "{message}"
+    );
+
+    let (code, message) = client
+        .error("account/login/start", json!({ "type": "apiKey" }))
+        .await;
+    assert_eq!(code, -32602);
+    assert!(message.contains("apiKey"), "{message}");
+
+    let (code, _) = client
+        .error(
+            "account/login/start",
+            json!({ "type": "chatgpt", "apiKey": "sk-test" }),
+        )
+        .await;
+    assert_eq!(code, -32602);
+
+    let (code, _) = client
+        .error(
+            "account/login/start",
+            json!({ "type": "chatgpt", "timeoutSecs": 0 }),
+        )
+        .await;
+    assert_eq!(code, -32602);
+    let (code, _) = client
+        .error("account/login/start", json!({ "timeoutSecs": -5 }))
+        .await;
+    assert_eq!(code, -32602);
+    let (code, _) = client
+        .error("account/login/start", json!({ "timeoutSecs": 1.5 }))
+        .await;
+    assert_eq!(code, -32602);
+
+    let (code, message) = client
+        .error("account/login/start", json!({ "type": "saml" }))
+        .await;
+    assert_eq!(code, -32602);
+    assert!(message.contains("saml"), "{message}");
+
+    // Nothing above started a login, so the connection is still idle.
+    let config = client.result("config/read", json!({})).await;
+    assert!(config["config"].is_object(), "{config}");
+}
+
+#[tokio::test]
+async fn account_login_api_key_path_stores_without_notification() {
+    let env = spec_env();
+    let mut client = AppClient::connect(env.state.clone()).await;
+
+    let result = client
+        .result(
+            "account/login/start",
+            json!({ "type": "apiKey", "apiKey": "sk-app-server" }),
+        )
+        .await;
+    assert_eq!(result, json!({ "type": "apiKey" }));
+
+    // `call` would see any pending notification before this reply.
+    let account = client.result("account/read", json!({})).await;
+    assert_eq!(
+        account,
+        json!({ "requiresOpenaiAuth": false, "account": { "type": "apiKey" } })
+    );
+
+    // The bare `{ "apiKey": ... }` form keeps working.
+    let result = client
+        .result("account/login/start", json!({ "apiKey": "sk-second" }))
+        .await;
+    assert_eq!(result, json!({ "type": "apiKey" }));
+    let stored = std::fs::read_to_string(env.state_dir.join("credentials.json"))
+        .expect("read credentials store");
+    assert!(stored.contains("sk-second"), "{stored}");
+}
+
+#[tokio::test]
+async fn account_login_errors_when_no_auth_url_can_be_produced() {
+    let env = spec_env();
+    let mut endpoints = test_login_endpoints("http://127.0.0.1:1/oauth/token".to_string());
+    endpoints.authorize_url = "not a url".to_string();
+    let state = env.state.clone().with_login_endpoints(endpoints);
+    let mut client = AppClient::connect(state).await;
+
+    let (code, message) = client
+        .error("account/login/start", json!({ "type": "chatgpt" }))
+        .await;
+    assert_eq!(code, -32603);
+    assert!(message.contains("invalid authorize URL"), "{message}");
+
+    // No login task is left behind and the connection still serves requests.
+    let config = client.result("config/read", json!({})).await;
+    assert!(config["config"].is_object(), "{config}");
+}
+
+#[tokio::test]
+async fn account_read_reports_null_without_credentials() {
+    let env = spec_env();
+    let mut client = AppClient::connect(env.state.clone()).await;
+    let account = client.result("account/read", json!({})).await;
+    if ambient_openai_key() {
+        assert_eq!(account["requiresOpenaiAuth"], false, "{account}");
+        assert_eq!(account["account"], json!({ "type": "apiKey" }));
+    } else {
+        assert_eq!(account["requiresOpenaiAuth"], true, "{account}");
+        assert_eq!(account["account"], Value::Null);
+    }
+}
+
+#[tokio::test]
+async fn account_read_reports_stored_oauth_plan_without_inventing_email() {
+    let env = spec_env();
+    let mut credential = openai_credential();
+    credential.account_id = Some("acct_pro".to_string());
+    credential.plan_type = Some("pro".to_string());
+    credential.refresh_token = Some(SecretToken::new("refresh-token"));
+    credential.expires_at_epoch_secs = Some(4_000_000_000);
+    store_openai_credential(&env.state_dir, credential);
+
+    let mut client = AppClient::connect(env.state.clone()).await;
+    let account = client.result("account/read", json!({})).await;
+    assert_eq!(account["requiresOpenaiAuth"], false);
+    assert_eq!(
+        account["account"],
+        json!({ "type": "chatgpt", "email": null, "planType": "pro" })
+    );
+}
+
+#[tokio::test]
+async fn account_read_reports_unknown_plan_for_oauth_without_metadata() {
+    let env = spec_env();
+    let mut credential = openai_credential();
+    credential.refresh_token = Some(SecretToken::new("refresh-token"));
+    store_openai_credential(&env.state_dir, credential);
+
+    let mut client = AppClient::connect(env.state.clone()).await;
+    let account = client.result("account/read", json!({})).await;
+    assert_eq!(
+        account["account"],
+        json!({ "type": "chatgpt", "email": null, "planType": "unknown" })
+    );
+}
+
+#[tokio::test]
+async fn account_read_reports_bare_stored_key_as_api_key() {
+    let env = spec_env();
+    store_openai_credential(&env.state_dir, openai_credential());
+    let mut client = AppClient::connect(env.state.clone()).await;
+    let account = client.result("account/read", json!({})).await;
+    assert_eq!(account["requiresOpenaiAuth"], false);
+    assert_eq!(account["account"], json!({ "type": "apiKey" }));
+}
+
+#[tokio::test]
+async fn account_logout_removes_stored_credential_and_unknown_is_idempotent() {
+    let env = spec_env();
+    let mut client = AppClient::connect(env.state.clone()).await;
+
+    assert_eq!(client.result("account/logout", json!({})).await, json!({}));
+
+    store_openai_credential(&env.state_dir, openai_credential());
+    let account = client.result("account/read", json!({})).await;
+    assert_eq!(account["account"], json!({ "type": "apiKey" }));
+
+    assert_eq!(client.result("account/logout", json!({})).await, json!({}));
+    assert!(
+        CredentialStore::load(&env.state_dir)
+            .expect("credential store")
+            .list_for_provider("openai")
+            .is_empty()
+    );
+    let account = client.result("account/read", json!({})).await;
+    if ambient_openai_key() {
+        assert_eq!(account["account"], json!({ "type": "apiKey" }));
+    } else {
+        assert_eq!(account["account"], Value::Null);
+    }
+
+    // Logging out again stays idempotent.
+    assert_eq!(client.result("account/logout", json!({})).await, json!({}));
+}
+
+#[tokio::test]
+async fn account_logout_surfaces_store_write_failure() {
+    let env = spec_env();
+    store_openai_credential(&env.state_dir, openai_credential());
+    let mut client = AppClient::connect(env.state.clone()).await;
+    #[cfg(unix)]
+    {
+        let original = std::fs::metadata(&env.state_dir)
+            .expect("state dir metadata")
+            .permissions();
+        if make_dir_unwritable(&env.state_dir) {
+            let (code, message) = client.error("account/logout", json!({})).await;
+            std::fs::set_permissions(&env.state_dir, original).expect("restore state dir");
+            assert_eq!(code, -32603, "{message}");
+            assert!(!message.is_empty());
+            assert_eq!(
+                CredentialStore::load(&env.state_dir)
+                    .expect("credential store")
+                    .list_for_provider("openai")
+                    .len(),
+                1,
+                "the failed rewrite must leave the credential in place"
+            );
+        } else {
+            // Running as root: permissions cannot make the directory unwritable.
+            std::fs::set_permissions(&env.state_dir, original).expect("restore state dir");
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (&env, &mut client);
+    }
+}
+
+#[tokio::test]
+async fn config_write_round_trips_every_toml_value_type() {
+    let env = spec_env();
+    let mut client = AppClient::connect(env.state.clone()).await;
+    let reply = client
+        .result(
+            "config/batchWrite",
+            json!({ "edits": [
+                { "keyPath": "model", "value": "openai/gpt-5.4-codex-mini" },
+                { "keyPath": "experimental.lua_plugins", "value": true },
+                { "keyPath": "agent.subagent_max_depth", "value": 3 },
+                { "keyPath": "agent.spend_limit_usd", "value": 12.5 },
+                { "keyPath": "agent.shell_env_passthrough", "value": ["FOO", "BAR"] },
+                { "keyPath": "agent.shell_env_set", "value": { "TOKEN": "abc" } },
+                { "keyPath": "mcp_servers.demo", "value": {
+                    "command": "demo-mcp",
+                    "args": ["--flag"],
+                    "enabled": true
+                } }
+            ] }),
+        )
+        .await;
+    assert_eq!(reply["status"], "ok", "{reply}");
+    assert_eq!(reply["version"], "2");
+    assert!(
+        reply["filePath"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("tekvra.toml"))
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(env.config_file())
+                .expect("config metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "a newly created config file is private"
+        );
+    }
+
+    let reloaded = env.reload();
+    assert_eq!(reloaded.settings.model, "openai/gpt-5.4-codex-mini");
+    assert!(reloaded.settings.experimental.lua_plugins);
+    assert_eq!(reloaded.settings.agent.subagent_max_depth, 3);
+    assert_eq!(reloaded.settings.agent.spend_limit_usd, Some(12.5));
+    assert_eq!(
+        reloaded.settings.agent.shell_env_passthrough,
+        vec!["FOO", "BAR"]
+    );
+    assert_eq!(
+        reloaded
+            .settings
+            .agent
+            .shell_env_set
+            .get("TOKEN")
+            .map(String::as_str),
+        Some("abc")
+    );
+    let demo = reloaded
+        .settings
+        .mcp_servers
+        .get("demo")
+        .expect("inline-table MCP server");
+    assert_eq!(demo.command.as_deref(), Some("demo-mcp"));
+    assert_eq!(demo.args, vec!["--flag"]);
+    assert!(demo.enabled);
+}
+
+#[tokio::test]
+async fn config_write_rejects_unsupported_values_without_touching_the_file() {
+    let env = spec_env();
+    let file = env.config_file();
+    let initial = "version = 2\n\n# keep this comment\nmodel = \"openai/gpt-5.4-codex\"\n";
+    std::fs::write(&file, initial).expect("write initial config");
+    let mut client = AppClient::connect(env.state.clone()).await;
+
+    let (code, message) = client
+        .error(
+            "config/value/write",
+            json!({ "keyPath": "model", "value": null }),
+        )
+        .await;
+    assert_eq!(code, -32602, "{message}");
+    assert!(message.contains("model"), "{message}");
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), initial);
+
+    let (code, message) = client
+        .error(
+            "config/value/write",
+            json!({ "keyPath": "agent.default_mode", "value": "bogus" }),
+        )
+        .await;
+    assert_eq!(code, -32602, "{message}");
+    assert!(message.contains("agent.default_mode"), "{message}");
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), initial);
+
+    let (code, message) = client
+        .error(
+            "config/batchWrite",
+            json!({ "edits": [
+                { "keyPath": "model", "value": "openai/updated" },
+                { "value": 3 }
+            ] }),
+        )
+        .await;
+    assert_eq!(code, -32602, "{message}");
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), initial);
+
+    let (code, message) = client
+        .error("config/value/write", json!({ "value": "openai/updated" }))
+        .await;
+    assert_eq!(code, -32602, "{message}");
+    assert!(message.contains("keyPath"), "{message}");
+    assert_eq!(std::fs::read_to_string(&file).expect("read"), initial);
+}
+
+#[tokio::test]
+async fn config_write_preserves_mode_and_comments() {
+    let env = spec_env();
+    let file = env.config_file();
+    let initial =
+        "# global configuration\nversion = 2\n\n# the active model\nmodel = \"openai/old\"\n";
+    std::fs::write(&file, initial).expect("write initial config");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640))
+            .expect("chmod config");
+    }
+
+    let mut client = AppClient::connect(env.state.clone()).await;
+    let reply = client
+        .result(
+            "config/value/write",
+            json!({ "keyPath": "model", "value": "openai/new" }),
+        )
+        .await;
+    assert_eq!(reply["status"], "ok", "{reply}");
+
+    let written = std::fs::read_to_string(&file).expect("read config");
+    assert!(written.contains("# global configuration"), "{written}");
+    assert!(written.contains("# the active model"), "{written}");
+    assert!(written.contains("openai/new"), "{written}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            std::fs::metadata(&file)
+                .expect("config metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+    }
+}
+
+#[tokio::test]
+async fn config_write_upsert_merges_and_unknown_strategy_errors() {
+    let env = spec_env();
+    let mut client = AppClient::connect(env.state.clone()).await;
+
+    client
+        .result(
+            "config/value/write",
+            json!({ "keyPath": "agent.shell_env_set", "value": { "A": "1" } }),
+        )
+        .await;
+    let reply = client
+        .result(
+            "config/value/write",
+            json!({
+                "keyPath": "agent.shell_env_set",
+                "value": { "B": "2" },
+                "mergeStrategy": "upsert"
+            }),
+        )
+        .await;
+    assert_eq!(reply["status"], "ok", "{reply}");
+    let settings = env.reload();
+    assert_eq!(
+        settings
+            .settings
+            .agent
+            .shell_env_set
+            .get("A")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        settings
+            .settings
+            .agent
+            .shell_env_set
+            .get("B")
+            .map(String::as_str),
+        Some("2")
+    );
+
+    // `replace` (the default) leaves only the new object.
+    client
+        .result(
+            "config/value/write",
+            json!({ "keyPath": "agent.shell_env_set", "value": { "C": "3" } }),
+        )
+        .await;
+    let settings = env.reload();
+    assert_eq!(settings.settings.agent.shell_env_set.len(), 1);
+    assert_eq!(
+        settings
+            .settings
+            .agent
+            .shell_env_set
+            .get("C")
+            .map(String::as_str),
+        Some("3")
+    );
+
+    let before = std::fs::read_to_string(env.config_file()).expect("read config");
+    let (code, message) = client
+        .error(
+            "config/value/write",
+            json!({
+                "keyPath": "model",
+                "value": "openai/x",
+                "mergeStrategy": "merge"
+            }),
+        )
+        .await;
+    assert_eq!(code, -32602, "{message}");
+    assert!(message.contains("mergeStrategy"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(env.config_file()).expect("read config"),
+        before
+    );
+
+    // Batch edits carry their own strategy.
+    client
+        .result(
+            "config/batchWrite",
+            json!({ "edits": [
+                {
+                    "keyPath": "agent.shell_env_set",
+                    "value": { "D": "4" },
+                    "mergeStrategy": "upsert"
+                }
+            ] }),
+        )
+        .await;
+    let settings = env.reload();
+    assert_eq!(
+        settings
+            .settings
+            .agent
+            .shell_env_set
+            .get("C")
+            .map(String::as_str),
+        Some("3")
+    );
+    assert_eq!(
+        settings
+            .settings
+            .agent
+            .shell_env_set
+            .get("D")
+            .map(String::as_str),
+        Some("4")
+    );
+}
+
+#[tokio::test]
+async fn config_write_applies_model_live_only() {
+    let env = spec_env();
+    let mut client = AppClient::connect(env.state.clone()).await;
+
+    client
+        .result(
+            "config/value/write",
+            json!({ "keyPath": "model", "value": "openai/live-model" }),
+        )
+        .await;
+    let live = client.result("config/read", json!({})).await;
+    assert_eq!(live["config"]["model"], "openai/live-model", "{live}");
+
+    client
+        .result(
+            "config/value/write",
+            json!({ "keyPath": "agent.default_mode", "value": "plan" }),
+        )
+        .await;
+    let live = client.result("config/read", json!({})).await;
+    assert_eq!(live["config"]["agent"]["default_mode"], "build", "{live}");
+    assert_eq!(
+        env.reload().settings.agent.default_mode,
+        PermissionMode::Plan
+    );
+}
+
+#[tokio::test]
+async fn config_write_reports_io_failure() {
+    let env = spec_env();
+    let file = env.config_file();
+    let initial = "version = 2\n\nmodel = \"openai/base\"\n";
+    std::fs::write(&file, initial).expect("write initial config");
+    let mut client = AppClient::connect(env.state.clone()).await;
+    #[cfg(unix)]
+    {
+        let original = std::fs::metadata(&env.config_dir)
+            .expect("config dir metadata")
+            .permissions();
+        if make_dir_unwritable(&env.config_dir) {
+            let (code, message) = client
+                .error(
+                    "config/value/write",
+                    json!({ "keyPath": "model", "value": "openai/x" }),
+                )
+                .await;
+            std::fs::set_permissions(&env.config_dir, original).expect("restore config dir");
+            assert_eq!(code, -32603, "{message}");
+            assert!(!message.is_empty());
+            assert_eq!(std::fs::read_to_string(&file).expect("read"), initial);
+        } else {
+            // Running as root: permissions cannot make the directory unwritable.
+            std::fs::set_permissions(&env.config_dir, original).expect("restore config dir");
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (&env, &mut client);
+    }
 }

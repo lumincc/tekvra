@@ -21,9 +21,9 @@ pub use cards::{ToolCardState, render_tool_card};
 pub use highlight::{CodeHighlighter, highlight_unified_diff};
 pub use markdown::render_markdown_lines;
 pub use modals::{
-    ApprovalModalState, CompletionCandidate, CompletionKind, CompletionPopupState,
-    ModelPickerState, QuestionModalState, RevertOverlayState, RevertPreviewItem,
-    SearchOverlayState, SessionsOverlayState, TasksOverlayState, TrustUiCommand,
+    ApprovalModalState, BUILTIN_SLASH_COMMANDS, BuiltinSlashCommand, CompletionCandidate,
+    CompletionKind, CompletionPopupState, ModelPickerState, QuestionModalState, RevertOverlayState,
+    RevertPreviewItem, SearchOverlayState, SessionsOverlayState, TasksOverlayState, TrustUiCommand,
     build_completion_popup, is_excluded_mention_path,
 };
 

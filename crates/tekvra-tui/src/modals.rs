@@ -378,38 +378,84 @@ impl CompletionPopupState {
     }
 }
 
-const BUILTIN_SLASH_COMMANDS: &[(&str, &str)] = &[
-    ("help", "Show available slash commands and shortcuts"),
+/// One built-in slash command: `(name, argument usage, description)`. The empty argument usage
+/// means the command takes none.
+pub type BuiltinSlashCommand = (&'static str, &'static str, &'static str);
+
+/// Single roster of built-in slash commands, rendered by both `/help` and `/` completion.
+pub const BUILTIN_SLASH_COMMANDS: &[BuiltinSlashCommand] = &[
+    ("help", "", "Show available slash commands and shortcuts"),
     (
         "model",
+        "[provider/model]",
         "Switch active provider/model (bare /model opens picker)",
     ),
-    ("mode", "Switch permission mode (plan|build|auto|yolo)"),
-    ("mcp", "Show connected MCP servers and tools"),
-    ("review", "Run read-only code review over Git diffs"),
-    ("sessions", "Browse recent sessions to resume or fork"),
-    ("resume", "Open interactive session picker or resume ID"),
-    ("fork", "Fork a new branch from a session ID"),
-    ("tasks", "Switch or steer active subagents (Ctrl-X)"),
-    ("search", "Full-text search across session history"),
-    ("revert", "Preview and revert conversation/files to turn"),
+    (
+        "mode",
+        "<plan|readonly|build|auto|yolo>",
+        "Switch permission mode",
+    ),
+    ("sessions", "", "Browse recent sessions to resume or fork"),
+    (
+        "resume",
+        "[id]",
+        "Open interactive session picker or resume ID",
+    ),
+    ("fork", "<id>", "Fork a new branch from a session ID"),
     (
         "undo",
+        "",
         "Undo the most recent user turn (files + transcript)",
     ),
-    ("compact", "Manually compact context and show token delta"),
     (
-        "skill",
-        "Inject a discovered SKILL.md (/skill <name> [prompt])",
+        "compact",
+        "",
+        "Manually compact context and show token delta",
     ),
-    ("trust", "Inspect or toggle workspace folder trust"),
+    ("skill", "<name> [prompt]", "Inject a discovered SKILL.md"),
+    (
+        "trust",
+        "[status|allow|revoke]",
+        "Inspect or toggle workspace folder trust",
+    ),
     (
         "copy",
-        "Copy latest reply/code block (OSC-52, /copy code|all)",
+        "[code|all]",
+        "Copy latest reply/code block (OSC-52)",
     ),
-    ("goal", "Set or clear autonomous completion condition"),
-    ("reload", "Hot-reload opt-in Luau plugins"),
-    ("quit", "Exit Tekvra TUI"),
+    (
+        "memory",
+        "[edit]",
+        "Print the project memory path and content",
+    ),
+    ("tasks", "", "Switch or steer active subagents (Ctrl-X)"),
+    (
+        "mcp",
+        "[status | login <server> | logout <server>]",
+        "Show connected MCP servers and tools",
+    ),
+    (
+        "review",
+        "[uncommitted|base <branch>|commit <sha>]",
+        "Run read-only code review over Git diffs",
+    ),
+    (
+        "goal",
+        "<cond|clear>",
+        "Set or clear autonomous completion condition",
+    ),
+    (
+        "search",
+        "<query>",
+        "Full-text search across session history",
+    ),
+    (
+        "revert",
+        "<turn_id>",
+        "Preview and revert conversation/files to turn",
+    ),
+    ("reload", "", "Hot-reload opt-in Luau plugins"),
+    ("quit", "", "Exit Tekvra TUI"),
 ];
 
 /// Returns `true` if `rel_path` points into `.git` or a sensitive credential file that MUST
@@ -512,18 +558,22 @@ pub fn build_completion_popup(
         && !query.contains('/')
     {
         let mut candidates = Vec::new();
-        for &(name, desc) in BUILTIN_SLASH_COMMANDS {
+        for &(name, args, desc) in BUILTIN_SLASH_COMMANDS {
             if let Some(score) = fuzzy_score_token(name, query) {
                 candidates.push(CompletionCandidate {
                     replacement: format!("/{name} "),
                     label: format!("/{name}"),
-                    description: desc.to_string(),
+                    description: if args.is_empty() {
+                        desc.to_string()
+                    } else {
+                        format!("{desc} ({args})")
+                    },
                     score,
                 });
             }
         }
         for (name, desc) in extra_slash_commands {
-            if BUILTIN_SLASH_COMMANDS.iter().any(|(b, _)| b == name) {
+            if BUILTIN_SLASH_COMMANDS.iter().any(|(b, _, _)| b == name) {
                 continue;
             }
             if let Some(score) = fuzzy_score_token(name, query) {

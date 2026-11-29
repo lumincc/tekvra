@@ -10,7 +10,10 @@ use tekvra_config::ResolvedConfig;
 use tekvra_core::{
     CompactionConfig, PluginToolExecutor, SessionBootstrap, SessionHandle, spawn_session,
 };
-use tekvra_protocol::codex_v2::{JsonRpcId, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse};
+use tekvra_protocol::codex_v2::{
+    JsonRpcErrorBody, JsonRpcErrorResponse, JsonRpcId, JsonRpcNotification, JsonRpcRequest,
+    JsonRpcResponse,
+};
 use tekvra_protocol::{
     ApprovalResolution, GrantLifetime, InputDeliveryMode, PermissionMode, SessionCommand,
     SessionEvent,
@@ -181,24 +184,40 @@ where
                 send_acp_ok(&out_tx, req.id, json!({ "sessionId": sid }));
             }
             "session/set_mode" => {
-                if let Some(sid) = params.get("sessionId").and_then(Value::as_str)
-                    && let Some(mode_str) = params.get("modeId").and_then(Value::as_str)
-                {
-                    let handle_opt = sessions
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get(sid)
-                        .cloned();
-                    if let Some(h) = handle_opt {
-                        let mode = match mode_str {
-                            "plan" => PermissionMode::Plan,
-                            "auto" => PermissionMode::Auto,
-                            "yolo" => PermissionMode::Yolo,
-                            _ => PermissionMode::Build,
-                        };
-                        let _ = h.send(SessionCommand::SetMode { mode }).await;
-                    }
-                }
+                let Some((sid, mode_str)) = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .zip(params.get("modeId").and_then(Value::as_str))
+                else {
+                    send_acp_error(
+                        &out_tx,
+                        req.id,
+                        -32602,
+                        "session/set_mode requires string `sessionId` and `modeId`",
+                    );
+                    continue;
+                };
+                let Some(mode) = acp_permission_mode(mode_str) else {
+                    send_acp_error(
+                        &out_tx,
+                        req.id,
+                        -32602,
+                        format!(
+                            "unknown modeId `{mode_str}` (expected plan, build, auto, yolo, or readonly)"
+                        ),
+                    );
+                    continue;
+                };
+                let handle_opt = sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(sid)
+                    .cloned();
+                let Some(handle) = handle_opt else {
+                    send_acp_error(&out_tx, req.id, -32602, format!("unknown session `{sid}`"));
+                    continue;
+                };
+                let _ = handle.send(SessionCommand::SetMode { mode }).await;
                 send_acp_ok(&out_tx, req.id, json!({}));
             }
             "session/cancel" => {
@@ -465,6 +484,37 @@ fn send_acp_ok(out_tx: &mpsc::UnboundedSender<String>, id: JsonRpcId, result: Va
     };
     if let Ok(s) = serde_json::to_string(&resp) {
         let _ = out_tx.send(s);
+    }
+}
+
+fn send_acp_error(
+    out_tx: &mpsc::UnboundedSender<String>,
+    id: JsonRpcId,
+    code: i64,
+    message: impl Into<String>,
+) {
+    let resp = JsonRpcErrorResponse {
+        jsonrpc: Some("2.0".to_string()),
+        id,
+        error: JsonRpcErrorBody {
+            code,
+            message: message.into(),
+            data: None,
+        },
+    };
+    if let Ok(s) = serde_json::to_string(&resp) {
+        let _ = out_tx.send(s);
+    }
+}
+
+fn acp_permission_mode(raw: &str) -> Option<PermissionMode> {
+    match raw {
+        "plan" => Some(PermissionMode::Plan),
+        "readonly" | "read-only" => Some(PermissionMode::ReadOnly),
+        "build" => Some(PermissionMode::Build),
+        "auto" => Some(PermissionMode::Auto),
+        "yolo" => Some(PermissionMode::Yolo),
+        _ => None,
     }
 }
 
@@ -863,5 +913,131 @@ mod tests {
         let new_v: Value =
             serde_json::from_str(&lines.next_line().await.expect("io").expect("l")).expect("j");
         assert!(new_v["result"]["sessionId"].is_string());
+    }
+
+    async fn read_acp_reply<R>(lines: &mut tokio::io::Lines<BufReader<R>>, id: i64) -> Value
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        loop {
+            let line = lines.next_line().await.expect("io").expect("line");
+            let frame: Value = serde_json::from_str(&line).expect("json");
+            if frame.get("id") == Some(&json!(id)) {
+                return frame;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_set_mode_rejects_unknown_ids_and_accepts_valid_modes() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ws = tmp.path().join("ws");
+        let cfg_dir = tmp.path().join("cfg");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(ws.join(".git")).expect("mkdir .git");
+        std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+        std::fs::create_dir_all(&state_dir).expect("mkdir state");
+
+        let resolved = load_config(
+            ConfigPaths {
+                global_config_dir: cfg_dir,
+                state_dir: state_dir.clone(),
+                home_dir: Some(ws.clone()),
+            },
+            &ws,
+            &CliConfigOverrides::default(),
+        )
+        .expect("config");
+        let registry = ProviderRegistry::new();
+        let router = ModelRouter::from_config(&resolved, registry);
+        let state_index = Arc::new(Mutex::new(StateIndex::open(&state_dir).expect("state db")));
+
+        let deps = AcpServerDeps {
+            config: resolved,
+            router,
+            driver: Arc::new(MockAcpDriver),
+            state_index,
+            mcp_gateway: None,
+            plugin_executor: None,
+            extra_plugin_tools: Vec::new(),
+        };
+
+        let (cli, srv) = tokio::io::duplex(32 * 1024);
+        let (srv_r, srv_w) = tokio::io::split(srv);
+        tokio::spawn(async move {
+            let _ = serve_acp_stream(srv_r, srv_w, deps).await;
+        });
+
+        let (cli_r, mut cli_w) = tokio::io::split(cli);
+        let mut lines = BufReader::new(cli_r).lines();
+
+        cli_w
+            .write_all(b"{\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
+            .await
+            .expect("init");
+        let _ = read_acp_reply(&mut lines, 1).await;
+
+        cli_w
+            .write_all(b"{\"id\":2,\"method\":\"session/new\",\"params\":{}}\n")
+            .await
+            .expect("new");
+        let new_v = read_acp_reply(&mut lines, 2).await;
+        let sid = new_v["result"]["sessionId"]
+            .as_str()
+            .expect("sid")
+            .to_string();
+
+        let send_mode = |id: i64, params: Value| json!({ "id": id, "method": "session/set_mode", "params": params });
+        let frames = [
+            (
+                3,
+                send_mode(3, json!({ "sessionId": sid, "modeId": "banana" })),
+            ),
+            (4, send_mode(4, json!({ "sessionId": sid }))),
+            (
+                5,
+                send_mode(5, json!({ "sessionId": "nope", "modeId": "plan" })),
+            ),
+            (
+                6,
+                send_mode(6, json!({ "sessionId": sid, "modeId": "plan" })),
+            ),
+            (
+                7,
+                send_mode(7, json!({ "sessionId": sid, "modeId": "readonly" })),
+            ),
+        ];
+        for (_, frame) in &frames {
+            cli_w
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .expect("write mode frame");
+        }
+
+        let unknown_mode = read_acp_reply(&mut lines, 3).await;
+        assert_eq!(unknown_mode["error"]["code"], json!(-32602));
+        assert!(
+            unknown_mode["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("banana")
+        );
+
+        let missing = read_acp_reply(&mut lines, 4).await;
+        assert_eq!(missing["error"]["code"], json!(-32602));
+
+        let unknown_session = read_acp_reply(&mut lines, 5).await;
+        assert_eq!(unknown_session["error"]["code"], json!(-32602));
+        assert!(
+            unknown_session["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("nope")
+        );
+
+        let plan = read_acp_reply(&mut lines, 6).await;
+        assert_eq!(plan["result"], json!({}));
+        let readonly = read_acp_reply(&mut lines, 7).await;
+        assert_eq!(readonly["result"], json!({}));
     }
 }

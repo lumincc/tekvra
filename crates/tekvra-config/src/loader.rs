@@ -175,6 +175,7 @@ pub fn load_config(
     } else {
         toml::Value::try_from(TekvraToml::default()).expect("default TekvraToml serializes")
     };
+    normalize_lsp_alias(&mut global_val, Some(&global_tekvra_path), &mut notices);
 
     let global_experimental: FeatureFlags = global_val
         .get("experimental")
@@ -301,6 +302,7 @@ pub fn load_config(
         }
 
         if project_trusted {
+            normalize_lsp_alias(&mut proj_val, Some(&project_tekvra_path), &mut notices);
             merge_toml_tables(&mut global_val, proj_val);
         } else {
             notices.push(ConfigNotice {
@@ -356,9 +358,7 @@ pub fn load_config(
     }
 
     // 3. Apply `-c key=value` dotted CLI overrides onto the merged TOML value before deserializing
-    for (dotted_key, raw_val) in &overrides.dotted_overrides {
-        apply_dotted_override(&mut global_val, dotted_key, raw_val)?;
-    }
+    apply_cli_overrides(&mut global_val, &overrides.dotted_overrides)?;
 
     let mut settings: TekvraToml =
         global_val
@@ -381,9 +381,7 @@ pub fn load_config(
         if !overrides.dotted_overrides.is_empty() {
             let mut val = toml::Value::try_from(&settings)
                 .expect("TekvraToml serializes back to toml::Value");
-            for (dotted_key, raw_val) in &overrides.dotted_overrides {
-                apply_dotted_override(&mut val, dotted_key, raw_val)?;
-            }
+            apply_cli_overrides(&mut val, &overrides.dotted_overrides)?;
             settings =
                 val.try_into()
                     .map_err(|err: toml::de::Error| ConfigError::InvalidOverride {
@@ -396,8 +394,19 @@ pub fn load_config(
     settings.experimental = global_experimental;
     settings.telemetry = global_telemetry;
     for feat in &overrides.enabled_features {
-        if feat == "lua_plugins" {
-            settings.experimental.lua_plugins = true;
+        match feat.as_str() {
+            "lua_plugins" => settings.experimental.lua_plugins = true,
+            "mcp_sampling" => settings.experimental.mcp_sampling = true,
+            other => {
+                return Err(ConfigError::UnknownFeature {
+                    feature: other.to_string(),
+                    known: KNOWN_EXPERIMENTAL_FEATURES
+                        .iter()
+                        .map(|name| format!("`{name}`"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                });
+            }
         }
     }
     if overrides.no_plugins {
@@ -591,6 +600,72 @@ fn read_and_migrate_global_toml(
         path: path.to_path_buf(),
         message: err.to_string(),
     })
+}
+
+/// Experimental flags accepted by `--enable`, in `[experimental]` schema order.
+const KNOWN_EXPERIMENTAL_FEATURES: [&str; 2] = ["lua_plugins", "mcp_sampling"];
+
+/// Rewrites a top-level `[lsp]` table into the canonical `[lsp_servers]` table.
+///
+/// Per-`id` entries keep whichever definition the document already has under
+/// `[lsp_servers.<id>]` and emit an `lsp_alias_conflict` notice otherwise.
+fn normalize_lsp_alias(
+    doc: &mut toml::Value,
+    path: Option<&Path>,
+    notices: &mut Vec<ConfigNotice>,
+) {
+    let Some(doc_tbl) = doc.as_table_mut() else {
+        return;
+    };
+    let Some(toml::Value::Table(alias_tbl)) = doc_tbl.get("lsp").cloned() else {
+        return;
+    };
+    doc_tbl.remove("lsp");
+    let Some(canonical) = doc_tbl.get_mut("lsp_servers") else {
+        doc_tbl.insert("lsp_servers".to_string(), toml::Value::Table(alias_tbl));
+        return;
+    };
+    let Some(canonical_tbl) = canonical.as_table_mut() else {
+        // Malformed canonical value: put the alias back so deserialization reports the type error.
+        doc_tbl.insert("lsp".to_string(), toml::Value::Table(alias_tbl));
+        return;
+    };
+    for (id, server) in alias_tbl {
+        if canonical_tbl.contains_key(&id) {
+            let file = path.map_or_else(
+                || "the command line".to_string(),
+                |p| format!("`{}`", p.display()),
+            );
+            notices.push(ConfigNotice {
+                code: "lsp_alias_conflict".to_string(),
+                message: format!(
+                    "Language server `{id}` is defined under both `[lsp.{id}]` and `[lsp_servers.{id}]` in {file}; keeping the canonical `[lsp_servers.{id}]` definition."
+                ),
+                path: path.map(Path::to_path_buf),
+            });
+        } else {
+            canonical_tbl.insert(id, server);
+        }
+    }
+}
+
+/// Applies `-c key=value` overrides, mapping `lsp.<id>.…` onto `lsp_servers.<id>.…`.
+///
+/// Alias entries apply first so that a canonical `lsp_servers` override wins when both
+/// spellings target the same id.
+fn apply_cli_overrides(
+    root: &mut toml::Value,
+    overrides: &[(String, String)],
+) -> Result<(), ConfigError> {
+    let is_alias = |key: &str| key.split('.').next() == Some("lsp");
+    for (dotted_key, raw_val) in overrides.iter().filter(|(key, _)| is_alias(key)) {
+        let canonical = dotted_key.replacen("lsp", "lsp_servers", 1);
+        apply_dotted_override(root, &canonical, raw_val)?;
+    }
+    for (dotted_key, raw_val) in overrides.iter().filter(|(key, _)| !is_alias(key)) {
+        apply_dotted_override(root, dotted_key, raw_val)?;
+    }
+    Ok(())
 }
 
 fn merge_toml_tables(base: &mut toml::Value, overlay: toml::Value) {

@@ -224,8 +224,11 @@ enum AuthAction {
     /// Store an API key or complete interactive PKCE / device-code OAuth login.
     Login {
         /// Provider slug (default: `openai`).
-        #[arg(long, default_value = "openai")]
-        provider: String,
+        #[arg(value_name = "PROVIDER")]
+        provider_pos: Option<String>,
+        /// Provider slug (default: `openai`).
+        #[arg(long)]
+        provider: Option<String>,
         /// Account alias (default: `default`).
         #[arg(long, default_value = "default")]
         account_name: String,
@@ -1508,10 +1511,27 @@ async fn build_account_pool(
     Ok(pool)
 }
 
+/// Resolves the `auth login` provider, rejecting a positional value that disagrees with the flag.
+fn resolve_login_provider(provider_pos: Option<String>, provider: Option<String>) -> String {
+    match (provider_pos, provider) {
+        (Some(pos), Some(flag)) if pos != flag => clap::Error::raw(
+            clap::error::ErrorKind::ArgumentConflict,
+            format!(
+                "the provider `{pos}` conflicts with `--provider {flag}`; pass the provider once"
+            ),
+        )
+        .exit(),
+        (Some(pos), _) => pos,
+        (None, Some(flag)) => flag,
+        (None, None) => "openai".to_string(),
+    }
+}
+
 async fn handle_auth_command(resolved: &ResolvedConfig, args: AuthArgs) -> Result<()> {
     let mut store = CredentialStore::load(&resolved.paths.state_dir)?;
     match args.action {
         AuthAction::Login {
+            provider_pos,
             provider,
             account_name,
             api_key,
@@ -1519,6 +1539,7 @@ async fn handle_auth_command(resolved: &ResolvedConfig, args: AuthArgs) -> Resul
             no_browser,
             max_polls,
         } => {
+            let provider = resolve_login_provider(provider_pos, provider);
             if let Some(key) = api_key {
                 store.upsert(StoredOAuthAccount {
                     provider: provider.clone(),

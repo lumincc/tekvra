@@ -530,3 +530,295 @@ fn mcp_oauth_client_table_parses_and_absent_table_defaults_to_none() {
     assert_eq!(oauth.client_id.as_deref(), Some("abc"));
     assert_eq!(oauth.client_secret_env_var.as_deref(), Some("DOCS_SECRET"));
 }
+
+#[test]
+fn lsp_alias_global_table_parses_and_project_entries_merge() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = make_test_paths(&tmp);
+    let repo = tmp.path().join("trusted-repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+    fs::create_dir_all(repo.join(".tekvra")).expect("create .tekvra");
+
+    let global_toml = paths.global_config_dir.join("tekvra.toml");
+    fs::write(
+        &global_toml,
+        r#"
+version = 2
+
+[lsp.rust-analyzer]
+command = "rust-analyzer"
+args = ["--global"]
+languages = ["rs"]
+"#,
+    )
+    .expect("write global tekvra.toml");
+
+    let resolved =
+        load_config(paths.clone(), &repo, &CliConfigOverrides::default()).expect("load global");
+    assert_eq!(resolved.settings.lsp_servers.len(), 1);
+    let ra = resolved
+        .settings
+        .lsp_servers
+        .get("rust-analyzer")
+        .expect("rust-analyzer from [lsp]");
+    assert_eq!(ra.command.as_deref(), Some("rust-analyzer"));
+    assert_eq!(ra.languages, vec!["rs".to_string()]);
+    assert!(
+        resolved
+            .notices
+            .iter()
+            .all(|n| n.code != "lsp_alias_conflict"),
+        "no conflict notice for a single spelling: {:?}",
+        resolved.notices
+    );
+
+    let mut store = TrustStore::load(&paths.state_dir).expect("load TrustStore");
+    store.grant_trust(&repo).expect("grant_trust");
+    fs::write(
+        repo.join(".tekvra/tekvra.toml"),
+        r#"
+version = 2
+
+[lsp_servers.rust-analyzer]
+args = ["--project"]
+
+[lsp.pyright]
+command = "pyright"
+languages = ["py"]
+"#,
+    )
+    .expect("write project tekvra.toml");
+
+    let resolved =
+        load_config(paths, &repo, &CliConfigOverrides::default()).expect("load trusted project");
+    assert_eq!(resolved.settings.lsp_servers.len(), 2);
+    let ra = resolved
+        .settings
+        .lsp_servers
+        .get("rust-analyzer")
+        .expect("rust-analyzer merged");
+    assert_eq!(ra.args, vec!["--project".to_string()], "project args win");
+    assert_eq!(ra.languages, vec!["rs".to_string()]);
+    let pyright = resolved
+        .settings
+        .lsp_servers
+        .get("pyright")
+        .expect("pyright from project [lsp]");
+    assert_eq!(pyright.command.as_deref(), Some("pyright"));
+}
+
+#[test]
+fn lsp_alias_conflict_keeps_canonical_and_untrusted_project_is_withheld() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = make_test_paths(&tmp);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    let global_toml = paths.global_config_dir.join("tekvra.toml");
+    fs::write(
+        &global_toml,
+        r#"
+version = 2
+
+[lsp.x]
+command = "from-alias"
+
+[lsp_servers.x]
+command = "from-canonical"
+"#,
+    )
+    .expect("write conflicting global tekvra.toml");
+
+    let resolved =
+        load_config(paths.clone(), &repo, &CliConfigOverrides::default()).expect("load conflict");
+    assert_eq!(
+        resolved
+            .settings
+            .lsp_servers
+            .get("x")
+            .and_then(|s| s.command.as_deref()),
+        Some("from-canonical"),
+        "the canonical spelling wins"
+    );
+    let conflict = resolved
+        .notices
+        .iter()
+        .find(|n| n.code == "lsp_alias_conflict")
+        .expect("lsp_alias_conflict notice");
+    assert_eq!(conflict.path.as_deref(), Some(global_toml.as_path()));
+    assert!(conflict.message.contains("`x`"), "{}", conflict.message);
+
+    fs::create_dir_all(repo.join(".tekvra")).expect("create .tekvra");
+    fs::write(
+        repo.join(".tekvra/tekvra.toml"),
+        "version = 2\n\n[lsp.y]\ncommand = \"withheld\"\n",
+    )
+    .expect("write untrusted project tekvra.toml");
+
+    let resolved =
+        load_config(paths, &repo, &CliConfigOverrides::default()).expect("load untrusted");
+    assert!(!resolved.project_trusted);
+    assert!(
+        !resolved.settings.lsp_servers.contains_key("y"),
+        "untrusted project language servers stay withheld"
+    );
+    assert!(
+        resolved
+            .notices
+            .iter()
+            .any(|n| n.code == "untrusted_project_config")
+    );
+}
+
+#[test]
+fn lsp_alias_dotted_overrides_are_equivalent_to_canonical() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = make_test_paths(&tmp);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    fs::write(
+        paths.global_config_dir.join("tekvra.toml"),
+        "version = 2\n\n[lsp.rust-analyzer]\ncommand = \"rust-analyzer\"\n",
+    )
+    .expect("write global tekvra.toml");
+
+    let with_alias = CliConfigOverrides {
+        dotted_overrides: vec![(
+            "lsp.rust-analyzer.command".to_string(),
+            "\"ra\"".to_string(),
+        )],
+        ..CliConfigOverrides::default()
+    };
+    let resolved = load_config(paths.clone(), &repo, &with_alias).expect("alias override");
+    assert_eq!(
+        resolved
+            .settings
+            .lsp_servers
+            .get("rust-analyzer")
+            .and_then(|s| s.command.as_deref()),
+        Some("ra")
+    );
+
+    let with_canonical = CliConfigOverrides {
+        dotted_overrides: vec![(
+            "lsp_servers.rust-analyzer.command".to_string(),
+            "\"ra\"".to_string(),
+        )],
+        ..CliConfigOverrides::default()
+    };
+    let resolved = load_config(paths, &repo, &with_canonical).expect("canonical override");
+    assert_eq!(
+        resolved
+            .settings
+            .lsp_servers
+            .get("rust-analyzer")
+            .and_then(|s| s.command.as_deref()),
+        Some("ra")
+    );
+}
+
+#[test]
+fn enable_honors_every_experimental_flag_and_rejects_unknown_names() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = make_test_paths(&tmp);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    let global_toml = paths.global_config_dir.join("tekvra.toml");
+    fs::write(
+        &global_toml,
+        "version = 2\n\n[experimental]\nlua_plugins = false\nmcp_sampling = false\n",
+    )
+    .expect("write global tekvra.toml");
+    let before = fs::read(&global_toml).expect("read global");
+
+    let overrides = CliConfigOverrides {
+        enabled_features: vec!["lua_plugins".to_string(), "mcp_sampling".to_string()],
+        ..CliConfigOverrides::default()
+    };
+    let resolved = load_config(paths.clone(), &repo, &overrides).expect("enable both flags");
+    assert!(resolved.settings.experimental.lua_plugins);
+    assert!(resolved.settings.experimental.mcp_sampling);
+    assert!(resolved.lua_plugins_active());
+    assert_eq!(
+        fs::read(&global_toml).expect("read global after"),
+        before,
+        "process-scoped --enable must not rewrite the file"
+    );
+    assert!(
+        resolved.notices.is_empty(),
+        "enabling known flags emits no notice: {:?}",
+        resolved.notices
+    );
+
+    // A flag set in the file stays on without `--enable`.
+    fs::write(
+        &global_toml,
+        "version = 2\n\n[experimental]\nmcp_sampling = true\n",
+    )
+    .expect("write enabled global tekvra.toml");
+    let resolved =
+        load_config(paths.clone(), &repo, &CliConfigOverrides::default()).expect("file flag");
+    assert!(resolved.settings.experimental.mcp_sampling);
+
+    let unknown = CliConfigOverrides {
+        enabled_features: vec!["turbo".to_string()],
+        ..CliConfigOverrides::default()
+    };
+    let err = load_config(paths, &repo, &unknown).expect_err("unknown feature fails");
+    assert!(matches!(
+        &err,
+        tekvra_config::ConfigError::UnknownFeature { feature, known }
+            if feature == "turbo"
+                && known.contains("lua_plugins")
+                && known.contains("mcp_sampling")
+    ));
+    assert_eq!(
+        err.to_string(),
+        "unknown experimental feature `turbo` (known: `lua_plugins`, `mcp_sampling`)"
+    );
+}
+
+#[test]
+fn oauth_profile_key_is_tolerated_on_read() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = make_test_paths(&tmp);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("create .git");
+
+    fs::write(
+        paths.global_config_dir.join("providers.toml"),
+        r#"
+version = 2
+
+[providers.anthropic]
+api_key_env = "ANTHROPIC_API_KEY"
+
+[[providers.anthropic.accounts]]
+name = "primary"
+api_key_env = "ANTHROPIC_PRIMARY_KEY"
+oauth_profile = "work"
+"#,
+    )
+    .expect("write legacy providers.toml");
+
+    let resolved = load_config(paths, &repo, &CliConfigOverrides::default())
+        .expect("legacy providers file loads");
+    let anthropic = resolved
+        .providers
+        .providers
+        .get("anthropic")
+        .expect("anthropic provider");
+    assert_eq!(anthropic.accounts.len(), 1);
+    assert_eq!(anthropic.accounts[0].name, "primary");
+    assert_eq!(
+        anthropic.accounts[0].api_key_env.as_deref(),
+        Some("ANTHROPIC_PRIMARY_KEY")
+    );
+    assert!(
+        resolved.notices.is_empty(),
+        "unknown legacy key emits no notice: {:?}",
+        resolved.notices
+    );
+}

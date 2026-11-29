@@ -35,9 +35,10 @@ use crate::TuiError;
 use crate::cards::{ToolCardState, render_tool_card};
 use crate::markdown::render_markdown_lines;
 use crate::modals::{
-    ApprovalModalState, CompletionKind, CompletionPopupState, ModelPickerState, QuestionModalState,
-    RevertOverlayState, SearchOverlayState, SessionsOverlayState, TasksOverlayState,
-    TrustUiCommand, build_completion_popup, is_excluded_mention_path,
+    ApprovalModalState, BUILTIN_SLASH_COMMANDS, CompletionKind, CompletionPopupState,
+    ModelPickerState, QuestionModalState, RevertOverlayState, SearchOverlayState,
+    SessionsOverlayState, TasksOverlayState, TrustUiCommand, build_completion_popup,
+    is_excluded_mention_path,
 };
 
 /// Single entry in the TUI transcript view (main session or subagent).
@@ -284,7 +285,8 @@ pub struct TuiApp {
     pub main_transcript: Vec<TranscriptEntry>,
     /// Cached subagent transcripts (`task_id -> entries`).
     pub subagent_transcripts: BTreeMap<String, Vec<TranscriptEntry>>,
-    /// Index of the focused `ToolCard` in the active transcript (for `r` Raw/Filtered toggle and `c` collapse).
+    /// Index of the focused `ToolCard` in the active transcript (for the `r`/`Ctrl-O`
+    /// Raw/Filtered toggle and `z` collapse).
     pub selected_tool_card: Option<usize>,
     /// Vertical scroll offset in lines.
     pub scroll_offset: u16,
@@ -842,6 +844,14 @@ impl TuiApp {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('x') {
             return TuiCommand::OpenTasksOverlay;
         }
+        // `Ctrl-O` aliases the `r` Raw/Filtered toggle, independent of the composer draft, and
+        // never fires under an overlay.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('o') {
+            if matches!(self.overlay, ActiveOverlay::None) {
+                self.toggle_selected_card_raw();
+            }
+            return TuiCommand::Noop;
+        }
 
         match &mut self.overlay {
             ActiveOverlay::Approval(modal) => match key.code {
@@ -1073,16 +1083,24 @@ impl TuiApp {
         }
     }
 
+    /// Toggles the focused tool card between Raw and Filtered output without re-running the
+    /// tool. Returns `false` when no card is focused.
+    fn toggle_selected_card_raw(&mut self) -> bool {
+        if let Some(idx) = self.selected_tool_card
+            && let Some(TranscriptEntry::ToolCard(card)) = self.active_transcript_mut().get_mut(idx)
+        {
+            card.toggle_raw_output();
+            return true;
+        }
+        false
+    }
+
     fn handle_normal_key(&mut self, key: KeyEvent) -> TuiCommand {
         // Quick card toggles when input buffer is empty!
         if self.input_buffer.is_empty() {
             match key.code {
                 KeyCode::Char('r') => {
-                    if let Some(idx) = self.selected_tool_card
-                        && let Some(TranscriptEntry::ToolCard(card)) =
-                            self.active_transcript_mut().get_mut(idx)
-                    {
-                        card.toggle_raw_output();
+                    if self.toggle_selected_card_raw() {
                         return TuiCommand::Noop;
                     }
                 }
@@ -1301,6 +1319,13 @@ impl TuiApp {
                 };
             }
         }
+        if trimmed == "/fork" {
+            self.main_transcript.push(TranscriptEntry::SystemBanner {
+                tag: "error".to_string(),
+                text: "Usage: `/fork <session_id>`".to_string(),
+            });
+            return TuiCommand::Noop;
+        }
         if let Some(rest) = trimmed.strip_prefix("/fork ") {
             let sid = rest.trim();
             if !sid.is_empty() {
@@ -1411,7 +1436,7 @@ impl TuiApp {
             let Some(new_mode) = parsed else {
                 self.main_transcript.push(TranscriptEntry::SystemBanner {
                     tag: "error".to_string(),
-                    text: "Usage: `/mode <plan|build|auto|yolo>`".to_string(),
+                    text: "Usage: `/mode <plan|readonly|build|auto|yolo>`".to_string(),
                 });
                 return TuiCommand::Noop;
             };
@@ -1544,9 +1569,19 @@ impl TuiApp {
         KeyChord::new(ctrl, alt, key)
     }
 
-    /// `/help` banner: the built-in command reference plus active plugin keys, if any.
+    /// `/help` banner: the built-in roster plus active plugin keys, if any.
     fn help_text(&self) -> String {
-        let mut text = "Commands: /help, /model <provider/model>, /mode <plan|build|auto|yolo>, /sessions (/resume [id]), /fork <id>, /goal <cond|clear>, /review [uncommitted|base <branch>|commit <sha>], /mcp, /tasks (Ctrl-X), /search <query>, /revert <turn_id>, /reload, /quit | Keys: @file & / completion (Tab/Up/Down), Left/Right/Home/End/Delete, Ctrl-J newline, Shift-Tab cycle mode, r Raw/Filtered".to_string();
+        let mut text = String::from("Commands:");
+        for &(name, args, description) in BUILTIN_SLASH_COMMANDS {
+            if args.is_empty() {
+                text.push_str(&format!(" /{name} — {description};"));
+            } else {
+                text.push_str(&format!(" /{name} {args} — {description};"));
+            }
+        }
+        text.push_str(
+            " Keys: @file & / completion (Tab/Up/Down), Left/Right/Home/End/Delete, Ctrl-J newline, Shift-Tab cycle mode, r/Ctrl-O Raw/Filtered",
+        );
         if !self.keymaps.is_empty() {
             let keys: Vec<String> = self
                 .keymaps
@@ -1711,7 +1746,8 @@ impl TuiApp {
             if let Some(tid) = &self.viewing_subagent {
                 format!(" Subagent Transcript ({tid}) — Ctrl-X to switch ")
             } else {
-                " Conversation — Shift-Tab: Mode | Ctrl-X: /tasks | r: Raw/Filtered ".to_string()
+                " Conversation — Shift-Tab: Mode | Ctrl-X: /tasks | r/Ctrl-O: Raw/Filtered "
+                    .to_string()
             },
         );
         let para = Paragraph::new(all_lines)

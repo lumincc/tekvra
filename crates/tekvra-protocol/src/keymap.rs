@@ -43,7 +43,7 @@ impl KeySpec {
 }
 
 /// Chords the TUI owns; plugins cannot bind them.
-const RESERVED_CHORDS: [(KeyChord, &str); 3] = [
+const RESERVED_CHORDS: [(KeyChord, &str); 4] = [
     (
         KeyChord {
             ctrl: true,
@@ -67,6 +67,14 @@ const RESERVED_CHORDS: [(KeyChord, &str); 3] = [
             key: KeySpec::Char('j'),
         },
         "newline insert",
+    ),
+    (
+        KeyChord {
+            ctrl: true,
+            alt: false,
+            key: KeySpec::Char('o'),
+        },
+        "Raw/Filtered tool-output toggle (Ctrl-O)",
     ),
 ];
 
@@ -362,6 +370,7 @@ mod tests {
             ("<C-c>", "interrupt / quit"),
             ("<C-x>", "tasks overlay"),
             ("<C-j>", "newline insert"),
+            ("<C-o>", "Raw/Filtered tool-output toggle (Ctrl-O)"),
         ] {
             let err = parse_key_chord(text).expect_err(text);
             assert!(

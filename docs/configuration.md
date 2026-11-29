@@ -35,7 +35,7 @@ Inside the TUI, `/trust <status|allow|revoke>` dispatches the same operations ag
 
 ## Global-Only Experimental Flags
 
-`[experimental]` flags—including `experimental.lua_plugins = true`—are honored **only** from global `~/.config/tekvra/tekvra.toml` (or CLI `--enable`), never from a project `.tekvra/tekvra.toml`.
+`[experimental]` flags—including `experimental.lua_plugins = true`—are honored **only** from global `~/.config/tekvra/tekvra.toml` (or CLI `--enable`), never from a project `.tekvra/tekvra.toml`. `--enable <flag>` turns on any `[experimental]` key for that process (`lua_plugins`, `mcp_sampling`); an unknown name fails startup with ``unknown experimental feature `<name>` (known: `lua_plugins`, `mcp_sampling`)``.
 
 ## Instruction and Skill Discovery
 
@@ -84,7 +84,7 @@ the idle budget instead of tripping the built-in one; the effective timeout is s
 `tool_timeout_sec`/`reqwest`'s overall call budget. `0` is rejected at load time with an
 `invalid_mcp_http_timeout` notice and the built-in default applies.
 
-### Language Servers (`[lsp.<id>]`)
+### Language Servers (`[lsp.<id>]` / `[lsp_servers.<id>]`)
 
 Trusted `tekvra.toml` files configure the language servers behind `lsp_diagnostics`, `lsp_request`, and `lsp_apply`:
 
@@ -94,6 +94,7 @@ command = "rust-analyzer"
 languages = ["rs"]
 ```
 
+- Both spellings are accepted in global and trusted project files and through `-c` (`lsp.<id>.…` equals `lsp_servers.<id>.…`); `lsp_servers` is canonical, and a document that sets the same id under both resolves from `lsp_servers` with an `lsp_alias_conflict` notice.
 - Project `.tekvra/tekvra.toml` `[lsp]` tables inherit the existing trust gate (withheld from untrusted projects together with the rest of the project config).
 - Servers run as read-only guests over stdio (`initialize` → `didOpen`/`didChange` → `publishDiagnostics` and single feature requests such as hover, definition, references, completions, code actions), are reused across calls in a session, and are shut down on drop. Diagnostics settle inside a 500 ms quiet window bounded by 5 s; each feature request is bounded by 10 s. Servers only compute edits: `lsp_apply` writes what they return for `format`, `rename`, and `codeAction` through the normal workspace write path (write permission, locks, snapshots, diff), and commands attached to code actions never run.
 

@@ -16,8 +16,8 @@ use tekvra_protocol::{
     KeymapSpec, PermissionMode, ScopeLadderOption, SessionCommand, SessionEvent, ToolOutput,
 };
 use tekvra_tui::{
-    ActiveOverlay, CodeHighlighter, SearchOverlayState, TranscriptEntry, TuiApp, TuiCommand,
-    TuiRuntimeHooks,
+    ActiveOverlay, BUILTIN_SLASH_COMMANDS, CodeHighlighter, SearchOverlayState, TranscriptEntry,
+    TuiApp, TuiCommand, TuiRuntimeHooks, build_completion_popup,
 };
 
 fn render_screen_text(app: &TuiApp, width: u16, height: u16) -> String {
@@ -1130,4 +1130,184 @@ fn mcp_login_and_logout_dispatch_and_notices_render_as_banners() {
     let screen = render_screen_text(&app, 120, 30);
     assert!(screen.contains("https://as.example/authorize"), "{screen}");
     assert!(screen.contains("connected with 2 tool(s)"), "{screen}");
+}
+
+fn focused_card_show_raw(app: &TuiApp) -> bool {
+    app.main_transcript
+        .iter()
+        .find_map(|entry| match entry {
+            TranscriptEntry::ToolCard(card) => Some(card.show_raw_output),
+            _ => None,
+        })
+        .expect("tool card present")
+}
+
+#[test]
+fn ctrl_o_aliases_r_toggle_with_a_draft_and_is_ignored_under_overlays() {
+    let mut app = TuiApp::new(
+        "thr_ui_ctrlo_01",
+        "openai/gpt-5.4-codex",
+        PermissionMode::Build,
+    );
+    app.apply_session_event(SessionEvent::ItemCompleted {
+        thread_id: "thr_ui_ctrlo_01".to_string(),
+        turn_id: "turn_1".to_string(),
+        item_id: "call_pty_ctrl_o".to_string(),
+        text: "filtered".to_string(),
+        tool_output: Some(ToolOutput::Terminal {
+            command: "cargo test".to_string(),
+            session_id: None,
+            exit_code: Some(1),
+            filtered_output: "FILTERED_VIEW".to_string(),
+            raw_output: "RAW_VIEW".to_string(),
+            output_id: Some("out_ctrl_o".to_string()),
+            was_filtered: true,
+        }),
+    });
+    app.selected_tool_card = Some(0);
+    type_text(&mut app, "hello");
+
+    assert_eq!(app.handle_key(ctrl('o')), TuiCommand::Noop);
+    assert!(focused_card_show_raw(&app));
+    assert_eq!(app.input_buffer, "hello");
+    assert_eq!(app.cursor_byte_pos, "hello".len());
+
+    assert_eq!(app.handle_key(ctrl('o')), TuiCommand::Noop);
+    assert!(!focused_card_show_raw(&app));
+    assert_eq!(app.input_buffer, "hello");
+
+    // An active overlay keeps precedence and the card is untouched.
+    app.open_tasks_overlay(Vec::new());
+    assert!(matches!(app.overlay, ActiveOverlay::Tasks(_)));
+    assert_eq!(app.handle_key(ctrl('o')), TuiCommand::Noop);
+    assert!(!focused_card_show_raw(&app));
+    assert!(matches!(app.overlay, ActiveOverlay::Tasks(_)));
+    assert_eq!(app.input_buffer, "hello");
+}
+
+#[test]
+fn help_roster_drives_help_banner_completion_and_dispatch() {
+    // Every roster entry is offered by `/` completion.
+    for &(name, _args, _desc) in BUILTIN_SLASH_COMMANDS {
+        let query = format!("/{name}");
+        let popup = build_completion_popup(&query, query.len(), &[], &[], &[], 64)
+            .unwrap_or_else(|| panic!("{query} must complete"));
+        assert!(
+            popup
+                .candidates
+                .iter()
+                .any(|candidate| candidate.label == query),
+            "{query} missing from {}",
+            popup
+                .candidates
+                .iter()
+                .map(|c| c.label.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+
+    // `/mem` offers `memory` with its description.
+    let popup = build_completion_popup("/mem", 4, &[], &[], &[], 10).expect("memory completion");
+    let memory = popup
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == "/memory")
+        .expect("memory candidate");
+    assert!(
+        memory.description.contains("memory path and content"),
+        "{}",
+        memory.description
+    );
+
+    for &(name, args, _desc) in BUILTIN_SLASH_COMMANDS {
+        // `/help` renders every entry from the roster, arguments included.
+        let mut app = TuiApp::new(
+            "thr_ui_roster_help",
+            "openai/gpt-5.4-codex",
+            PermissionMode::Build,
+        );
+        assert_eq!(
+            submit_text(&mut app, "/help", KeyModifiers::NONE),
+            TuiCommand::Noop
+        );
+        let help = last_banner(&app).expect("help banner");
+        let usage = if args.is_empty() {
+            format!("/{name}")
+        } else {
+            format!("/{name} {args}")
+        };
+        assert!(help.contains(&usage), "`{usage}` missing from: {help}");
+
+        // Every entry is dispatched by the built-in dispatcher, never routed to a plugin or
+        // the model as a plain prompt.
+        let mut app = TuiApp::new(
+            "thr_ui_roster_dispatch",
+            "openai/gpt-5.4-codex",
+            PermissionMode::Build,
+        );
+        let command = submit_text(&mut app, &format!("/{name}"), KeyModifiers::NONE);
+        match command {
+            TuiCommand::InvokePluginCommand { name, .. } => {
+                panic!("/{name} fell through to plugin command `{name}`")
+            }
+            TuiCommand::Session(SessionCommand::SubmitInput { prompt, .. }) => {
+                panic!("/{name} was sent to the model as `{prompt}`")
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn mode_usage_help_and_completion_list_readonly() {
+    let mut app = TuiApp::new(
+        "thr_ui_mode_ro",
+        "openai/gpt-5.4-codex",
+        PermissionMode::Build,
+    );
+    assert_eq!(
+        submit_text(&mut app, "/mode bogus", KeyModifiers::NONE),
+        TuiCommand::Noop
+    );
+    let usage = last_banner(&app).expect("usage banner");
+    assert!(usage.contains("<plan|readonly|build|auto|yolo>"), "{usage}");
+
+    assert_eq!(
+        submit_text(&mut app, "/help", KeyModifiers::NONE),
+        TuiCommand::Noop
+    );
+    let help = last_banner(&app).expect("help banner");
+    assert!(help.contains("<plan|readonly|build|auto|yolo>"), "{help}");
+
+    let popup = build_completion_popup("/mo", 3, &[], &[], &[], 10).expect("mode completion");
+    let mode = popup
+        .candidates
+        .iter()
+        .find(|candidate| candidate.label == "/mode")
+        .expect("mode candidate");
+    assert!(
+        mode.description.contains("readonly"),
+        "{}",
+        mode.description
+    );
+
+    assert_eq!(
+        submit_text(&mut app, "/mode readonly", KeyModifiers::NONE),
+        TuiCommand::Session(SessionCommand::SetMode {
+            mode: PermissionMode::ReadOnly,
+        })
+    );
+    assert_eq!(app.mode, PermissionMode::ReadOnly);
+}
+
+#[test]
+fn keymap_reserved_ctrl_o_is_rejected_and_names_the_builtin_toggle() {
+    let err = KeymapSpec::parse("n", "<C-o>", "/review")
+        .expect_err("Ctrl-O must stay reserved for the built-in toggle");
+    assert!(err.contains("reserved for"), "{err}");
+    assert!(err.contains("Ctrl-O"), "{err}");
+    assert!(err.contains("Raw/Filtered tool-output toggle"), "{err}");
+    // The `Alt` variant stays available to plugins.
+    assert!(KeymapSpec::parse("n", "<A-o>", "/review").is_ok());
 }

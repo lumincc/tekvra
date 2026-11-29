@@ -10,7 +10,7 @@ no session, plugins, or network:
 ```bash
 tekvra usage                       # grouped by model, whole ledger, human table
 tekvra usage --days 7              # trailing 7-day window
-tekvra usage --by day              # group by UTC day ('localtime' of the recording host)
+tekvra usage --by day              # group by local calendar day
 tekvra usage --by session          # group by session id
 tekvra usage --json                # machine-readable: { by, days, rows: [...] }
 tekvra usage --csv out.csv         # full per-turn export (RFC 4180 quoting)

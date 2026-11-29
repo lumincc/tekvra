@@ -308,9 +308,6 @@ pub struct ProviderAccountConfig {
     /// Inline or stored API key (redacted in `Debug` via wrapper in `tekvra-providers`).
     #[serde(default)]
     pub api_key: Option<String>,
-    /// OAuth token file reference if backed by subscription login.
-    #[serde(default)]
-    pub oauth_profile: Option<String>,
 }
 
 /// Custom or built-in provider configuration entry in `providers.toml`.

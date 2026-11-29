@@ -70,4 +70,12 @@ pub enum ConfigError {
         /// Diagnostic message.
         message: String,
     },
+    /// `--enable <feature>` names a flag that is not defined by `[experimental]`.
+    #[error("unknown experimental feature `{feature}` (known: {known})")]
+    UnknownFeature {
+        /// Feature name requested on the command line.
+        feature: String,
+        /// Comma-separated known feature names.
+        known: String,
+    },
 }
