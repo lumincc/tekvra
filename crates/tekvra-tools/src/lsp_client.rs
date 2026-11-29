@@ -5,6 +5,7 @@
 //!
 //! Servers run as **read-only guests**: no `didSave`, no formatting/write capability requests.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -872,15 +873,49 @@ fn format_location(loc: &Value, workspace_root: &Path) -> String {
 }
 
 /// `file://` URIs become paths (workspace-relative when inside the workspace); anything else is
-/// printed verbatim.
+/// printed verbatim. Windows file URIs (`file:///C:/…`) drop the slash before the drive letter,
+/// and both sides are compared without the `\\?\` verbatim prefix and with native separators, so a
+/// canonicalized workspace root matches what servers echo back.
 fn uri_to_path(uri: &str, workspace_root: &Path) -> String {
     let Some(raw) = uri.strip_prefix("file://") else {
         return uri.to_string();
     };
-    let path = PathBuf::from(percent_decode(raw));
-    match path.strip_prefix(workspace_root) {
+    let decoded = percent_decode(raw);
+    let decoded = decoded
+        .strip_prefix('/')
+        .filter(|rest| is_drive_letter(rest))
+        .map_or(decoded.as_str(), |_| &decoded[1..]);
+    let native = native_separators(strip_verbatim(decoded));
+    let path = Path::new(native.as_ref());
+    let root = workspace_root.to_string_lossy();
+    let native_root = native_separators(strip_verbatim(&root));
+    match path.strip_prefix(native_root.as_ref()) {
         Ok(relative) => relative.display().to_string(),
         Err(_) => path.display().to_string(),
+    }
+}
+
+/// `C:` / `c:` — the drive designator that follows the extra slash in `file:///C:/…`.
+fn is_drive_letter(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Drops the `\\?\` verbatim prefix from a drive path (`\\?\C:\…` → `C:\…`) so canonicalized and
+/// URI-derived paths compare equal; anything else is returned unchanged.
+fn strip_verbatim(path: &str) -> &str {
+    path.strip_prefix(r"\\?\")
+        .filter(|rest| is_drive_letter(rest))
+        .unwrap_or(path)
+}
+
+/// `/` is already the separator on Unix; Windows (including `\\?\` verbatim paths, where only
+/// `\` separates components) needs it converted.
+fn native_separators(path: &str) -> Cow<'_, str> {
+    if std::path::MAIN_SEPARATOR == '/' || !path.contains('/') {
+        Cow::Borrowed(path)
+    } else {
+        Cow::Owned(path.replace('/', "\\"))
     }
 }
 
@@ -1022,4 +1057,36 @@ fn completion_kind_name(kind: u64) -> &'static str {
     .get(kind.saturating_sub(1) as usize)
     .copied()
     .unwrap_or("Unknown")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn native(relative: &str) -> String {
+        Path::new(relative).display().to_string()
+    }
+
+    #[test]
+    fn uri_to_path_strips_workspace_root_and_decodes_percent_escapes() {
+        let root = Path::new("/tekvra-root/repo");
+        assert_eq!(
+            uri_to_path("file:///tekvra-root/repo/src/a%20b.rs", root),
+            native("src/a b.rs")
+        );
+        // Outside the workspace: the whole path, never the bare URI.
+        assert_eq!(
+            uri_to_path("file:///usr/lib/rust/stdlib.rs", root),
+            Path::new("/usr/lib/rust/stdlib.rs").display().to_string()
+        );
+        // Not a `file://` URI: verbatim.
+        assert_eq!(
+            uri_to_path("untitled:Untitled-1", root),
+            "untitled:Untitled-1"
+        );
+        // Only a drive letter after `file:///` loses its leading slash.
+        assert!(is_drive_letter("C:/x"));
+        assert!(!is_drive_letter("home/x"));
+        assert!(!is_drive_letter("C"));
+    }
 }
