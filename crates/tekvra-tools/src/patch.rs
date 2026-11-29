@@ -14,6 +14,7 @@ use tempfile::NamedTempFile;
 
 use crate::ToolsError;
 use crate::fs_tools::WorkspacePathLocks;
+use crate::lsp_client::{FileEdits, apply_lsp_edits};
 
 /// Parsed file-level hunk inside an `apply_patch` payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -484,6 +485,95 @@ pub async fn apply_patch_to_workspace(
                 });
             }
         }
+    }
+
+    Ok(ToolOutput::Diff {
+        files: diff_entries,
+        snapshot_id,
+    })
+}
+
+/// Rewrites existing workspace files from LSP text edits (`lsp_apply`): resolves every target
+/// inside `workspace_root`, takes the per-path locks, stages all rewrites in memory, captures one
+/// pre-mutation snapshot, writes atomically, and returns the unified diffs.
+///
+/// # Errors
+/// Returns [`ToolsError`] before touching disk when a target escapes the workspace, a file is
+/// missing, or an edit does not fit the file's content.
+pub async fn apply_file_edits_to_workspace(
+    workspace_root: &Path,
+    session_id: &str,
+    turn_id: &str,
+    files: &[FileEdits],
+    locks: &WorkspacePathLocks,
+    snapshots: Option<&WorkspaceSnapshotStore>,
+) -> Result<ToolOutput, ToolsError> {
+    let canonical_ws = fs::canonicalize(workspace_root).map_err(|source| ToolsError::Io {
+        path: workspace_root.to_path_buf(),
+        source,
+    })?;
+    let targets = files
+        .iter()
+        .map(|edits| resolve_inside_workspace(&canonical_ws, &edits.path))
+        .collect::<Result<Vec<_>, _>>()?;
+    let lock_keys: BTreeSet<PathBuf> = targets.iter().map(|(abs, _)| abs.clone()).collect();
+    let _guards = locks
+        .acquire_many(&lock_keys.into_iter().collect::<Vec<_>>())
+        .await;
+
+    // Stage every rewrite in memory before the first write.
+    let mut staged = Vec::with_capacity(files.len());
+    for (edits, (abs, rel)) in files.iter().zip(&targets) {
+        if !abs.is_file() {
+            return Err(ToolsError::invalid(format!(
+                "Cannot edit missing file `{}`",
+                rel.display()
+            )));
+        }
+        let original = fs::read_to_string(abs).map_err(|source| ToolsError::Io {
+            path: abs.clone(),
+            source,
+        })?;
+        staged.push((
+            abs,
+            rel,
+            original.clone(),
+            apply_lsp_edits(&original, &edits.edits)?,
+        ));
+    }
+
+    let snapshot_id = match snapshots {
+        Some(store) => Some(
+            store
+                .capture_paths(
+                    session_id,
+                    turn_id,
+                    &canonical_ws,
+                    &targets
+                        .iter()
+                        .map(|(_, rel)| rel.clone())
+                        .collect::<Vec<_>>(),
+                )?
+                .snapshot_id,
+        ),
+        None => None,
+    };
+
+    let mut diff_entries = Vec::with_capacity(staged.len());
+    for (abs, rel, original, updated) in staged {
+        atomic_write_str(abs, &updated)?;
+        let (unified_diff, additions, deletions) =
+            build_unified_diff(rel, None, &original, &updated);
+        diff_entries.push(FileDiffEntry {
+            path: rel.clone(),
+            moved_from: None,
+            change_kind: FileChangeKind::Update,
+            unified_diff,
+            old_text: Some(original),
+            new_text: Some(updated),
+            additions,
+            deletions,
+        });
     }
 
     Ok(ToolOutput::Diff {

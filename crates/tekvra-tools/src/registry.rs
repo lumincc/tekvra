@@ -16,9 +16,13 @@ use crate::fs_tools::{
     FileEditSpec, WorkspacePathLocks, extract_file_outline, file_edit, file_glob, file_grep,
     file_read, file_write, view_image,
 };
-use crate::lsp_client::{LspManager, build_feature_request, format_feature_result};
+use crate::lsp_client::{
+    ApplyPlan, LspManager, build_apply_request, build_feature_request, format_feature_result,
+};
 use crate::memory::MemoryStore;
-use crate::patch::{PatchHunk, apply_patch_to_workspace, parse_patch};
+use crate::patch::{
+    PatchHunk, apply_file_edits_to_workspace, apply_patch_to_workspace, parse_patch,
+};
 use crate::permissions::{PermissionDecision, PermissionEvaluator, ToolAction};
 use crate::pty::{PtyCommandRequest, PtySessionManager};
 use crate::web_and_code::{McpCallAuthorizer, McpGateway, MontyCodeSandbox, SafeWebFetcher};
@@ -272,6 +276,27 @@ pub fn build_tool_definitions_for_model(model: &ModelCapabilities) -> Vec<ToolDe
                     "column": { "type": "integer", "minimum": 1, "description": "1-based column in UTF-16 code units; required when `line` is." },
                     "end_line": { "type": "integer", "minimum": 1, "description": "codeAction only: range end (defaults to `line`)." },
                     "end_column": { "type": "integer", "minimum": 1, "description": "codeAction only: range end column (defaults to `column`)." },
+                    "server": { "type": "string", "description": "Optional [lsp.<id>] key; auto-selected when omitted." }
+                },
+                "required": ["action", "path"]
+            }),
+        ),
+        (
+            "lsp_apply",
+            "Apply edits computed by a configured language server and write them to workspace files: `format` a file, apply a `codeAction` listed by `lsp_request`, or `rename` a symbol across files. Positions are 1-based (column in UTF-16 code units). Returns a diff; commands attached to code actions never run.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["codeAction", "rename", "format"] },
+                    "path": { "type": "string", "description": "Workspace file to edit." },
+                    "line": { "type": "integer", "minimum": 1, "description": "1-based line; required for codeAction and rename." },
+                    "column": { "type": "integer", "minimum": 1, "description": "1-based column in UTF-16 code units; required when `line` is." },
+                    "end_line": { "type": "integer", "minimum": 1, "description": "codeAction only: range end (defaults to `line`)." },
+                    "end_column": { "type": "integer", "minimum": 1, "description": "codeAction only: range end column (defaults to `column`)." },
+                    "index": { "type": "integer", "minimum": 0, "description": "codeAction only: index into the `lsp_request` codeAction list for the same range." },
+                    "new_name": { "type": "string", "description": "rename only: the new symbol name." },
+                    "tab_size": { "type": "integer", "minimum": 1, "description": "format only: override the tab size inferred from the file." },
+                    "insert_spaces": { "type": "boolean", "description": "format only: override the indentation style inferred from the file." },
                     "server": { "type": "string", "description": "Optional [lsp.<id>] key; auto-selected when omitted." }
                 },
                 "required": ["action", "path"]
@@ -790,6 +815,63 @@ impl NativeToolRegistry {
                 Ok(ToolOutput::Text {
                     text: format_feature_result(action, &result, &ctx.workspace_root, path, args),
                 })
+            }
+            "lsp_apply" => {
+                let action = req_str(args, "action")?;
+                let path = req_str(args, "path")?;
+                let server_id = args
+                    .get("server")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let request = build_apply_request(action, args)?;
+                let file = ctx.workspace_root.join(path);
+                let tool_name = "lsp_apply".to_string();
+                // Gate on the primary file before the server is contacted.
+                self.authorize(
+                    ctx,
+                    call_id,
+                    ToolAction::WriteWorkspace {
+                        tool_name: tool_name.clone(),
+                        paths: vec![file.clone()],
+                    },
+                )
+                .await?;
+                let Some(manager) = &ctx.lsp_manager else {
+                    return Err(ToolsError::invalid(
+                        "`lsp_apply` requires configured `[lsp.*]` servers",
+                    ));
+                };
+                let files = match manager.plan_apply(&server_id, &file, &request).await? {
+                    ApplyPlan::NoChanges(reason) => {
+                        return Ok(ToolOutput::Text {
+                            text: format!("no changes: {reason}"),
+                        });
+                    }
+                    ApplyPlan::Files(files) => files,
+                };
+                // Cross-file plans (renames, code actions) authorize every touched path.
+                let paths: Vec<PathBuf> = files
+                    .iter()
+                    .map(|f| ctx.workspace_root.join(&f.path))
+                    .collect();
+                if paths.iter().any(|touched| *touched != file) {
+                    self.authorize(
+                        ctx,
+                        call_id,
+                        ToolAction::WriteWorkspace { tool_name, paths },
+                    )
+                    .await?;
+                }
+                apply_file_edits_to_workspace(
+                    &ctx.workspace_root,
+                    &ctx.session_id,
+                    &ctx.turn_id,
+                    &files,
+                    &ctx.path_locks,
+                    ctx.snapshots.as_ref(),
+                )
+                .await
             }
             "memory_save" => {
                 let content = req_str(args, "content")?;

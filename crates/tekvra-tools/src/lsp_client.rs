@@ -123,9 +123,23 @@ impl LspManager {
         server_id: &str,
         file: &Path,
         method: &str,
+        params: Value,
+    ) -> Result<Value, ToolsError> {
+        self.request_as("lsp_request", server_id, file, method, params)
+            .await
+    }
+
+    /// Sends one request on `file`'s server, syncing the document first; `tool` names the caller
+    /// in every error.
+    async fn request_as(
+        &self,
+        tool: &'static str,
+        server_id: &str,
+        file: &Path,
+        method: &str,
         mut params: Value,
     ) -> Result<Value, ToolsError> {
-        let (config_id, config) = self.server_for("lsp_request", server_id, file)?;
+        let (config_id, config) = self.server_for(tool, server_id, file)?;
         let handle = self.get_or_spawn(&config_id, &config).await?;
         self.sync_document(&handle, file).await?;
         if !params.is_object() {
@@ -142,13 +156,13 @@ impl LspManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.insert(id, tx);
         }
-        write_frame(&handle.stdin, &frame, "lsp_request", method).await?;
+        write_frame(&handle.stdin, &frame, tool, method).await?;
         match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
             Ok(Ok(mut reply)) => {
                 if let Some(error) = reply.get("error").filter(|e| !e.is_null()) {
                     return Err(ToolsError::CodeSandbox {
                         message: format!(
-                            "`lsp_request`: `{method}` failed on server `{config_id}`: {}",
+                            "`{tool}`: `{method}` failed on server `{config_id}`: {}",
                             describe_lsp_error(error)
                         ),
                     });
@@ -160,12 +174,12 @@ impl LspManager {
             }
             Ok(Err(_)) => Err(ToolsError::CodeSandbox {
                 message: format!(
-                    "`lsp_request`: server `{config_id}` exited before answering `{method}`"
+                    "`{tool}`: server `{config_id}` exited before answering `{method}`"
                 ),
             }),
             Err(_) => Err(ToolsError::CodeSandbox {
                 message: format!(
-                    "`lsp_request`: `{method}` on server `{config_id}` timed out after {} s",
+                    "`{tool}`: `{method}` on server `{config_id}` timed out after {} s",
                     REQUEST_TIMEOUT.as_secs()
                 ),
             }),
@@ -544,6 +558,544 @@ impl LspManager {
     }
 }
 
+impl LspManager {
+    /// Runs the read-only server request behind `lsp_apply` and converts the reply into text
+    /// edits per existing workspace file; nothing is written.
+    ///
+    /// # Errors
+    /// Returns bounded [`ToolsError`]s for transport failures, missing or out-of-range results,
+    /// file operations or targets outside the workspace in a `WorkspaceEdit`, and plans above
+    /// [`MAX_APPLY_FILES`].
+    pub async fn plan_apply(
+        &self,
+        server_id: &str,
+        file: &Path,
+        request: &ApplyRequest,
+    ) -> Result<ApplyPlan, ToolsError> {
+        let (method, params): (&str, Value) = match request {
+            ApplyRequest::CodeAction { start, end, .. } => (
+                "textDocument/codeAction",
+                json!({
+                    "range": { "start": start, "end": end },
+                    "context": { "diagnostics": [] },
+                }),
+            ),
+            ApplyRequest::Rename { position, new_name } => (
+                "textDocument/rename",
+                json!({ "position": position, "newName": new_name }),
+            ),
+            ApplyRequest::Format {
+                tab_size,
+                insert_spaces,
+            } => {
+                let text = tokio::fs::read_to_string(file)
+                    .await
+                    .map_err(|e| apply_invalid(format!("cannot read `{}`: {e}", file.display())))?;
+                let (inferred_size, inferred_spaces) = detect_format_options(&text);
+                (
+                    "textDocument/formatting",
+                    json!({ "options": {
+                        "tabSize": tab_size.unwrap_or(inferred_size),
+                        "insertSpaces": insert_spaces.unwrap_or(inferred_spaces),
+                    } }),
+                )
+            }
+        };
+        let result = self
+            .request_as("lsp_apply", server_id, file, method, params)
+            .await?;
+        match request {
+            ApplyRequest::CodeAction { index, .. } => {
+                let Some(actions) = result.as_array() else {
+                    return Err(apply_invalid(format!(
+                        "`codeAction` returned no action list ({})",
+                        describe_json_shape(&result)
+                    )));
+                };
+                let Some(action) = actions.get(*index) else {
+                    return Err(apply_invalid(format!(
+                        "`codeAction` returned {} actions; `index` {index} is out of range",
+                        actions.len()
+                    )));
+                };
+                let title = action
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("untitled");
+                if let Some(edit) = action.get("edit").filter(|e| !e.is_null()) {
+                    return workspace_edit_to_plan(edit, &self.workspace_root);
+                }
+                let command = action
+                    .get("command")
+                    .and_then(|command| {
+                        command
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .or_else(|| command.as_str())
+                    })
+                    .unwrap_or("unknown");
+                Err(apply_invalid(format!(
+                    "code action {index} (`{title}`) only offers the command `{command}`; `lsp_apply` never runs commands"
+                )))
+            }
+            ApplyRequest::Rename { position, .. } => {
+                if result.is_null() {
+                    return Ok(ApplyPlan::NoChanges(format!(
+                        "nothing to rename at {}:{}",
+                        position.line + 1,
+                        position.character + 1
+                    )));
+                }
+                workspace_edit_to_plan(&result, &self.workspace_root)
+            }
+            ApplyRequest::Format { .. } => {
+                let Some(edits) = result.as_array() else {
+                    return Err(apply_invalid(
+                        "`formatting` returned no edit list".to_string(),
+                    ));
+                };
+                if edits.is_empty() {
+                    return Ok(ApplyPlan::NoChanges(
+                        "the file is already formatted".to_string(),
+                    ));
+                }
+                let edits = edits
+                    .iter()
+                    .map(parse_text_edit)
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(ApplyPlan::Files(vec![FileEdits {
+                    path: workspace_relative(file, &self.workspace_root),
+                    edits,
+                }]))
+            }
+        }
+    }
+}
+
+/// Write-side request planned by `lsp_apply` (positions are 0-based, UTF-16 code units).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyRequest {
+    /// `textDocument/codeAction` over a range; the edit of the `index`-th listed action applies.
+    CodeAction {
+        /// Range start.
+        start: LspPosition,
+        /// Range end.
+        end: LspPosition,
+        /// Index into the `codeAction` list `lsp_request` shows for the same range.
+        index: usize,
+    },
+    /// `textDocument/rename` at a position.
+    Rename {
+        /// Where the symbol sits.
+        position: LspPosition,
+        /// The new name.
+        new_name: String,
+    },
+    /// `textDocument/formatting`; `None` options are inferred from the document.
+    Format {
+        /// Tab size, when overridden.
+        tab_size: Option<u32>,
+        /// Whether indentation uses spaces, when overridden.
+        insert_spaces: Option<bool>,
+    },
+}
+
+/// 0-based LSP position (`character` counts UTF-16 code units).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub struct LspPosition {
+    /// 0-based line.
+    pub line: u64,
+    /// 0-based column in UTF-16 code units.
+    pub character: u64,
+}
+
+/// One LSP `TextEdit`: a half-open range and the text replacing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspTextEdit {
+    /// Range start.
+    pub start: LspPosition,
+    /// Range end.
+    pub end: LspPosition,
+    /// Replacement text.
+    pub new_text: String,
+}
+
+/// Text edits for one existing workspace file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEdits {
+    /// Path relative to the workspace root.
+    pub path: PathBuf,
+    /// Edits to apply together.
+    pub edits: Vec<LspTextEdit>,
+}
+
+/// Outcome of planning an `lsp_apply` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyPlan {
+    /// The server produced nothing to write, with the reason.
+    NoChanges(String),
+    /// Text edits per file, to be authorized and written.
+    Files(Vec<FileEdits>),
+}
+
+/// Upper bound on the files one `lsp_apply` call may rewrite.
+pub const MAX_APPLY_FILES: usize = 32;
+
+/// `lsp_apply` argument error.
+fn apply_invalid(message: String) -> ToolsError {
+    ToolsError::invalid(format!("`lsp_apply`: {message}"))
+}
+
+/// Builds the write-side request from `lsp_apply` arguments (1-based positions in).
+///
+/// # Errors
+/// Returns [`ToolsError::InvalidInput`] for an unknown action or missing/invalid positions,
+/// `index`, `new_name`, or formatting overrides.
+pub(crate) fn build_apply_request(action: &str, args: &Value) -> Result<ApplyRequest, ToolsError> {
+    let number = |key: &str| -> Result<u64, ToolsError> {
+        args.get(key)
+            .and_then(Value::as_u64)
+            .filter(|n| *n >= 1)
+            .ok_or_else(|| apply_invalid(format!("`{key}` must be an integer >= 1")))
+    };
+    let position = |line_key: &str, column_key: &str| -> Result<LspPosition, ToolsError> {
+        Ok(LspPosition {
+            line: number(line_key)? - 1,
+            character: number(column_key)? - 1,
+        })
+    };
+    match action {
+        "codeAction" => {
+            let start = position("line", "column")?;
+            let end = match (args.get("end_line"), args.get("end_column")) {
+                (None, None) => start,
+                (Some(_), Some(_)) => position("end_line", "end_column")?,
+                _ => {
+                    return Err(apply_invalid(
+                        "`end_line` and `end_column` go together".to_string(),
+                    ));
+                }
+            };
+            let index = args.get("index").and_then(Value::as_u64).ok_or_else(|| {
+                apply_invalid(
+                    "`index` must be the 0-based position in the `lsp_request codeAction` list"
+                        .to_string(),
+                )
+            })?;
+            Ok(ApplyRequest::CodeAction {
+                start,
+                end,
+                index: usize::try_from(index).unwrap_or(usize::MAX),
+            })
+        }
+        "rename" => {
+            let new_name = args
+                .get("new_name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| {
+                    apply_invalid("`new_name` must be a non-empty string".to_string())
+                })?;
+            Ok(ApplyRequest::Rename {
+                position: position("line", "column")?,
+                new_name: new_name.to_string(),
+            })
+        }
+        "format" => {
+            let tab_size = match args.get("tab_size") {
+                None => None,
+                Some(value) => {
+                    let size = value.as_u64().filter(|n| *n >= 1).ok_or_else(|| {
+                        apply_invalid("`tab_size` must be an integer >= 1".to_string())
+                    })?;
+                    Some(
+                        u32::try_from(size)
+                            .map_err(|_| apply_invalid("`tab_size` is too large".to_string()))?,
+                    )
+                }
+            };
+            let insert_spaces = match args.get("insert_spaces") {
+                None => None,
+                Some(value) => Some(value.as_bool().ok_or_else(|| {
+                    apply_invalid("`insert_spaces` must be a boolean".to_string())
+                })?),
+            };
+            Ok(ApplyRequest::Format {
+                tab_size,
+                insert_spaces,
+            })
+        }
+        other => Err(apply_invalid(format!(
+            "unknown action `{other}` (expected one of codeAction, rename, format)"
+        ))),
+    }
+}
+
+/// Converts a `WorkspaceEdit` into per-file text edits for files inside `workspace_root`.
+///
+/// # Errors
+/// Refuses file operations, targets outside the workspace, malformed edits, and plans above
+/// [`MAX_APPLY_FILES`].
+fn workspace_edit_to_plan(edit: &Value, workspace_root: &Path) -> Result<ApplyPlan, ToolsError> {
+    let mut files: BTreeMap<PathBuf, Vec<LspTextEdit>> = BTreeMap::new();
+    if let Some(changes) = edit.get("changes").and_then(Value::as_object) {
+        for (uri, list) in changes {
+            let Some(list) = list.as_array() else {
+                return Err(apply_invalid(format!(
+                    "malformed `changes` entry for `{uri}`: expected an edit list"
+                )));
+            };
+            let edits = list
+                .iter()
+                .map(parse_text_edit)
+                .collect::<Result<Vec<_>, _>>()?;
+            if !edits.is_empty() {
+                files
+                    .entry(edit_target_path(uri, workspace_root)?)
+                    .or_default()
+                    .extend(edits);
+            }
+        }
+    }
+    for change in edit
+        .get("documentChanges")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(kind) = change.get("kind").and_then(Value::as_str) {
+            let target = change
+                .get("uri")
+                .or_else(|| change.get("oldUri"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return Err(apply_invalid(format!(
+                "the server asked to `{kind}` `{target}`; `lsp_apply` only applies text edits — create, move, or delete files explicitly"
+            )));
+        }
+        let uri = change
+            .pointer("/textDocument/uri")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let edits = change
+            .get("edits")
+            .and_then(Value::as_array)
+            .ok_or_else(|| apply_invalid(format!("malformed `documentChanges` entry for `{uri}`")))?
+            .iter()
+            .map(parse_text_edit)
+            .collect::<Result<Vec<_>, _>>()?;
+        if !edits.is_empty() {
+            files
+                .entry(edit_target_path(uri, workspace_root)?)
+                .or_default()
+                .extend(edits);
+        }
+    }
+    if files.is_empty() {
+        return Ok(ApplyPlan::NoChanges(
+            "the server returned an empty edit".to_string(),
+        ));
+    }
+    if files.len() > MAX_APPLY_FILES {
+        return Err(apply_invalid(format!(
+            "the edit touches {} files; `lsp_apply` is capped at {MAX_APPLY_FILES} — narrow the change",
+            files.len()
+        )));
+    }
+    Ok(ApplyPlan::Files(
+        files
+            .into_iter()
+            .map(|(path, edits)| FileEdits { path, edits })
+            .collect(),
+    ))
+}
+
+/// Resolves an edit-target URI to its path relative to `workspace_root`.
+///
+/// # Errors
+/// Refuses non-`file://` URIs and targets outside the workspace.
+fn edit_target_path(uri: &str, workspace_root: &Path) -> Result<PathBuf, ToolsError> {
+    let Some(path) = file_uri_to_path_text(uri) else {
+        return Err(apply_invalid(format!(
+            "unsupported edit target `{uri}` (only `file://` URIs are applied)"
+        )));
+    };
+    let relative = Path::new(&path)
+        .strip_prefix(Path::new(&normalized_path_text(workspace_root)))
+        .map_err(|_| apply_invalid(format!("edit target `{path}` is outside the workspace")))?
+        .to_path_buf();
+    if relative.as_os_str().is_empty() {
+        return Err(apply_invalid(format!(
+            "edit target `{path}` is the workspace root, not a file"
+        )));
+    }
+    Ok(relative)
+}
+
+/// `file` relative to `workspace_root` (compared as normalized text, so a canonicalized root
+/// matches); `file` itself when it is not inside the root.
+fn workspace_relative(file: &Path, workspace_root: &Path) -> PathBuf {
+    Path::new(&normalized_path_text(file))
+        .strip_prefix(Path::new(&normalized_path_text(workspace_root)))
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|_| file.to_path_buf())
+}
+
+/// Parses one LSP `TextEdit`.
+///
+/// # Errors
+/// Returns [`ToolsError::InvalidInput`] when the `range` or its positions are missing.
+fn parse_text_edit(edit: &Value) -> Result<LspTextEdit, ToolsError> {
+    let malformed = || apply_invalid(format!("malformed edit (missing `range`): {edit}"));
+    let position = |pointer: &str| -> Result<LspPosition, ToolsError> {
+        match (
+            edit.pointer(&format!("{pointer}/line")),
+            edit.pointer(&format!("{pointer}/character")),
+        ) {
+            (Some(line), Some(character)) => match (line.as_u64(), character.as_u64()) {
+                (Some(line), Some(character)) => Ok(LspPosition { line, character }),
+                _ => Err(malformed()),
+            },
+            _ => Err(malformed()),
+        }
+    };
+    let start = position("/range/start")?;
+    let end = position("/range/end")?;
+    Ok(LspTextEdit {
+        start,
+        end,
+        new_text: edit
+            .get("newText")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    })
+}
+
+fn describe_json_shape(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+/// Byte offset of `position` in `text` (0-based line, UTF-16 `character`); the position may sit
+/// at the end of a line or right after a final newline.
+///
+/// # Errors
+/// Returns [`ToolsError::InvalidInput`] when the position is past the end of the line or text.
+pub(crate) fn lsp_position_to_offset(text: &str, pos: LspPosition) -> Result<usize, ToolsError> {
+    let beyond = || {
+        apply_invalid(format!(
+            "position {}:{} is past the end of the document",
+            pos.line + 1,
+            pos.character + 1
+        ))
+    };
+    let mut line_start = 0usize;
+    let mut line_count = 0u64;
+    for segment in text.split_inclusive('\n') {
+        if line_count != pos.line {
+            line_start += segment.len();
+            line_count += 1;
+            continue;
+        }
+        let body = segment
+            .strip_suffix("\r\n")
+            .or_else(|| segment.strip_suffix('\n'))
+            .unwrap_or(segment);
+        let mut units = 0u64;
+        let mut offset = 0usize;
+        for ch in body.chars() {
+            if units >= pos.character {
+                return Ok(line_start + offset);
+            }
+            units += ch.len_utf16() as u64;
+            offset += ch.len_utf8();
+        }
+        return if units == pos.character {
+            Ok(line_start + offset)
+        } else {
+            Err(beyond())
+        };
+    }
+    // Past the last line only the position right after a final newline exists.
+    if pos.line == line_count && pos.character == 0 {
+        return Ok(text.len());
+    }
+    Err(beyond())
+}
+
+/// Applies `edits` to `text` (overlaps refused), returning the new text.
+///
+/// # Errors
+/// Returns [`ToolsError::InvalidInput`] for inverted, overlapping, or out-of-range edits.
+pub(crate) fn apply_lsp_edits(text: &str, edits: &[LspTextEdit]) -> Result<String, ToolsError> {
+    let mut ranges = edits
+        .iter()
+        .map(|edit| {
+            let start = lsp_position_to_offset(text, edit.start)?;
+            let end = lsp_position_to_offset(text, edit.end)?;
+            if end < start {
+                return Err(apply_invalid(format!(
+                    "edit range {}:{}–{}:{} ends before it starts",
+                    edit.start.line + 1,
+                    edit.start.character + 1,
+                    edit.end.line + 1,
+                    edit.end.character + 1
+                )));
+            }
+            Ok((start, end, edit.new_text.as_str()))
+        })
+        .collect::<Result<Vec<_>, ToolsError>>()?;
+    ranges.sort_by_key(|(start, end, _)| (*start, *end));
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (start, end, new_text) in ranges {
+        if start < cursor {
+            return Err(apply_invalid(
+                "the server returned overlapping edits; nothing was written".to_string(),
+            ));
+        }
+        out.push_str(&text[cursor..start]);
+        out.push_str(new_text);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    Ok(out)
+}
+
+/// Infers `(tabSize, insertSpaces)` from the document's indentation: any leading tab means
+/// tabs; otherwise the smallest non-zero indent of a non-blank line is the tab size (4 when no
+/// line is indented).
+pub(crate) fn detect_format_options(text: &str) -> (u32, bool) {
+    let mut min_indent = u32::MAX;
+    for line in text.lines() {
+        let indent: String = line
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        if indent.contains('\t') {
+            return (4, false);
+        }
+        if !indent.is_empty() && line.len() > indent.len() {
+            min_indent = min_indent.min(indent.chars().count() as u32);
+        }
+    }
+    (
+        if min_indent == u32::MAX {
+            4
+        } else {
+            min_indent
+        },
+        true,
+    )
+}
+
 /// Quiet window: let `publishDiagnostics` settle, bounded by the hard cap.
 async fn wait_for_diagnostics(handle: &Arc<LspServerHandle>) {
     let deadline = tokio::time::Instant::now() + DIAGNOSTICS_HARD_CAP;
@@ -877,22 +1429,30 @@ fn format_location(loc: &Value, workspace_root: &Path) -> String {
 /// and both sides are compared without the `\\?\` verbatim prefix and with native separators, so a
 /// canonicalized workspace root matches what servers echo back.
 fn uri_to_path(uri: &str, workspace_root: &Path) -> String {
-    let Some(raw) = uri.strip_prefix("file://") else {
+    let Some(path) = file_uri_to_path_text(uri) else {
         return uri.to_string();
     };
+    match Path::new(&path).strip_prefix(Path::new(&normalized_path_text(workspace_root))) {
+        Ok(relative) => relative.display().to_string(),
+        Err(_) => path,
+    }
+}
+
+/// `file://` URI → native path text (drive-letter slash dropped, percent-decoded, `/` turned
+/// into native separators, `\\?\` verbatim prefix removed); `None` for any other URI.
+fn file_uri_to_path_text(uri: &str) -> Option<String> {
+    let raw = uri.strip_prefix("file://")?;
     let decoded = percent_decode(raw);
     let decoded = decoded
         .strip_prefix('/')
         .filter(|rest| is_drive_letter(rest))
         .map_or(decoded.as_str(), |_| &decoded[1..]);
-    let native = native_separators(strip_verbatim(decoded));
-    let path = Path::new(native.as_ref());
-    let root = workspace_root.to_string_lossy();
-    let native_root = native_separators(strip_verbatim(&root));
-    match path.strip_prefix(native_root.as_ref()) {
-        Ok(relative) => relative.display().to_string(),
-        Err(_) => path.display().to_string(),
-    }
+    Some(native_separators(strip_verbatim(decoded)).into_owned())
+}
+
+/// A path as comparable text: native separators, no `\\?\` verbatim prefix.
+fn normalized_path_text(path: &Path) -> String {
+    native_separators(strip_verbatim(&path.to_string_lossy())).into_owned()
 }
 
 /// `C:` / `c:` — the drive designator that follows the extra slash in `file:///C:/…`.
@@ -1089,5 +1649,246 @@ mod tests {
         assert!(is_drive_letter("C:/x"));
         assert!(!is_drive_letter("home/x"));
         assert!(!is_drive_letter("C"));
+    }
+
+    fn pos(line: u64, character: u64) -> LspPosition {
+        LspPosition { line, character }
+    }
+
+    fn edit(start: LspPosition, end: LspPosition, new_text: &str) -> LspTextEdit {
+        LspTextEdit {
+            start,
+            end,
+            new_text: new_text.to_string(),
+        }
+    }
+
+    #[test]
+    fn lsp_position_to_offset_counts_utf16_units_and_allows_end_positions() {
+        // `é` is 2 UTF-8 bytes / 1 UTF-16 unit; `😀` is 4 bytes / 2 units.
+        let text = "é😀x\r\nab\n";
+        let offset =
+            |line: u64, character: u64| lsp_position_to_offset(text, pos(line, character)).unwrap();
+        assert_eq!(offset(0, 0), 0);
+        assert_eq!(offset(0, 1), 2);
+        assert_eq!(offset(0, 3), 6);
+        // End of line, before the CRLF terminator.
+        assert_eq!(offset(0, 4), 7);
+        assert_eq!(offset(1, 0), 9);
+        assert_eq!(offset(1, 2), 11);
+        // Right after the final newline.
+        assert_eq!(offset(2, 0), 12);
+        assert!(lsp_position_to_offset(text, pos(0, 5)).is_err());
+        assert!(lsp_position_to_offset(text, pos(1, 3)).is_err());
+        assert!(lsp_position_to_offset(text, pos(2, 1)).is_err());
+        assert!(lsp_position_to_offset(text, pos(3, 0)).is_err());
+        assert_eq!(lsp_position_to_offset("", pos(0, 0)).unwrap(), 0);
+        assert!(lsp_position_to_offset("", pos(0, 1)).is_err());
+    }
+
+    #[test]
+    fn apply_lsp_edits_splices_sorted_non_overlapping_ranges() {
+        let text = "fn a() {\n    sample();\n}\n";
+        // Deliberately out of order.
+        let edits = [
+            edit(pos(2, 0), pos(2, 1), "} // done"),
+            edit(pos(0, 0), pos(0, 0), "use crate::sample;\n"),
+            edit(pos(1, 4), pos(1, 10), "sample2"),
+        ];
+        assert_eq!(
+            apply_lsp_edits(text, &edits).unwrap(),
+            "use crate::sample;\nfn a() {\n    sample2();\n} // done\n"
+        );
+        assert_eq!(
+            apply_lsp_edits("abc", &[edit(pos(0, 3), pos(0, 3), "!")]).unwrap(),
+            "abc!"
+        );
+        assert_eq!(apply_lsp_edits("abc", &[]).unwrap(), "abc");
+    }
+
+    #[test]
+    fn apply_lsp_edits_refuses_inverted_overlapping_and_stale_ranges() {
+        let text = "abcdef\n";
+        let err = |edits: &[LspTextEdit]| apply_lsp_edits(text, edits).unwrap_err().to_string();
+        assert!(err(&[edit(pos(0, 3), pos(0, 1), "x")]).contains("ends before it starts"));
+        assert!(
+            err(&[
+                edit(pos(0, 1), pos(0, 4), "x"),
+                edit(pos(0, 3), pos(0, 5), "y"),
+            ])
+            .contains("overlapping")
+        );
+        assert!(err(&[edit(pos(0, 2), pos(0, 9), "x")]).contains("past the end"));
+        assert!(err(&[edit(pos(7, 0), pos(7, 0), "x")]).contains("past the end"));
+        // Zero-width insertions at one offset never overlap.
+        assert_eq!(
+            apply_lsp_edits(
+                text,
+                &[
+                    edit(pos(0, 2), pos(0, 2), "X"),
+                    edit(pos(0, 2), pos(0, 2), "Y"),
+                ]
+            )
+            .unwrap(),
+            "abXYcdef\n"
+        );
+    }
+
+    #[test]
+    fn detect_format_options_follows_the_leading_whitespace() {
+        assert_eq!(detect_format_options("fn a() {\n    x();\n}\n"), (4, true));
+        assert_eq!(detect_format_options("a\n      b\n  c\n"), (2, true));
+        assert_eq!(detect_format_options("fn a() {\n\t x();\n}\n"), (4, false));
+        assert_eq!(detect_format_options("fn a() {}\n\n"), (4, true));
+        assert_eq!(detect_format_options(""), (4, true));
+    }
+
+    #[test]
+    fn build_apply_request_validates_arguments() {
+        assert_eq!(
+            build_apply_request("format", &json!({ "path": "a.rs" })).unwrap(),
+            ApplyRequest::Format {
+                tab_size: None,
+                insert_spaces: None,
+            }
+        );
+        assert_eq!(
+            build_apply_request(
+                "rename",
+                &json!({ "line": 2, "column": 5, "new_name": "b" })
+            )
+            .unwrap(),
+            ApplyRequest::Rename {
+                position: pos(1, 4),
+                new_name: "b".to_string(),
+            }
+        );
+        assert_eq!(
+            build_apply_request("codeAction", &json!({ "line": 2, "column": 5, "index": 0 }))
+                .unwrap(),
+            ApplyRequest::CodeAction {
+                start: pos(1, 4),
+                end: pos(1, 4),
+                index: 0,
+            }
+        );
+        assert_eq!(
+            build_apply_request(
+                "codeAction",
+                &json!({ "line": 2, "column": 5, "end_line": 3, "end_column": 1, "index": 1 })
+            )
+            .unwrap(),
+            ApplyRequest::CodeAction {
+                start: pos(1, 4),
+                end: pos(2, 0),
+                index: 1,
+            }
+        );
+        assert_eq!(
+            build_apply_request("format", &json!({ "tab_size": 2, "insert_spaces": true }))
+                .unwrap(),
+            ApplyRequest::Format {
+                tab_size: Some(2),
+                insert_spaces: Some(true),
+            }
+        );
+        let err =
+            |action: &str, args: &Value| build_apply_request(action, args).unwrap_err().to_string();
+        assert!(err("codeAction", &json!({ "line": 2, "column": 5 })).contains("`index` must be"));
+        assert!(
+            err(
+                "codeAction",
+                &json!({ "line": 2, "column": 5, "end_line": 3 })
+            )
+            .contains("go together")
+        );
+        assert!(
+            err(
+                "rename",
+                &json!({ "line": 2, "column": 0, "new_name": "b" })
+            )
+            .contains(">= 1")
+        );
+        assert!(
+            err("rename", &json!({ "line": 2, "column": 5, "new_name": "" })).contains("non-empty")
+        );
+        assert!(err("format", &json!({ "tab_size": 0 })).contains(">= 1"));
+        assert!(err("format", &json!({ "insert_spaces": "yes" })).contains("boolean"));
+        assert!(err("hover", &json!({})).contains("unknown action `hover`"));
+    }
+
+    #[test]
+    fn workspace_edit_plan_merges_changes_and_refuses_file_operations() {
+        let root = Path::new("/tekvra-root/repo");
+        let text_edit = |line: u64, new_text: &str| {
+            json!({
+                "range": {
+                    "start": { "line": line, "character": 1 },
+                    "end": { "line": line, "character": 4 },
+                },
+                "newText": new_text,
+            })
+        };
+        let edit = json!({
+            "changes": { "file:///tekvra-root/repo/src/a.rs": [text_edit(0, "x")] },
+            "documentChanges": [
+                { "textDocument": { "uri": "file:///tekvra-root/repo/src/a.rs", "version": 2 },
+                  "edits": [text_edit(3, "y")] },
+                { "textDocument": { "uri": "file:///tekvra-root/repo/b.rs", "version": 2 },
+                  "edits": [] },
+            ],
+        });
+        let ApplyPlan::Files(files) = workspace_edit_to_plan(&edit, root).unwrap() else {
+            panic!("expected a file plan");
+        };
+        assert_eq!(files.len(), 1, "empty edit lists are dropped");
+        assert_eq!(files[0].path, Path::new("src").join("a.rs"));
+        assert_eq!(files[0].edits.len(), 2);
+
+        let err = |edit: &Value| workspace_edit_to_plan(edit, root).unwrap_err().to_string();
+        assert!(
+            err(&json!({
+                "documentChanges": [{ "kind": "create", "uri": "file:///tekvra-root/repo/new.rs" }]
+            }))
+            .contains("`create` `file:///tekvra-root/repo/new.rs`")
+        );
+        assert!(
+            err(&json!({
+                "documentChanges": [{ "kind": "rename", "oldUri": "file:///tekvra-root/repo/a.rs",
+                                      "newUri": "file:///tekvra-root/repo/b.rs" }]
+            }))
+            .contains("`rename` `file:///tekvra-root/repo/a.rs`")
+        );
+        assert!(
+            err(&json!({
+                "changes": { "file:///usr/lib/rust/stdlib.rs": [text_edit(0, "x")] }
+            }))
+            .contains("outside the workspace")
+        );
+        assert!(
+            err(&json!({
+                "changes": { "untitled:Untitled-1": [text_edit(0, "x")] }
+            }))
+            .contains("unsupported edit target")
+        );
+        assert!(
+            err(&json!({
+                "changes": { "file:///tekvra-root/repo/src/a.rs": [json!({ "newText": "x" })] }
+            }))
+            .contains("malformed edit")
+        );
+        assert_eq!(
+            workspace_edit_to_plan(&json!({ "changes": {} }), root).unwrap(),
+            ApplyPlan::NoChanges("the server returned an empty edit".to_string())
+        );
+        let many: serde_json::Map<String, Value> = (0..MAX_APPLY_FILES + 1)
+            .map(|i| {
+                (
+                    format!("file:///tekvra-root/repo/f{i}.rs"),
+                    json!([text_edit(0, "x")]),
+                )
+            })
+            .collect();
+        assert!(err(&json!({ "changes": many })).contains("capped at 32"));
     }
 }
