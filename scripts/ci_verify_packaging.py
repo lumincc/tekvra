@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic CI/CD workflow, workspace manifest, Apache-2.0 attribution, and release packager."""
+"""Deterministic CI/CD workflow, workspace manifest, Apache-2.0 attribution, changelog grammar, release-docs parity, and release packager."""
 
 from __future__ import annotations
 
@@ -24,6 +24,14 @@ REQUIRED_TARGETS = (
 
 REQUIRED_CI_JOBS = ("fmt:", "lint:", "test:", "windows:", "deny:", "ci-gate:")
 REQUIRED_RELEASE_JOBS = ("validate:", "verify-ci:", "build:", "publish:")
+REQUIRED_CHECKLIST_ITEMS = (
+    "CHANGELOG.md",
+    "--verify-tag",
+    "--release-notes",
+    "ci_gate.py local",
+    "git push origin",
+    "SHA256SUMS.txt",
+)
 
 
 def repo_root() -> Path:
@@ -120,6 +128,149 @@ def verify_action_pins(label: str, lines: list[str], pinned_toolchain: str) -> N
             )
 
 
+CHANGELOG_HEADING = re.compile(
+    r"^## \[(?P<version>[^\]]+)\](?: - (?P<date>\d{4}-\d{2}-\d{2}))?$"
+)
+CHANGELOG_VERSION = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
+CHANGELOG_GROUP = re.compile(r"^### (?P<title>.+?)\s*$")
+CHANGELOG_GROUPS = ("Added", "Changed", "Deprecated", "Removed", "Fixed", "Security")
+CHANGELOG_LINK_REFERENCE = re.compile(r"^\[[^\]]+\]:\s+\S+")
+CHANGELOG_HEADING_EXPECTED = (
+    'expected "## [X.Y.Z] - YYYY-MM-DD" or "## [Unreleased]"'
+)
+
+
+class ChangelogError(ValueError):
+    """Structural error in CHANGELOG.md; the message names the file and line."""
+
+
+def _normalize_changelog(text: str) -> str:
+    return text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _finish_changelog_section(section: dict) -> None:
+    if section["version"] != "Unreleased" and section["entries"] == 0:
+        raise ChangelogError(
+            f"CHANGELOG.md section [{section['version']}] has no entry under "
+            "Added/Changed/Deprecated/Removed/Fixed/Security"
+        )
+
+
+def parse_changelog(text: str) -> list[dict]:
+    """Parse Keep a Changelog text into sections with version, date, and body lines.
+
+    The grammar: an optional undated `## [Unreleased]` first, then
+    `## [X.Y.Z(-pre)] - YYYY-MM-DD` sections with at least one entry under one
+    of the six standard groups. Link references at column 0 end the current
+    section and are never part of a section body.
+    """
+    lines = _normalize_changelog(text).split("\n")
+    sections: list[dict] = []
+    seen: set[str] = set()
+    current: dict | None = None
+    in_group = False
+    in_footer = False
+
+    for number, line in enumerate(lines, start=1):
+        if line.startswith("## "):
+            match = CHANGELOG_HEADING.match(line)
+            if match is None:
+                raise ChangelogError(
+                    f"CHANGELOG.md:{number}: {CHANGELOG_HEADING_EXPECTED}, got {line.strip()!r}"
+                )
+            if current is not None:
+                _finish_changelog_section(current)
+            version = match.group("version")
+            date = match.group("date")
+            in_group = False
+            in_footer = False
+            if version == "Unreleased":
+                if date is not None:
+                    raise ChangelogError(
+                        f"CHANGELOG.md:{number}: the [Unreleased] section must not have a date"
+                    )
+                if sections:
+                    raise ChangelogError(
+                        f"CHANGELOG.md:{number}: the [Unreleased] section must be first"
+                    )
+            else:
+                if CHANGELOG_VERSION.fullmatch(version) is None:
+                    raise ChangelogError(
+                        f"CHANGELOG.md:{number}: {CHANGELOG_HEADING_EXPECTED}, "
+                        f"got {line.strip()!r}"
+                    )
+                if date is None:
+                    raise ChangelogError(
+                        f"CHANGELOG.md:{number}: released section [{version}] must have a date"
+                    )
+                if version in seen:
+                    raise ChangelogError(f"CHANGELOG.md: duplicate version section [{version}]")
+                seen.add(version)
+            current = {"version": version, "date": date, "lines": [], "entries": 0}
+            sections.append(current)
+            continue
+        if CHANGELOG_LINK_REFERENCE.match(line):
+            if current is not None:
+                _finish_changelog_section(current)
+                current = None
+            in_footer = True
+            continue
+        if in_footer or current is None:
+            continue
+        group = CHANGELOG_GROUP.match(line)
+        if group is not None:
+            title = group.group("title")
+            if title not in CHANGELOG_GROUPS:
+                raise ChangelogError(
+                    f"CHANGELOG.md:{number}: unknown entry group {title!r}; expected one of "
+                    + ", ".join(CHANGELOG_GROUPS)
+                )
+            in_group = True
+            current["lines"].append(line)
+            continue
+        current["lines"].append(line)
+        if in_group and line.strip():
+            current["entries"] += 1
+
+    if current is not None:
+        _finish_changelog_section(current)
+    return sections
+
+
+def _read_changelog(root: Path) -> list[dict]:
+    path = root / "CHANGELOG.md"
+    if not path.is_file():
+        fail("missing CHANGELOG.md")
+    try:
+        return parse_changelog(path.read_text(encoding="utf-8"))
+    except ChangelogError as exc:
+        fail(str(exc))
+
+
+def verify_changelog(root: Path, version: str | None) -> None:
+    """Validate CHANGELOG.md structure; when `version` is set, require a dated section."""
+    sections = _read_changelog(root)
+    if version is None:
+        return
+    if not any(s["version"] == version and s["date"] for s in sections):
+        fail(f"CHANGELOG.md has no dated section for {version} (tag v{version})")
+
+
+def release_notes(root: Path, tag: str) -> str:
+    """Return the changelog section body for `tag`, without heading or link references."""
+    version = tag[1:] if tag.startswith("v") else tag
+    sections = _read_changelog(root)
+    for section in sections:
+        if section["version"] == version and section["date"]:
+            body = list(section["lines"])
+            while body and not body[0].strip():
+                body.pop(0)
+            while body and not body[-1].strip():
+                body.pop()
+            return "\n".join(body) + "\n" if body else ""
+    fail(f"CHANGELOG.md has no dated section for {version} (tag v{version})")
+
+
 def verify_workflows(root: Path) -> None:
     workflows = {name: root / ".github" / "workflows" / name for name in WORKFLOW_FILES}
     ci_yml = workflows["ci.yml"]
@@ -175,6 +326,65 @@ def verify_workflows(root: Path) -> None:
             pinned_toolchain,
         )
 
+    verify_release_docs(root)
+
+
+README_INSTALL_HEADING = re.compile(r"^### Install")
+MARKDOWN_LEVEL_3_OR_HIGHER = re.compile(r"^#{1,3} ")
+CHECKLIST_HEADING = re.compile(r"^## .*Cutting a [Rr]elease")
+CHECKLIST_END = re.compile(r"^## ")
+
+
+def _markdown_section(
+    path: Path, heading: re.Pattern[str], end_heading: re.Pattern[str]
+) -> str | None:
+    lines = path.read_text(encoding="utf-8").replace("\r\n", "\n").split("\n")
+    start = None
+    for idx, line in enumerate(lines):
+        if heading.match(line):
+            start = idx
+            break
+    if start is None:
+        return None
+    body: list[str] = []
+    for line in lines[start + 1 :]:
+        if end_heading.match(line):
+            break
+        body.append(line)
+    return "\n".join(body)
+
+
+def verify_release_docs(root: Path) -> None:
+    """README install section and the release checklist must match the workflow surface."""
+    readme = root / "README.md"
+    docs = root / "docs" / "ci-cd.md"
+    if not readme.is_file():
+        fail("missing README.md")
+    if not docs.is_file():
+        fail("missing docs/ci-cd.md")
+
+    install = _markdown_section(readme, README_INSTALL_HEADING, MARKDOWN_LEVEL_3_OR_HIGHER)
+    if install is None:
+        fail('README.md has no "### Install" section documenting prebuilt releases')
+    readme_items = (
+        "install.sh",
+        "install.ps1",
+        "SHA256SUMS.txt",
+        "releases/download",
+        *REQUIRED_TARGETS,
+    )
+    for item in readme_items:
+        if item not in install:
+            fail(f'README.md "### Install" section is missing `{item}`')
+
+    checklist = _markdown_section(docs, CHECKLIST_HEADING, CHECKLIST_END)
+    if checklist is None:
+        fail('docs/ci-cd.md has no "Cutting a Release" section')
+    checklist_items = tuple(job[:-1] for job in REQUIRED_RELEASE_JOBS) + REQUIRED_CHECKLIST_ITEMS
+    for item in checklist_items:
+        if item not in checklist:
+            fail(f'docs/ci-cd.md "Cutting a Release" section is missing `{item}`')
+
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -211,7 +421,7 @@ def package_release(
     if not is_windows:
         dst_bin.chmod(0o755)
 
-    for doc_name in ("README.md", "LICENSE", "NOTICE.md"):
+    for doc_name in ("README.md", "CHANGELOG.md", "LICENSE", "NOTICE.md"):
         shutil.copy2(root / doc_name, bundle_dir / doc_name)
 
     shutil.copytree(root / "THIRD_PARTY_LICENSES", bundle_dir / "THIRD_PARTY_LICENSES")
@@ -238,17 +448,28 @@ def package_release(
     return archive_path
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--check-workflows",
         action="store_true",
-        help="Validate workspace manifests, Apache-2.0 attribution, and GitHub Actions workflows",
+        help=(
+            "Validate workspace manifests, Apache-2.0 attribution, GitHub Actions workflows, "
+            "the CHANGELOG.md structure, and release-docs parity"
+        ),
     )
     parser.add_argument(
         "--verify-tag",
         metavar="TAG",
-        help="Verify TAG (e.g. v0.1.0) matches [workspace.package].version in Cargo.toml",
+        help=(
+            "Verify TAG (e.g. v0.1.0) matches [workspace.package].version in Cargo.toml, has a "
+            "dated CHANGELOG.md section, and that the release docs match the workflow"
+        ),
+    )
+    parser.add_argument(
+        "--release-notes",
+        metavar="TAG",
+        help="Print the CHANGELOG.md section body for TAG (e.g. v0.1.0) as release notes",
     )
     parser.add_argument(
         "--package-release",
@@ -260,13 +481,17 @@ def main() -> None:
     parser.add_argument("--binary", type=Path, help="Compiled binary path for --package-release")
     parser.add_argument("--out-dir", type=Path, default=Path("dist"), help="Output directory")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     root = repo_root()
 
     if args.check_workflows:
         ver = verify_workspace_and_attribution(root)
         verify_workflows(root)
-        print(f"ok: workspace v{ver}, Apache-2.0 attribution, and CI/CD workflows verified")
+        verify_changelog(root, None)
+        print(
+            f"ok: workspace v{ver}, Apache-2.0 attribution, CI/CD workflows, "
+            "changelog, and release docs verified"
+        )
 
     if args.verify_tag:
         ver = verify_workspace_and_attribution(root)
@@ -274,7 +499,12 @@ def main() -> None:
         expected = f"v{ver}"
         if args.verify_tag != expected:
             fail(f"tag `{args.verify_tag}` does not match Cargo.toml version `{expected}`")
+        verify_changelog(root, ver)
         print(f"ok: tag `{args.verify_tag}` matches workspace version `{ver}`")
+
+    if args.release_notes:
+        notes = release_notes(root, args.release_notes)
+        sys.stdout.write(notes)
 
     if args.package_release:
         if not (args.version and args.target and args.binary):
@@ -282,7 +512,7 @@ def main() -> None:
         verify_workspace_and_attribution(root)
         package_release(root, args.version, args.target, args.binary, args.out_dir)
 
-    if not (args.check_workflows or args.verify_tag or args.package_release):
+    if not (args.check_workflows or args.verify_tag or args.release_notes or args.package_release):
         parser.print_help()
         raise SystemExit(2)
 

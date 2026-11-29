@@ -1690,6 +1690,28 @@ fn find_python_interpreter() -> Option<String> {
     None
 }
 
+/// Runs the Python release-verifier unit tests through the same interpreter
+/// the installer fixtures use, from the workspace root. CI has no dedicated
+/// Python job, so `cargo test --workspace` carries these checks on every OS.
+#[test]
+fn packaging_verifier_release_checks_pass() {
+    let python = find_python_interpreter()
+        .expect("python3 or python must be available to run the packaging verifier tests");
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let out = std::process::Command::new(&python)
+        .args(["-m", "unittest", "discover", "-s", "scripts/tests"])
+        .current_dir(root)
+        .output()
+        .expect("run python -m unittest discover -s scripts/tests");
+    assert!(
+        out.status.success(),
+        "packaging verifier tests failed (exit {:?})\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 // install.ps1 is a Windows PowerShell script (Invoke-WebRequest, Expand-Archive,
 // Get-FileHash); Unix distribution is served by install.sh.

@@ -480,7 +480,13 @@ fn markdown_commands_load_global_and_project_with_frontmatter() {
     assert_eq!(deploy.argument_hint, "");
     assert_eq!(deploy.body, "Deploy $ARGUMENTS to staging.");
     assert_eq!(deploy.scope, "project");
-    assert_eq!(deploy.path, project_commands.join("deploy.md"));
+    // The project root is canonicalized when it is discovered (macOS `/private/var`,
+    // Windows `\\?\C:\...`), so compare against the canonical file path.
+    assert_eq!(
+        deploy.path,
+        std::fs::canonicalize(project_commands.join("deploy.md"))
+            .expect("canonical project command")
+    );
 }
 
 #[test]

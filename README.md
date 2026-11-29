@@ -59,6 +59,51 @@ Built on a unified `tokio` + `reqwest` (`rustls` + `aws-lc-rs`) async foundation
 
 ## Quick Start
 
+### Install a prebuilt release
+
+Every `v*` tag publishes checksum-verified archives for six platforms under `https://github.com/lumincc/tekvra/releases/download/<tag>/`. Replace `v0.1.0` in the names below with the tag you want:
+
+| Platform | Archive |
+| --- | --- |
+| Linux x64 | `tekvra-v0.1.0-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux arm64 | `tekvra-v0.1.0-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS Intel | `tekvra-v0.1.0-x86_64-apple-darwin.tar.gz` |
+| macOS Apple Silicon | `tekvra-v0.1.0-aarch64-apple-darwin.tar.gz` |
+| Windows x64 | `tekvra-v0.1.0-x86_64-pc-windows-msvc.zip` |
+| Windows ARM64 | `tekvra-v0.1.0-aarch64-pc-windows-msvc.zip` |
+
+Each archive has a `<archive>.sha256` sidecar, and every release also carries one unified `SHA256SUMS.txt`. An archive unpacks to `tekvra-<tag>-<target>/` containing the `tekvra` binary (`tekvra.exe` on Windows), `README.md`, `CHANGELOG.md`, `LICENSE`, `NOTICE.md`, `THIRD_PARTY_LICENSES/`, and `docs/`.
+
+**Install with the installer scripts.** They are fetched from the repository at the tag (not shipped as release assets); `install.sh` and `install.ps1` verify the archive digest against `SHA256SUMS.txt` before placing any binary:
+
+```bash
+# Linux / macOS (installs to ~/.local/bin/tekvra)
+curl -fsSL https://raw.githubusercontent.com/lumincc/tekvra/v0.1.0/install.sh | bash
+```
+
+```powershell
+# Windows (installs to %LOCALAPPDATA%\Programs\tekvra\bin)
+Invoke-WebRequest https://raw.githubusercontent.com/lumincc/tekvra/v0.1.0/install.ps1 -OutFile install.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+Both scripts accept `TEKVRA_VERSION` (default `v0.1.0`), `TEKVRA_INSTALL_PREFIX` (the binary lands in `PREFIX/bin`), and — on Windows — `TEKVRA_FORCE_TARGET` (override the detected Rust target triple). For another release, fetch the scripts at that tag and set `TEKVRA_VERSION`, e.g. `TEKVRA_VERSION=v0.2.0 bash install.sh`.
+
+**Or download and verify by hand.** Pick the archive and triple for your platform from the table, then:
+
+```bash
+tag=v0.1.0
+target=x86_64-unknown-linux-gnu   # or another triple from the table
+archive=tekvra-$tag-$target.tar.gz
+base=https://github.com/lumincc/tekvra/releases/download/$tag
+curl -fsSLO "$base/$archive" "$base/SHA256SUMS.txt"
+grep " $archive\$" SHA256SUMS.txt | sha256sum -c -   # macOS: shasum -a 256 -c -
+tar -xzf "$archive"
+mkdir -p ~/.local/bin && install -m 0755 "tekvra-$tag-$target/tekvra" ~/.local/bin/tekvra
+```
+
+On Windows, download the `.zip` and `SHA256SUMS.txt`, compare with `Get-FileHash -Algorithm SHA256`, and extract with `Expand-Archive`.
+
 ### Build from Source
 
 ```bash
@@ -154,6 +199,7 @@ tekvra acp
 - [Codex v2 `app-server` & `acp` Protocol Guide](docs/app-server.md)
 - [Opt-In Sandboxed Luau Plugins](docs/plugins.md)
 - [CI/CD & Multi-Platform Release Pipeline](docs/ci-cd.md)
+- [Changelog](CHANGELOG.md)
 
 ---
 

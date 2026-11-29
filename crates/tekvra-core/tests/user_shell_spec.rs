@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tekvra_config::{CliConfigOverrides, ConfigPaths, PermissionRule, TrustStore, load_config};
+#[cfg(unix)]
 use tekvra_core::session::{USER_SHELL_OUTPUT_CAP_BYTES, USER_SHELL_TRUNCATED_LINE};
 use tekvra_core::{CompactionConfig, SessionBootstrap, SessionHandle, spawn_session};
 use tekvra_protocol::{
@@ -400,6 +401,8 @@ async fn user_shell_build_prompts_once_then_runs() {
     );
 }
 
+// POSIX commands (`uname`, `eval`, `yes|head`) and their decomposition are Unix-specific.
+#[cfg(unix)]
 #[tokio::test]
 async fn user_shell_dynamic_command_confirms_once_per_run() {
     let tmp = TempDir::new().expect("tempdir");
@@ -438,6 +441,8 @@ async fn user_shell_dynamic_command_confirms_once_per_run() {
     assert_eq!(second.status, "completed");
 }
 
+// POSIX commands (`uname`, `eval`, `yes|head`) and their decomposition are Unix-specific.
+#[cfg(unix)]
 #[tokio::test]
 async fn user_shell_plan_mode_refuses_non_readonly() {
     let tmp = TempDir::new().expect("tempdir");
@@ -587,6 +592,8 @@ async fn user_shell_cancel_kills_the_child() {
     );
 }
 
+// POSIX commands (`uname`, `eval`, `yes|head`) and their decomposition are Unix-specific.
+#[cfg(unix)]
 #[tokio::test]
 async fn user_shell_truncates_output_at_the_cap() {
     let tmp = TempDir::new().expect("tempdir");
