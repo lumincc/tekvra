@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use tekvra_protocol::{ApprovalScope, GrantLifetime, TokenUsage};
+use tekvra_protocol::{ApprovalScope, GrantLifetime, PermissionMode, QueuedPrompt, TokenUsage};
 use uuid::Uuid;
 
 use crate::StorageError;
@@ -244,6 +244,15 @@ impl StateIndex {
                 created_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS session_queue (
+                session_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                item_id TEXT NOT NULL,
+                text TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                PRIMARY KEY (session_id, position)
+            );
+
             CREATE TABLE IF NOT EXISTS retained_outputs (
                 output_id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL,
@@ -390,13 +399,113 @@ impl StateIndex {
         Ok(changed > 0)
     }
 
-    /// Deletes a session from `sessions` and `history_fts` (and removes its `.jsonl` rollout if present).
+    /// Replaces the persisted message queue for `session_id` with `items`, in one transaction.
+    ///
+    /// Positions are the item order. `held` is session-life state and is never persisted; loaded
+    /// prompts come back with `held = false`, and the session loader holds every restored prompt.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite failure.
+    pub fn save_session_queue(
+        &self,
+        session_id: &str,
+        items: &[QueuedPrompt],
+    ) -> Result<(), StorageError> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| StorageError::Sqlite {
+                message: e.to_string(),
+            })?;
+        tx.execute(
+            "DELETE FROM session_queue WHERE session_id = ?1",
+            params![session_id],
+        )
+        .map_err(|e| StorageError::Sqlite {
+            message: e.to_string(),
+        })?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO session_queue (session_id, position, item_id, text, mode)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .map_err(|e| StorageError::Sqlite {
+                    message: e.to_string(),
+                })?;
+            for (position, item) in items.iter().enumerate() {
+                stmt.execute(params![
+                    session_id,
+                    position as i64,
+                    item.id,
+                    item.text,
+                    permission_mode_name(item.mode)?,
+                ])
+                .map_err(|e| StorageError::Sqlite {
+                    message: e.to_string(),
+                })?;
+            }
+        }
+        tx.commit().map_err(|e| StorageError::Sqlite {
+            message: e.to_string(),
+        })?;
+        Ok(())
+    }
+
+    /// Loads the persisted message queue for `session_id`, ordered by position.
+    ///
+    /// Every returned prompt has `held = false`: `held` is session-life state, so the session
+    /// loader marks restored prompts held before exposing them.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on SQLite failure or an unknown persisted mode name.
+    pub fn load_session_queue(&self, session_id: &str) -> Result<Vec<QueuedPrompt>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT item_id, text, mode FROM session_queue
+                 WHERE session_id = ?1 ORDER BY position",
+            )
+            .map_err(|e| StorageError::Sqlite {
+                message: e.to_string(),
+            })?;
+        let rows = stmt
+            .query_map(params![session_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| StorageError::Sqlite {
+                message: e.to_string(),
+            })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, text, mode) = row.map_err(|e| StorageError::Sqlite {
+                message: e.to_string(),
+            })?;
+            out.push(QueuedPrompt {
+                id,
+                text,
+                mode: permission_mode_from_name(&mode)?,
+                held: false,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Deletes a session from `sessions`, `history_fts`, and `session_queue` (and removes its `.jsonl` rollout if present).
     ///
     /// # Errors
     /// Returns [`StorageError`] on SQLite failure.
     pub fn delete_session(&self, session_id: &str) -> Result<bool, StorageError> {
         let _ = self.conn.execute(
             "DELETE FROM history_fts WHERE session_id = ?1",
+            params![session_id],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM session_queue WHERE session_id = ?1",
             params![session_id],
         );
         let removed = self
@@ -890,6 +999,28 @@ impl StateIndex {
             lines: slice,
         })
     }
+}
+
+/// Serializes a permission mode to its stable `snake_case` name for storage.
+fn permission_mode_name(mode: PermissionMode) -> Result<String, StorageError> {
+    match serde_json::to_value(mode) {
+        Ok(serde_json::Value::String(name)) => Ok(name),
+        Ok(other) => Err(StorageError::Json {
+            message: format!("permission mode did not serialize to a name: {other}"),
+        }),
+        Err(e) => Err(StorageError::Json {
+            message: e.to_string(),
+        }),
+    }
+}
+
+/// Parses a stored `snake_case` permission mode name.
+fn permission_mode_from_name(name: &str) -> Result<PermissionMode, StorageError> {
+    serde_json::from_value(serde_json::Value::String(name.to_string())).map_err(|e| {
+        StorageError::Json {
+            message: format!("unknown permission mode `{name}`: {e}"),
+        }
+    })
 }
 
 fn row_to_session_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {

@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use tekvra_config::{LspServerConfig, ResolvedConfig};
 use tekvra_protocol::{
     ApprovalPrompt, ApprovalResolution, FileDiffEntry, InputDeliveryMode, InputImage,
-    PermissionMode, RevertScope, SessionCommand, SessionEvent, TodoItem, TodoStatus, TokenUsage,
-    ToolOutput,
+    PermissionMode, QueueChange, QueueEdit, QueuedPrompt, RevertScope, SessionCommand,
+    SessionEvent, TodoItem, TodoStatus, TokenUsage, ToolOutput,
 };
 use tekvra_providers::{
     CompletionRequest, JobRole, MessagePart, MessageRole, ModelRouter, ProviderDriver,
@@ -37,6 +37,7 @@ use crate::context::{SkillInvocation, expand_prompt_attachments, expand_skill_in
 use crate::frame::{CompactionConfig, Frame, extract_assistant_text};
 use crate::goal_and_review::{accumulate_usage, evaluate_goal};
 use crate::hooks::{HookEvent, HookEventPayload, HookOutcome};
+use crate::queue::MessageQueue;
 use crate::skills::{loaded_skills_in_frame, render_roster, resolve_skill_call};
 use crate::steering::{SteeringDetector, ToolFailureTracker};
 use crate::subagents::{
@@ -48,6 +49,137 @@ type PendingApprovalsMap = Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalRes
 /// Queued user input: prompt text plus pre-validated image attachments.
 type PendingUserInput = (String, Vec<InputImage>);
 type PendingQuestionsMap = Arc<Mutex<HashMap<String, oneshot::Sender<QuestionAnswers>>>>;
+
+/// Clones the current queue snapshot.
+fn queue_items(queue: &Arc<Mutex<MessageQueue>>) -> Vec<QueuedPrompt> {
+    queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .snapshot()
+}
+
+/// Persists the queue snapshot, reporting a storage failure as a non-fatal `ConfigWarning`.
+fn persist_queue(
+    state_index: &Arc<Mutex<StateIndex>>,
+    event_tx: &broadcast::Sender<SessionEvent>,
+    session_id: &str,
+    items: &[QueuedPrompt],
+) {
+    let result = state_index
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .save_session_queue(session_id, items);
+    if let Err(err) = result {
+        let _ = event_tx.send(SessionEvent::ConfigWarning {
+            summary: format!("queue not persisted: {err}"),
+            details: None,
+        });
+    }
+}
+
+/// Persists a freshly captured snapshot while holding the queue lock, so a concurrent earlier
+/// snapshot can never overwrite a later mutation in storage. Returns the published snapshot.
+fn persist_queue_snapshot(
+    queue: &Arc<Mutex<MessageQueue>>,
+    state_index: &Arc<Mutex<StateIndex>>,
+    event_tx: &broadcast::Sender<SessionEvent>,
+    session_id: &str,
+) -> Vec<QueuedPrompt> {
+    let guard = queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let items = guard.snapshot();
+    persist_queue(state_index, event_tx, session_id, &items);
+    items
+}
+
+/// Publishes the full ordered queue snapshot with the reason it changed.
+fn emit_queue_updated(
+    event_tx: &broadcast::Sender<SessionEvent>,
+    session_id: &str,
+    items: Vec<QueuedPrompt>,
+    change: QueueChange,
+) {
+    let _ = event_tx.send(SessionEvent::QueueUpdated {
+        thread_id: session_id.to_string(),
+        items,
+        change,
+    });
+}
+
+/// Applies one [`SessionCommand::EditQueue`] mutation, then persists and publishes it.
+///
+/// An unknown id is refused with a `ConfigWarning` and changes nothing. `SendNow` while idle
+/// removes the prompt, publishes `Sent`, and hands it to the runner; while running it clears
+/// `held` and moves the prompt to the front. Releasing/clearing held while idle nudges the
+/// runner with `DrainQueue` so the prompt does not wait for a boundary that never comes.
+fn apply_queue_edit(
+    queue: &Arc<Mutex<MessageQueue>>,
+    state_index: &Arc<Mutex<StateIndex>>,
+    event_tx: &broadcast::Sender<SessionEvent>,
+    session_id: &str,
+    work_tx: &mpsc::UnboundedSender<RunnerWork>,
+    running: bool,
+    edit: QueueEdit,
+) {
+    let (result, sent, drain_when_idle) = {
+        let mut queue = queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match edit {
+            QueueEdit::Edit { id, text } => (queue.edit(&id, text), None, false),
+            QueueEdit::Move { id, position } => (queue.move_to(&id, position), None, false),
+            QueueEdit::Remove { id } => (queue.remove(&id), None, false),
+            QueueEdit::SetHeld { id, held } => (queue.set_held(&id, held), None, !held),
+            QueueEdit::ReleaseHeld => {
+                queue.release_held();
+                (Ok(()), None, true)
+            }
+            QueueEdit::SendNow { id } => {
+                if running {
+                    match queue.send_now(&id, false) {
+                        Ok(_) => (Ok(()), None, true),
+                        Err(err) => (Err(err), None, false),
+                    }
+                } else {
+                    match queue.send_now(&id, true) {
+                        Ok(item) => (Ok(()), item, false),
+                        Err(err) => (Err(err), None, false),
+                    }
+                }
+            }
+        }
+    };
+
+    if let Err(err) = result {
+        let _ = event_tx.send(SessionEvent::ConfigWarning {
+            summary: format!("queue: {err}"),
+            details: None,
+        });
+        return;
+    }
+
+    let items = persist_queue_snapshot(queue, state_index, event_tx, session_id);
+    if let Some(item) = sent {
+        emit_queue_updated(
+            event_tx,
+            session_id,
+            items,
+            QueueChange::Sent {
+                text: item.text.clone(),
+            },
+        );
+        let _ = work_tx.send(RunnerWork::UserTurn {
+            prompt: item.text,
+            images: Vec::new(),
+        });
+    } else {
+        emit_queue_updated(event_tx, session_id, items, QueueChange::Changed);
+        if drain_when_idle && !running {
+            let _ = work_tx.send(RunnerWork::DrainQueue);
+        }
+    }
+}
 
 /// Banner tag an interactive host renders before an interrupted-turn continuation.
 pub const RESUME_INTERRUPTED_BANNER_TAG: &str = "resume";
@@ -178,6 +310,7 @@ pub struct SessionHandle {
     cmd_tx: mpsc::Sender<SessionCommand>,
     event_tx: broadcast::Sender<SessionEvent>,
     shared_state: Arc<Mutex<SessionRuntimeState>>,
+    queue: Arc<Mutex<MessageQueue>>,
     subagents: Option<SubagentManager>,
     pty_manager: PtySessionManager,
 }
@@ -217,6 +350,15 @@ impl SessionHandle {
             .clone()
     }
 
+    /// Synchronous snapshot of the session's message queue ("Up next"), in order.
+    ///
+    /// Hosts call this at startup and after a session switch to seed their local mirror; the
+    /// live actor publishes every later change as [`SessionEvent::QueueUpdated`].
+    #[must_use]
+    pub fn queue(&self) -> Vec<QueuedPrompt> {
+        queue_items(&self.queue)
+    }
+
     /// Accesses the session's [`SubagentManager`] (`task` subagents), if enabled.
     #[must_use]
     pub const fn subagents(&self) -> Option<&SubagentManager> {
@@ -237,6 +379,8 @@ enum RunnerWork {
     },
     /// One bounded continuation turn after an interrupt (interactive resume hosts only).
     ContinueInterrupted,
+    /// Drain the first non-held queued prompt now (sent when an idle release/`SendNow` happens).
+    DrainQueue,
     RevertTo {
         target_id: String,
         scope: RevertScope,
@@ -621,6 +765,24 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
         })?;
     }
 
+    // Restored prompts are always held: the turn they waited behind no longer exists, so they
+    // must not run without the user releasing or sending them.
+    let restored_queue = {
+        let idx = state_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        idx.load_session_queue(&session_id)?
+    };
+    let queue = Arc::new(Mutex::new(MessageQueue::restore(
+        restored_queue
+            .into_iter()
+            .map(|mut item| {
+                item.held = true;
+                item
+            })
+            .collect(),
+    )));
+
     let persisted_grants: Vec<_> = {
         let idx = state_index
             .lock()
@@ -773,6 +935,11 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
         let router_replace = Arc::clone(&replace_slot);
         let router_approvals = Arc::clone(&pending_approvals);
         let router_questions = Arc::clone(&pending_questions);
+        let router_queue = Arc::clone(&queue);
+        let router_shared_state = Arc::clone(&shared_state);
+        let router_state_index = Arc::clone(&state_index);
+        let router_event_tx = event_tx.clone();
+        let router_session_id = session_id.clone();
         let router_work_tx = work_tx;
 
         tokio::spawn(async move {
@@ -816,8 +983,47 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
                         if router_running.load(Ordering::SeqCst) {
                             match delivery {
                                 InputDeliveryMode::Next => {
-                                    let _ = router_work_tx
-                                        .send(RunnerWork::UserTurn { prompt, images });
+                                    if !images.is_empty() {
+                                        let _ = router_event_tx.send(
+                                            SessionEvent::ConfigWarning {
+                                                summary: "queue: image attachments cannot be queued; submit them while no turn is running".to_string(),
+                                                details: None,
+                                            },
+                                        );
+                                    } else {
+                                        let mode = router_shared_state
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .mode;
+                                        let added = router_queue
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .add(prompt, mode);
+                                        match added {
+                                            Ok(_) => {
+                                                let items = persist_queue_snapshot(
+                                                    &router_queue,
+                                                    &router_state_index,
+                                                    &router_event_tx,
+                                                    &router_session_id,
+                                                );
+                                                emit_queue_updated(
+                                                    &router_event_tx,
+                                                    &router_session_id,
+                                                    items,
+                                                    QueueChange::Changed,
+                                                );
+                                            }
+                                            Err(err) => {
+                                                let _ = router_event_tx.send(
+                                                    SessionEvent::ConfigWarning {
+                                                        summary: format!("queue: {err}"),
+                                                        details: None,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
                                 InputDeliveryMode::Guide => {
                                     router_guide
@@ -839,6 +1045,17 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
                         } else {
                             let _ = router_work_tx.send(RunnerWork::UserTurn { prompt, images });
                         }
+                    }
+                    SessionCommand::EditQueue { edit } => {
+                        apply_queue_edit(
+                            &router_queue,
+                            &router_state_index,
+                            &router_event_tx,
+                            &router_session_id,
+                            &router_work_tx,
+                            router_running.load(Ordering::SeqCst),
+                            edit,
+                        );
                     }
                     SessionCommand::RevertTo { target_id, scope } => {
                         let _ = router_work_tx.send(RunnerWork::RevertTo { target_id, scope });
@@ -873,6 +1090,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
     let runner_subagents = subagents.clone();
     let runner_pty = pty_manager.clone();
     let runner_read_stamps = Arc::clone(&read_stamps);
+    let runner_queue = Arc::clone(&queue);
 
     tokio::spawn(async move {
         // Build once so every per-turn `ToolExecutionContext` reuses the same servers.
@@ -922,6 +1140,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
             }),
             event_tx: runner_event_tx,
             shared_state: runner_shared_state,
+            queue: runner_queue,
             is_turn_running,
             current_cancel,
             trace_parent: Mutex::new(None),
@@ -967,7 +1186,13 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
             if let Some((prompt, images)) = replaced {
-                actor.run_user_turn(prompt, images).await;
+                let _ = actor.run_user_turn(prompt, images).await;
+                continue;
+            }
+
+            // Priority 2: the next queued prompt drains at every turn boundary. `continue`
+            // re-checks the `Replace` slot first, so a replacement still preempts the queue.
+            if actor.drain_queue_prompt().await {
                 continue;
             }
 
@@ -1010,6 +1235,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
         cmd_tx,
         event_tx,
         shared_state,
+        queue,
         subagents,
         pty_manager,
     })
@@ -1057,6 +1283,7 @@ struct SessionActor {
     bridge: Arc<InteractiveBridge>,
     event_tx: broadcast::Sender<SessionEvent>,
     shared_state: Arc<Mutex<SessionRuntimeState>>,
+    queue: Arc<Mutex<MessageQueue>>,
     is_turn_running: Arc<AtomicBool>,
     current_cancel: Arc<Mutex<CancellationToken>>,
     /// Parent of the running turn's tool spans; `None` between turns or with telemetry off.
@@ -1074,8 +1301,13 @@ struct SessionActor {
 impl SessionActor {
     async fn handle_work(&mut self, work: RunnerWork) {
         match work {
-            RunnerWork::UserTurn { prompt, images } => self.run_user_turn(prompt, images).await,
+            RunnerWork::UserTurn { prompt, images } => {
+                let _ = self.run_user_turn(prompt, images).await;
+            }
             RunnerWork::ContinueInterrupted => self.run_resume_continuation().await,
+            RunnerWork::DrainQueue => {
+                self.drain_queue_prompt().await;
+            }
             RunnerWork::SetGoal(condition) => {
                 self.active_goal = condition;
                 self.sync_shared_state();
@@ -1402,6 +1634,70 @@ impl SessionActor {
         }
     }
 
+    /// Persists the current in-memory queue, warning instead of failing on a storage error.
+    fn persist_queue(&self) -> Vec<QueuedPrompt> {
+        persist_queue_snapshot(
+            &self.queue,
+            &self.state_index,
+            &self.event_tx,
+            &self.session_id,
+        )
+    }
+
+    /// Holds every queued prompt after an interrupt or failure, publishing the snapshot only
+    /// when at least one prompt became held.
+    fn hold_queue_after_stop(&mut self) {
+        let newly_held = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hold_all();
+        if newly_held == 0 {
+            return;
+        }
+        let items = self.persist_queue();
+        emit_queue_updated(&self.event_tx, &self.session_id, items, QueueChange::Held);
+    }
+
+    /// Pops the first non-held queued prompt, announces it as `Sent`, and runs it as a normal
+    /// user turn. A prompt refused by the spend cap returns to the front held, and everything
+    /// still queued is held with it. Returns whether a prompt was attempted.
+    async fn drain_queue_prompt(&mut self) -> bool {
+        let item = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_due();
+        let Some(item) = item else {
+            return false;
+        };
+        let items = self.persist_queue();
+        emit_queue_updated(
+            &self.event_tx,
+            &self.session_id,
+            items,
+            QueueChange::Sent {
+                text: item.text.clone(),
+            },
+        );
+
+        if self.run_user_turn(item.text.clone(), Vec::new()).await {
+            return true;
+        }
+
+        {
+            let mut queue = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.requeue_front_held(item);
+            queue.hold_all();
+        }
+        let items = self.persist_queue();
+        emit_queue_updated(&self.event_tx, &self.session_id, items, QueueChange::Held);
+        true
+    }
+
     /// Runs the single continuation turn announced by the interactive resume hosts.
     ///
     /// Fires only when the switch is on and the newest `TurnCompleted` in the loaded rollout
@@ -1475,7 +1771,9 @@ impl SessionActor {
         }
     }
 
-    async fn run_user_turn(&mut self, prompt: String, images: Vec<InputImage>) {
+    /// Runs one user turn. Returns `false` when the turn was refused before it started
+    /// (spend cap), so a queued prompt can be returned to the queue held.
+    async fn run_user_turn(&mut self, prompt: String, images: Vec<InputImage>) -> bool {
         let turn_id = format!("turn_{}", Uuid::now_v7().simple());
         let now = jiff::Timestamp::now().as_second();
 
@@ -1498,7 +1796,7 @@ impl SessionActor {
                     reason: reason.clone(),
                 });
                 eprintln!("turn refused: {reason}");
-                return;
+                return false;
             }
         }
 
@@ -1577,6 +1875,7 @@ impl SessionActor {
         }
 
         self.execute_turn_loop(turn_id).await;
+        true
     }
 
     async fn execute_turn_loop(&mut self, turn_id: String) {
@@ -2284,6 +2583,18 @@ impl SessionActor {
                 final_status != "completed" && final_status != "interrupted",
             );
         }
+        // A user interrupt (not a `Replace`, which explicitly runs something else instead) or a
+        // failure holds everything still queued; a replacement preempts the queue, not holds it.
+        let interrupted_by_user = final_status == "interrupted"
+            && self
+                .replace_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none();
+        if interrupted_by_user || final_status == "failed" {
+            self.hold_queue_after_stop();
+        }
+
         let _ = self.event_tx.send(SessionEvent::TurnCompleted {
             thread_id: self.session_id.clone(),
             turn_id,

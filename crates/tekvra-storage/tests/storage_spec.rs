@@ -4,7 +4,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 
-use tekvra_protocol::{ApprovalScope, GrantLifetime, RevertScope, TokenUsage};
+use tekvra_protocol::{
+    ApprovalScope, GrantLifetime, PermissionMode, QueuedPrompt, RevertScope, TokenUsage,
+};
 use tekvra_providers::ProviderMessage;
 use tekvra_storage::{
     RolloutHeader, RolloutLog, RolloutRecord, SessionSummary, StateIndex, StorageError,
@@ -794,5 +796,98 @@ fn fork_session_unknown_turn_and_missing_parent_have_no_side_effects() {
             .len(),
         sessions_before,
         "no new session row written"
+    );
+}
+
+#[test]
+fn session_queue_persists_in_order_replaces_and_cascades_on_delete() {
+    let tmp = TempDir::new().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let index = StateIndex::open(&state_dir).expect("open StateIndex");
+    let queued = |id: &str, text: &str, mode: PermissionMode| QueuedPrompt {
+        id: id.to_string(),
+        text: text.to_string(),
+        mode,
+        held: false,
+    };
+
+    assert!(
+        index
+            .load_session_queue("thr_q1")
+            .expect("empty queue")
+            .is_empty(),
+        "unknown session has no queued prompts"
+    );
+
+    // Save three prompts and read them back in position order, across a reopen.
+    let three = vec![
+        queued("q_a", "first prompt", PermissionMode::Plan),
+        queued(
+            "q_b",
+            "second prompt\nwith a newline",
+            PermissionMode::ReadOnly,
+        ),
+        queued("q_c", "third prompt", PermissionMode::Auto),
+    ];
+    index
+        .save_session_queue("thr_q1", &three)
+        .expect("save three");
+    drop(index);
+    let index = StateIndex::open(&state_dir).expect("reopen StateIndex");
+
+    let loaded = index.load_session_queue("thr_q1").expect("load three");
+    let ids: Vec<&str> = loaded.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, ["q_a", "q_b", "q_c"]);
+    let modes: Vec<PermissionMode> = loaded.iter().map(|p| p.mode).collect();
+    assert_eq!(
+        modes,
+        [
+            PermissionMode::Plan,
+            PermissionMode::ReadOnly,
+            PermissionMode::Auto
+        ]
+    );
+    assert_eq!(loaded[1].text, "second prompt\nwith a newline");
+    assert!(
+        loaded.iter().all(|p| !p.held),
+        "held is session-life state and is not persisted"
+    );
+
+    // Saving replaces the session's rows instead of appending.
+    let two = vec![
+        queued("q_d", "alpha", PermissionMode::Build),
+        queued("q_e", "beta", PermissionMode::Yolo),
+    ];
+    index.save_session_queue("thr_q1", &two).expect("save two");
+    let loaded = index.load_session_queue("thr_q1").expect("load two");
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded[0].id, "q_d");
+    assert_eq!(loaded[1].id, "q_e");
+
+    // A second session's queue is independent of the first.
+    index
+        .save_session_queue(
+            "thr_q2",
+            &[queued("q_f", "other session", PermissionMode::Plan)],
+        )
+        .expect("save other session");
+    assert_eq!(index.load_session_queue("thr_q1").expect("q1").len(), 2);
+    assert_eq!(index.load_session_queue("thr_q2").expect("q2").len(), 1);
+
+    // Deleting a session cascades to its queue rows and leaves the other session intact.
+    index.delete_session("thr_q1").expect("delete session");
+    assert!(
+        index
+            .load_session_queue("thr_q1")
+            .expect("q1 after delete")
+            .is_empty()
+    );
+    assert_eq!(
+        index.load_session_queue("thr_q2").expect("q2 still").len(),
+        1
+    );
+    assert_eq!(
+        index.integrity_check().expect("integrity check"),
+        "integrity_check: ok"
     );
 }

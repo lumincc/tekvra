@@ -14,7 +14,8 @@ use tekvra_core::SubagentEntry;
 use tekvra_protocol::tools::{TodoItem, TodoStatus};
 use tekvra_protocol::{
     ApprovalPrompt, ApprovalResolution, ApprovalScope, GrantLifetime, InputDeliveryMode,
-    KeymapSpec, PermissionMode, ScopeLadderOption, SessionCommand, SessionEvent, ToolOutput,
+    KeymapSpec, PermissionMode, QUEUE_MAX_ITEMS, QueueChange, QueueEdit, QueuedPrompt,
+    ScopeLadderOption, SessionCommand, SessionEvent, ToolOutput,
 };
 use tekvra_storage::RolloutRecord;
 use tekvra_tui::app::todo_status_segment;
@@ -1757,4 +1758,465 @@ fn todo_reminder_steering_event_renders_as_a_banner() {
         !screen.contains("[task]"),
         "reminder must not be labelled a task"
     );
+}
+
+// --- Phase 9: mid-turn message queue (`Up next`) -------------------------------------------
+
+fn queued(id: &str, text: &str, mode: PermissionMode, held: bool) -> QueuedPrompt {
+    QueuedPrompt {
+        id: id.to_string(),
+        text: text.to_string(),
+        mode,
+        held,
+    }
+}
+
+fn last_banner_tag(app: &TuiApp) -> Option<&str> {
+    app.main_transcript
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            TranscriptEntry::SystemBanner { tag, .. } => Some(tag.as_str()),
+            _ => None,
+        })
+}
+
+fn queue_overlay(app: &TuiApp) -> &tekvra_tui::QueueOverlayState {
+    match &app.overlay {
+        ActiveOverlay::Queue(queue) => queue,
+        other => panic!("expected /queue overlay, got {other:?}"),
+    }
+}
+
+fn start_turn(app: &mut TuiApp, thread_id: &str) {
+    app.apply_session_event(SessionEvent::TurnStarted {
+        thread_id: thread_id.to_string(),
+        turn_id: "turn_1".to_string(),
+    });
+}
+
+#[test]
+fn ctrl_n_while_running_queues_the_draft_without_a_user_message() {
+    let mut app = TuiApp::new("thr_q_01", "openai/gpt-5.4-codex", PermissionMode::Build);
+    start_turn(&mut app, "thr_q_01");
+    type_text(&mut app, "summarize later");
+    let cmd = app.handle_key(ctrl('n'));
+    assert_eq!(
+        cmd,
+        TuiCommand::Session(SessionCommand::SubmitInput {
+            prompt: "summarize later".to_string(),
+            delivery: InputDeliveryMode::Next,
+            images: Vec::new(),
+        })
+    );
+    assert!(app.input_buffer.is_empty());
+    assert!(
+        !app.main_transcript
+            .iter()
+            .any(|e| matches!(e, TranscriptEntry::UserMessage(t) if t == "summarize later")),
+        "queued prompts render as a user message only when the session sends them"
+    );
+    assert_eq!(last_banner(&app), Some("Up next (1): summarize later"));
+    assert_eq!(last_banner_tag(&app), Some("queue"));
+}
+
+#[test]
+fn ctrl_n_with_an_empty_draft_is_a_noop() {
+    let mut app = TuiApp::new("thr_q_02", "openai/gpt-5.4-codex", PermissionMode::Build);
+    start_turn(&mut app, "thr_q_02");
+    assert_eq!(app.handle_key(ctrl('n')), TuiCommand::Noop);
+    assert!(app.main_transcript.is_empty());
+}
+
+#[test]
+fn ctrl_n_while_idle_sends_next_and_renders_the_user_message() {
+    let mut app = TuiApp::new("thr_q_03", "openai/gpt-5.4-codex", PermissionMode::Build);
+    type_text(&mut app, "fresh prompt");
+    let cmd = app.handle_key(ctrl('n'));
+    assert_eq!(
+        cmd,
+        TuiCommand::Session(SessionCommand::SubmitInput {
+            prompt: "fresh prompt".to_string(),
+            delivery: InputDeliveryMode::Next,
+            images: Vec::new(),
+        })
+    );
+    assert!(matches!(
+        app.main_transcript.last(),
+        Some(TranscriptEntry::UserMessage(text)) if text == "fresh prompt"
+    ));
+}
+
+#[test]
+fn ctrl_n_runs_builtin_slash_commands_as_enter_does() {
+    let mut app = TuiApp::new("thr_q_04", "openai/gpt-5.4-codex", PermissionMode::Build);
+    start_turn(&mut app, "thr_q_04");
+    type_text(&mut app, "/mode plan");
+    let cmd = app.handle_key(ctrl('n'));
+    assert_eq!(
+        cmd,
+        TuiCommand::Session(SessionCommand::SetMode {
+            mode: PermissionMode::Plan
+        })
+    );
+}
+
+#[test]
+fn ctrl_n_queues_a_skill_prompt_as_next_without_an_optimistic_message() {
+    let mut app = TuiApp::new("thr_q_05", "openai/gpt-5.4-codex", PermissionMode::Build);
+    start_turn(&mut app, "thr_q_05");
+    type_text(&mut app, "/skill review audit");
+    let cmd = app.handle_key(ctrl('n'));
+    assert_eq!(
+        cmd,
+        TuiCommand::Session(SessionCommand::SubmitInput {
+            prompt: "/skill review audit".to_string(),
+            delivery: InputDeliveryMode::Next,
+            images: Vec::new(),
+        })
+    );
+    assert!(
+        !app.main_transcript
+            .iter()
+            .any(|e| matches!(e, TranscriptEntry::UserMessage(_)))
+    );
+    assert_eq!(last_banner(&app), Some("Up next (1): /skill review audit"));
+}
+
+#[test]
+fn ctrl_n_in_a_subagent_view_keeps_guide_steering() {
+    let mut app = TuiApp::new("thr_q_06", "openai/gpt-5.4-codex", PermissionMode::Build);
+    start_turn(&mut app, "thr_q_06");
+    app.viewing_subagent = Some("task_abc".to_string());
+    type_text(&mut app, "steer the worker");
+    assert_eq!(
+        app.handle_key(ctrl('n')),
+        TuiCommand::SteerSubagent {
+            task_id: "task_abc".to_string(),
+            prompt: "steer the worker".to_string(),
+            delivery: InputDeliveryMode::Guide,
+        }
+    );
+    assert!(app.queue.is_empty());
+}
+
+#[test]
+fn ctrl_n_oversized_draft_keeps_the_draft_and_dispatches_nothing() {
+    let mut app = TuiApp::new("thr_q_07", "openai/gpt-5.4-codex", PermissionMode::Build);
+    start_turn(&mut app, "thr_q_07");
+    let draft = "x".repeat(16 * 1024 + 1);
+    app.input_buffer = draft.clone();
+    app.cursor_byte_pos = draft.len();
+    assert_eq!(app.handle_key(ctrl('n')), TuiCommand::Noop);
+    assert_eq!(app.input_buffer, draft);
+    assert_eq!(last_banner_tag(&app), Some("error"));
+    assert!(last_banner(&app).is_some_and(|text| text.contains("16 KiB")));
+    assert!(app.queue.is_empty());
+}
+
+#[test]
+fn ctrl_n_with_a_full_queue_keeps_the_draft_and_dispatches_nothing() {
+    let mut app = TuiApp::new("thr_q_08", "openai/gpt-5.4-codex", PermissionMode::Build);
+    start_turn(&mut app, "thr_q_08");
+    app.queue = (0..QUEUE_MAX_ITEMS)
+        .map(|i| queued(&format!("q_{i}"), "queued", PermissionMode::Build, false))
+        .collect();
+    type_text(&mut app, "one more");
+    assert_eq!(app.handle_key(ctrl('n')), TuiCommand::Noop);
+    assert_eq!(app.input_buffer, "one more");
+    assert_eq!(last_banner_tag(&app), Some("error"));
+    let limit = QUEUE_MAX_ITEMS.to_string();
+    assert!(last_banner(&app).is_some_and(|text| text.contains(limit.as_str())));
+    assert_eq!(app.queue.len(), QUEUE_MAX_ITEMS);
+}
+
+#[test]
+fn queue_overlay_lists_order_modes_and_held_marker() {
+    let mut app = TuiApp::new("thr_q_10", "openai/gpt-5.4-codex", PermissionMode::Build);
+    app.queue = vec![
+        queued("q_1", "first prompt", PermissionMode::Plan, false),
+        queued("q_2", "second prompt", PermissionMode::Plan, false),
+        queued("q_3", "third prompt", PermissionMode::Build, true),
+    ];
+    assert_eq!(
+        submit_text(&mut app, "/queue", KeyModifiers::NONE),
+        TuiCommand::Noop
+    );
+    assert_eq!(queue_overlay(&app).items.len(), 3);
+    let screen = render_screen_text(&app, 200, 30);
+    assert!(screen.contains("Plan ⚠ now Build"), "{screen}");
+    assert!(screen.contains("[held]"), "{screen}");
+    assert!(screen.contains("Enter: edit"), "{screen}");
+    assert!(screen.contains("send now"), "{screen}");
+    assert!(
+        screen.find("first prompt").unwrap() < screen.find("second prompt").unwrap(),
+        "{screen}"
+    );
+}
+
+#[test]
+fn queue_overlay_enter_edits_a_prompt_and_esc_cancels() {
+    let mut app = TuiApp::new("thr_q_11", "openai/gpt-5.4-codex", PermissionMode::Build);
+    app.queue = vec![queued("q_1", "old text", PermissionMode::Build, false)];
+    submit_text(&mut app, "/queue", KeyModifiers::NONE);
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        TuiCommand::Noop
+    );
+    assert!(queue_overlay(&app).editing.is_some());
+    for _ in 0.."old text".len() {
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    }
+    // An empty buffer never saves: Enter keeps editing.
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        TuiCommand::Noop
+    );
+    assert!(queue_overlay(&app).editing.is_some());
+    type_text(&mut app, "new text");
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        TuiCommand::Session(SessionCommand::EditQueue {
+            edit: QueueEdit::Edit {
+                id: "q_1".to_string(),
+                text: "new text".to_string(),
+            },
+        })
+    );
+    assert!(queue_overlay(&app).editing.is_none());
+
+    // Esc cancels an edit without dispatching.
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    type_text(&mut app, "ignored");
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        TuiCommand::Noop
+    );
+    assert!(queue_overlay(&app).editing.is_none());
+    assert!(matches!(app.overlay, ActiveOverlay::Queue(_)));
+}
+
+#[test]
+fn queue_overlay_reorders_removes_holds_releases_and_sends() {
+    let mut app = TuiApp::new("thr_q_12", "openai/gpt-5.4-codex", PermissionMode::Build);
+    app.queue = vec![
+        queued("q_1", "A", PermissionMode::Build, false),
+        queued("q_2", "B", PermissionMode::Build, false),
+    ];
+    submit_text(&mut app, "/queue", KeyModifiers::NONE);
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)),
+        TuiCommand::Session(SessionCommand::EditQueue {
+            edit: QueueEdit::Move {
+                id: "q_1".to_string(),
+                position: 1,
+            },
+        })
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE)),
+        TuiCommand::Session(SessionCommand::EditQueue {
+            edit: QueueEdit::Move {
+                id: "q_2".to_string(),
+                position: 0,
+            },
+        })
+    );
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+        TuiCommand::Session(SessionCommand::EditQueue {
+            edit: QueueEdit::Remove {
+                id: "q_2".to_string(),
+            },
+        })
+    );
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE)),
+        TuiCommand::Session(SessionCommand::EditQueue {
+            edit: QueueEdit::Remove {
+                id: "q_2".to_string(),
+            },
+        })
+    );
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+        TuiCommand::Session(SessionCommand::EditQueue {
+            edit: QueueEdit::SetHeld {
+                id: "q_2".to_string(),
+                held: true,
+            },
+        })
+    );
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+        TuiCommand::Session(SessionCommand::EditQueue {
+            edit: QueueEdit::ReleaseHeld,
+        })
+    );
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)),
+        TuiCommand::Session(SessionCommand::EditQueue {
+            edit: QueueEdit::SendNow {
+                id: "q_2".to_string(),
+            },
+        })
+    );
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        TuiCommand::Noop
+    );
+    assert!(matches!(app.overlay, ActiveOverlay::None));
+}
+
+#[test]
+fn queue_overlay_rejects_noop_moves_at_the_ends() {
+    let mut app = TuiApp::new("thr_q_13", "openai/gpt-5.4-codex", PermissionMode::Build);
+    app.queue = vec![
+        queued("q_1", "A", PermissionMode::Build, false),
+        queued("q_2", "B", PermissionMode::Build, false),
+    ];
+    submit_text(&mut app, "/queue", KeyModifiers::NONE);
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE)),
+        TuiCommand::Noop
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)),
+        TuiCommand::Noop
+    );
+}
+
+#[test]
+fn queue_slash_text_appends_like_ctrl_n() {
+    let mut app = TuiApp::new("thr_q_14", "openai/gpt-5.4-codex", PermissionMode::Build);
+    start_turn(&mut app, "thr_q_14");
+    assert_eq!(
+        submit_text(&mut app, "/queue run the linter", KeyModifiers::NONE),
+        TuiCommand::Session(SessionCommand::SubmitInput {
+            prompt: "run the linter".to_string(),
+            delivery: InputDeliveryMode::Next,
+            images: Vec::new(),
+        })
+    );
+    assert_eq!(last_banner(&app), Some("Up next (1): run the linter"));
+}
+
+#[test]
+fn queue_overlay_tracks_snapshots_and_clamps_the_selection() {
+    let mut app = TuiApp::new("thr_q_15", "openai/gpt-5.4-codex", PermissionMode::Build);
+    app.apply_session_event(SessionEvent::QueueUpdated {
+        thread_id: "thr_q_15".to_string(),
+        items: vec![queued("q_1", "A", PermissionMode::Build, false)],
+        change: QueueChange::Changed,
+    });
+    submit_text(&mut app, "/queue", KeyModifiers::NONE);
+    assert_eq!(queue_overlay(&app).items.len(), 1);
+    app.apply_session_event(SessionEvent::QueueUpdated {
+        thread_id: "thr_q_15".to_string(),
+        items: vec![
+            queued("q_1", "A", PermissionMode::Build, false),
+            queued("q_2", "B", PermissionMode::Build, false),
+        ],
+        change: QueueChange::Changed,
+    });
+    assert_eq!(queue_overlay(&app).items.len(), 2);
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(queue_overlay(&app).selected, 1);
+    app.apply_session_event(SessionEvent::QueueUpdated {
+        thread_id: "thr_q_15".to_string(),
+        items: vec![queued("q_1", "A", PermissionMode::Build, false)],
+        change: QueueChange::Changed,
+    });
+    assert_eq!(queue_overlay(&app).items.len(), 1);
+    assert_eq!(queue_overlay(&app).selected, 0);
+}
+
+#[test]
+fn queue_visibility_status_bar_composer_help_and_completion() {
+    let mut app = TuiApp::new("thr_q_20", "openai/gpt-5.4-codex", PermissionMode::Build);
+    start_turn(&mut app, "thr_q_20");
+    app.queue = vec![
+        queued("q_1", "A", PermissionMode::Build, false),
+        queued("q_2", "B", PermissionMode::Build, false),
+        queued("q_3", "C", PermissionMode::Build, true),
+    ];
+    let screen = render_screen_text(&app, 240, 30);
+    assert!(screen.contains("queue 3"), "{screen}");
+    assert!(screen.contains("held 1"), "{screen}");
+    assert!(screen.contains("Ctrl-N: Up next"), "{screen}");
+
+    type_text(&mut app, "/q");
+    let popup = app.completion.as_ref().expect("slash completion popup");
+    assert!(
+        popup.candidates.iter().any(|c| c.label == "/queue"),
+        "{:?}",
+        popup.candidates
+    );
+    app.completion = None;
+    app.input_buffer.clear();
+    app.cursor_byte_pos = 0;
+    submit_text(&mut app, "/help", KeyModifiers::NONE);
+    let help = last_banner(&app).expect("help banner");
+    assert!(help.contains("/queue"), "{help}");
+}
+
+#[test]
+fn queue_sent_and_held_events_render_one_message_and_a_banner() {
+    let mut app = TuiApp::new("thr_q_21", "openai/gpt-5.4-codex", PermissionMode::Build);
+    app.apply_session_event(SessionEvent::QueueUpdated {
+        thread_id: "thr_q_21".to_string(),
+        items: vec![queued("q_2", "B", PermissionMode::Build, false)],
+        change: QueueChange::Sent {
+            text: "A".to_string(),
+        },
+    });
+    let screen = render_screen_text(&app, 160, 30);
+    assert_eq!(screen.matches("› A").count(), 1, "{screen}");
+    assert_eq!(app.queue.len(), 1);
+
+    app.apply_session_event(SessionEvent::QueueUpdated {
+        thread_id: "thr_q_21".to_string(),
+        items: vec![
+            queued("q_2", "B", PermissionMode::Build, true),
+            queued("q_3", "C", PermissionMode::Build, true),
+        ],
+        change: QueueChange::Held,
+    });
+    assert_eq!(
+        last_banner(&app),
+        Some("2 queued prompts are held — `/queue` to review")
+    );
+    let screen = render_screen_text(&app, 240, 30);
+    assert!(screen.contains("held 2"), "{screen}");
+    assert!(!app.turn_running);
+}
+
+#[test]
+fn load_queue_banners_held_prompts_without_starting_a_turn() {
+    let mut app = TuiApp::new("thr_q_22", "openai/gpt-5.4-codex", PermissionMode::Build);
+    app.load_queue(&[
+        queued("q_1", "A", PermissionMode::Build, true),
+        queued("q_2", "B", PermissionMode::Build, true),
+    ]);
+    assert_eq!(app.queue.len(), 2);
+    assert!(!app.turn_running);
+    assert_eq!(
+        last_banner(&app),
+        Some("2 held prompts from a previous session — `/queue` to review (`a` releases all)")
+    );
+    let screen = render_screen_text(&app, 240, 30);
+    assert!(screen.contains("held 2"), "{screen}");
+}
+
+#[test]
+fn turn_refused_renders_a_warning_banner() {
+    let mut app = TuiApp::new("thr_q_23", "openai/gpt-5.4-codex", PermissionMode::Build);
+    app.apply_session_event(SessionEvent::TurnRefused {
+        thread_id: "thr_q_23".to_string(),
+        reason: "Spend cap reached: $5.00 of $5.00".to_string(),
+    });
+    assert_eq!(last_banner_tag(&app), Some("warning"));
+    assert_eq!(last_banner(&app), Some("Spend cap reached: $5.00 of $5.00"));
 }

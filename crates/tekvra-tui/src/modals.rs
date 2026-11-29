@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use tekvra_core::SubagentEntry;
 use tekvra_protocol::{
-    ApprovalPrompt, ApprovalResolution, GrantLifetime, InputDeliveryMode, RevertScope,
+    ApprovalPrompt, ApprovalResolution, GrantLifetime, InputDeliveryMode, QueueEdit, QueuedPrompt,
+    RevertScope,
 };
 use tekvra_storage::{FilePreImage, HistorySearchHit, SessionSummary, SnapshotManifest};
 
@@ -307,6 +308,232 @@ impl SessionsOverlayState {
     }
 }
 
+/// Inline editor draft for one queued prompt in the `/queue` overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueEditDraft {
+    /// Id of the prompt being edited.
+    pub id: String,
+    /// Editable text buffer.
+    pub buffer: String,
+    /// UTF-8 char-aligned byte cursor position within `buffer`.
+    pub cursor: usize,
+}
+
+impl QueueEditDraft {
+    /// Starts editing `text` for prompt `id`, with the cursor at the end.
+    #[must_use]
+    pub fn new(id: impl Into<String>, text: impl Into<String>) -> Self {
+        let buffer = text.into();
+        let cursor = buffer.len();
+        Self {
+            id: id.into(),
+            buffer,
+            cursor,
+        }
+    }
+
+    /// Inserts `ch` at the cursor and advances past it.
+    pub fn insert_char(&mut self, ch: char) {
+        let pos = self.cursor.min(self.buffer.len());
+        let pos = floor_char_boundary(&self.buffer, pos);
+        self.buffer.insert(pos, ch);
+        self.cursor = pos + ch.len_utf8();
+    }
+
+    /// Removes the character before the cursor, if any.
+    pub fn backspace(&mut self) {
+        let pos = floor_char_boundary(&self.buffer, self.cursor.min(self.buffer.len()));
+        if let Some((start, _)) = self.buffer[..pos].char_indices().next_back() {
+            self.buffer.remove(start);
+            self.cursor = start;
+        }
+    }
+
+    /// Removes the character after the cursor, if any.
+    pub fn delete(&mut self) {
+        let pos = floor_char_boundary(&self.buffer, self.cursor.min(self.buffer.len()));
+        if self.buffer[pos..].chars().next().is_some() {
+            self.buffer.remove(pos);
+        }
+    }
+
+    /// Moves the cursor one character left.
+    pub fn move_left(&mut self) {
+        let pos = floor_char_boundary(&self.buffer, self.cursor.min(self.buffer.len()));
+        if let Some((start, _)) = self.buffer[..pos].char_indices().next_back() {
+            self.cursor = start;
+        }
+    }
+
+    /// Moves the cursor one character right.
+    pub fn move_right(&mut self) {
+        let pos = floor_char_boundary(&self.buffer, self.cursor.min(self.buffer.len()));
+        if let Some(ch) = self.buffer[pos..].chars().next() {
+            self.cursor = pos + ch.len_utf8();
+        }
+    }
+
+    /// Moves the cursor to the start of the buffer.
+    pub fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    /// Moves the cursor to the end of the buffer.
+    pub fn move_end(&mut self) {
+        self.cursor = self.buffer.len();
+    }
+
+    /// Returns the `Edit` request for the current buffer, or `None` when the trimmed text is
+    /// empty (an empty prompt is never saved).
+    #[must_use]
+    pub fn save(&self) -> Option<QueueEdit> {
+        let text = self.buffer.trim();
+        (!text.is_empty()).then(|| QueueEdit::Edit {
+            id: self.id.clone(),
+            text: text.to_string(),
+        })
+    }
+}
+
+fn floor_char_boundary(text: &str, mut pos: usize) -> usize {
+    while pos > 0 && !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+/// Interactive state for the `/queue` message-queue overlay.
+#[derive(Debug, Clone)]
+pub struct QueueOverlayState {
+    /// Full ordered queue snapshot mirrored from the session.
+    pub items: Vec<QueuedPrompt>,
+    /// Highlighted row.
+    pub selected: usize,
+    /// Inline editor for the selected prompt, when open.
+    pub editing: Option<QueueEditDraft>,
+}
+
+impl QueueOverlayState {
+    /// Creates a [`QueueOverlayState`] from the current queue snapshot.
+    #[must_use]
+    pub fn new(items: Vec<QueuedPrompt>) -> Self {
+        Self {
+            items,
+            selected: 0,
+            editing: None,
+        }
+    }
+
+    /// Applies a fresh full snapshot, clamping the selection and dropping an editor whose prompt
+    /// is no longer queued.
+    pub fn apply_snapshot(&mut self, items: Vec<QueuedPrompt>) {
+        self.items = items;
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|draft| !self.items.iter().any(|item| item.id == draft.id))
+        {
+            self.editing = None;
+        }
+        self.clamp_selection();
+    }
+
+    fn clamp_selection(&mut self) {
+        if self.items.is_empty() {
+            self.selected = 0;
+        } else if self.selected >= self.items.len() {
+            self.selected = self.items.len() - 1;
+        }
+    }
+
+    /// Returns the highlighted prompt, if any.
+    #[must_use]
+    pub fn selected_item(&self) -> Option<&QueuedPrompt> {
+        self.items.get(self.selected)
+    }
+
+    /// Moves the selection down (wrapping).
+    pub fn next(&mut self) {
+        if !self.items.is_empty() {
+            self.selected = (self.selected + 1) % self.items.len();
+        }
+    }
+
+    /// Moves the selection up (wrapping).
+    pub fn prev(&mut self) {
+        if !self.items.is_empty() {
+            self.selected = if self.selected == 0 {
+                self.items.len() - 1
+            } else {
+                self.selected - 1
+            };
+        }
+    }
+
+    /// Opens the inline editor on the selected prompt; `false` when the queue is empty.
+    pub fn begin_edit(&mut self) -> bool {
+        let Some(item) = self.selected_item() else {
+            return false;
+        };
+        self.editing = Some(QueueEditDraft::new(item.id.clone(), item.text.clone()));
+        true
+    }
+
+    /// Moves the selected prompt one position up (no-op at the top).
+    #[must_use]
+    pub fn move_up(&self) -> Option<QueueEdit> {
+        if self.selected == 0 {
+            return None;
+        }
+        let item = self.selected_item()?;
+        Some(QueueEdit::Move {
+            id: item.id.clone(),
+            position: u32::try_from(self.selected - 1).ok()?,
+        })
+    }
+
+    /// Moves the selected prompt one position down (no-op at the bottom).
+    #[must_use]
+    pub fn move_down(&self) -> Option<QueueEdit> {
+        if self.selected + 1 >= self.items.len() {
+            return None;
+        }
+        let item = self.selected_item()?;
+        Some(QueueEdit::Move {
+            id: item.id.clone(),
+            position: u32::try_from(self.selected + 1).ok()?,
+        })
+    }
+
+    /// Removes the selected prompt.
+    #[must_use]
+    pub fn remove_selected(&self) -> Option<QueueEdit> {
+        let item = self.selected_item()?;
+        Some(QueueEdit::Remove {
+            id: item.id.clone(),
+        })
+    }
+
+    /// Toggles the selected prompt's held flag.
+    #[must_use]
+    pub fn toggle_held_selected(&self) -> Option<QueueEdit> {
+        let item = self.selected_item()?;
+        Some(QueueEdit::SetHeld {
+            id: item.id.clone(),
+            held: !item.held,
+        })
+    }
+
+    /// Sends the selected prompt now.
+    #[must_use]
+    pub fn send_now_selected(&self) -> Option<QueueEdit> {
+        let item = self.selected_item()?;
+        Some(QueueEdit::SendNow {
+            id: item.id.clone(),
+        })
+    }
+}
+
 /// Kind of active inline composer completion popup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionKind {
@@ -433,6 +660,11 @@ pub const BUILTIN_SLASH_COMMANDS: &[BuiltinSlashCommand] = &[
         "Print the project memory path and content",
     ),
     ("tasks", "", "Switch or steer active subagents (Ctrl-X)"),
+    (
+        "queue",
+        "[text]",
+        "Review, edit, reorder, hold, or send queued prompts (Ctrl-N adds)",
+    ),
     (
         "mcp",
         "[status | login <server> | logout <server>]",

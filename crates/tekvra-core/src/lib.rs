@@ -6,6 +6,7 @@ pub mod context;
 pub mod frame;
 pub mod goal_and_review;
 pub mod hooks;
+pub mod queue;
 pub mod session;
 pub mod skills;
 pub mod steering;
@@ -23,6 +24,7 @@ pub use goal_and_review::{
     GoalVerdict, ReviewOutcome, ReviewTarget, collect_review_diff, evaluate_goal, run_code_review,
 };
 pub use hooks::{HookEvent, HookEventPayload, HookOutcome};
+pub use queue::{MessageQueue, QueueError};
 pub use session::{
     PluginToolExecutor, SessionBootstrap, SessionHandle, SessionRuntimeState, spawn_session,
 };

@@ -73,6 +73,80 @@ impl TokenUsage {
     }
 }
 
+/// Maximum number of prompts a session's message queue holds at once.
+pub const QUEUE_MAX_ITEMS: usize = 32;
+
+/// Maximum UTF-8 byte length of one queued prompt's text.
+pub const QUEUE_MAX_ITEM_BYTES: usize = 16 * 1024;
+
+/// One user prompt waiting in a session's message queue ("Up next").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedPrompt {
+    /// Stable queue-local id (`q_<uuidv7 simple>`), minted when the prompt is queued.
+    pub id: String,
+    /// Prompt text as submitted; expanded only when it runs as a user turn.
+    pub text: String,
+    /// Permission mode current when the prompt was queued (display-only).
+    pub mode: PermissionMode,
+    /// Whether the prompt is held: it never drains on its own until released.
+    pub held: bool,
+}
+
+/// A user-driven mutation of a session's message queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum QueueEdit {
+    /// Replace a queued prompt's text.
+    Edit {
+        /// Target queued prompt id.
+        id: String,
+        /// Replacement text.
+        text: String,
+    },
+    /// Move a queued prompt to a zero-based position (clamped to the queue bounds).
+    Move {
+        /// Target queued prompt id.
+        id: String,
+        /// Destination position.
+        position: u32,
+    },
+    /// Remove a queued prompt.
+    Remove {
+        /// Target queued prompt id.
+        id: String,
+    },
+    /// Set or clear one prompt's held flag.
+    SetHeld {
+        /// Target queued prompt id.
+        id: String,
+        /// New held flag.
+        held: bool,
+    },
+    /// Clear the held flag on every held prompt.
+    ReleaseHeld,
+    /// Send one queued prompt now: remove it and send when idle, else clear held and move it to
+    /// the front.
+    SendNow {
+        /// Target queued prompt id.
+        id: String,
+    },
+}
+
+/// Why a [`SessionEvent::QueueUpdated`] snapshot was published.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueChange {
+    /// Any edit, reorder, removal, or held-flag change.
+    Changed,
+    /// Prompts became held after an interrupt, a failure, or a spend-cap refusal.
+    Held,
+    /// A prompt left the queue to run as the next user turn.
+    Sent {
+        /// Text of the prompt that started running.
+        text: String,
+    },
+}
+
 /// Commands accepted by a live `SessionHandle` actor in `tekvra-core`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -86,6 +160,11 @@ pub enum SessionCommand {
         /// Multimodal image attachments appended after the prompt text part.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<InputImage>,
+    },
+    /// Mutate the session's message queue (edit, move, remove, hold, release, send now).
+    EditQueue {
+        /// Queue mutation to apply.
+        edit: QueueEdit,
     },
     /// Interrupt the currently running turn.
     InterruptTurn,
@@ -314,6 +393,15 @@ pub enum SessionEvent {
         removed: Vec<String>,
         /// Project-scope skill count withheld until the folder is trusted.
         withheld: usize,
+    },
+    /// A session message-queue snapshot after a change (always the full ordered queue).
+    QueueUpdated {
+        /// Session/thread id.
+        thread_id: String,
+        /// Full ordered queue snapshot.
+        items: Vec<QueuedPrompt>,
+        /// What caused this snapshot.
+        change: QueueChange,
     },
     /// Turn finished (`completed`, `interrupted`, `failed`).
     TurnCompleted {

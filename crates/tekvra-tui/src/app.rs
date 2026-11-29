@@ -29,7 +29,8 @@ use tekvra_core::{ReviewTarget, SessionHandle, SubagentEntry};
 use tekvra_protocol::tools::{TodoItem, TodoStatus};
 use tekvra_protocol::{
     ApprovalResolution, InputDeliveryMode, KeyChord, KeySpec, KeymapSpec, PermissionMode,
-    RevertScope, ReviewFinding, SessionCommand, SessionEvent, TokenUsage, ToolOutput,
+    QUEUE_MAX_ITEM_BYTES, QUEUE_MAX_ITEMS, QueueChange, QueueEdit, QueuedPrompt, RevertScope,
+    ReviewFinding, SessionCommand, SessionEvent, TokenUsage, ToolOutput,
 };
 use tekvra_storage::{RolloutRecord, StateIndex, WorkspaceSnapshotStore};
 
@@ -38,9 +39,9 @@ use crate::cards::{ToolCardState, render_tool_card, truncate_chars};
 use crate::markdown::render_markdown_lines;
 use crate::modals::{
     ApprovalModalState, BUILTIN_SLASH_COMMANDS, CompletionKind, CompletionPopupState,
-    ModelPickerState, QuestionModalState, RevertOverlayState, SearchOverlayState,
-    SessionsOverlayState, TasksOverlayState, TrustUiCommand, build_completion_popup,
-    is_excluded_mention_path,
+    ModelPickerState, QuestionModalState, QueueOverlayState, RevertOverlayState,
+    SearchOverlayState, SessionsOverlayState, TasksOverlayState, TrustUiCommand,
+    build_completion_popup, is_excluded_mention_path,
 };
 
 /// Single entry in the TUI transcript view (main session or subagent).
@@ -87,6 +88,19 @@ pub enum ActiveOverlay {
     Question(QuestionModalState),
     /// `/model` interactive fuzzy model picker.
     ModelPicker(ModelPickerState),
+    /// `/queue` queued-prompt editor overlay.
+    Queue(QueueOverlayState),
+}
+
+/// Composer placement selected when a line is submitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitPlacement {
+    /// Plain `Enter`: `Guide` while a turn runs, `Next` when idle.
+    Default,
+    /// `Alt-Enter`: `Replace` while a turn runs, `Next` when idle.
+    Replace,
+    /// `Ctrl-N`: `Next` delivery (joins the session queue while a turn runs).
+    UpNext,
 }
 
 /// High-level command emitted by [`TuiApp::handle_key`] to be executed by the async host loop.
@@ -347,6 +361,8 @@ pub struct TuiApp {
     pub completion: Option<CompletionPopupState>,
     /// Active modal overlay.
     pub overlay: ActiveOverlay,
+    /// Mirrored session message queue (`Next` prompts waiting behind the running turn).
+    pub queue: Vec<QueuedPrompt>,
 }
 
 impl TuiApp {
@@ -381,6 +397,7 @@ impl TuiApp {
             context_window: 0,
             completion: None,
             overlay: ActiveOverlay::None,
+            queue: Vec::new(),
         }
     }
 
@@ -473,6 +490,25 @@ impl TuiApp {
         self.scroll_offset = 0;
         self.selected_tool_card = None;
         self.main_transcript = rollout_records_to_entries(records);
+    }
+
+    /// Mirrors a session queue snapshot taken at startup or after a session switch.
+    ///
+    /// Restored prompts are held by the session; when any are, a banner points at `/queue`.
+    pub fn load_queue(&mut self, items: &[QueuedPrompt]) {
+        self.queue = items.to_vec();
+        if let ActiveOverlay::Queue(overlay) = &mut self.overlay {
+            overlay.apply_snapshot(self.queue.clone());
+        }
+        let held = self.queue.iter().filter(|item| item.held).count();
+        if held > 0 {
+            self.main_transcript.push(TranscriptEntry::SystemBanner {
+                tag: "queue".to_string(),
+                text: format!(
+                    "{held} held prompts from a previous session — `/queue` to review (`a` releases all)"
+                ),
+            });
+        }
     }
 
     fn clamped_cursor(&self) -> usize {
@@ -817,6 +853,36 @@ impl TuiApp {
                 ..
             } if !is_subagent => {
                 self.apply_mcp_progress(&server, &tool, progress, total, message.as_deref());
+            }
+            SessionEvent::QueueUpdated { items, change, .. } if !is_subagent => {
+                self.queue = items;
+                if let ActiveOverlay::Queue(overlay) = &mut self.overlay {
+                    overlay.apply_snapshot(self.queue.clone());
+                }
+                match change {
+                    QueueChange::Sent { text } => {
+                        self.main_transcript
+                            .push(TranscriptEntry::UserMessage(text));
+                    }
+                    QueueChange::Held => {
+                        let held = self.queue.iter().filter(|item| item.held).count();
+                        if held > 0 {
+                            self.main_transcript.push(TranscriptEntry::SystemBanner {
+                                tag: "queue".to_string(),
+                                text: format!(
+                                    "{held} queued prompts are held — `/queue` to review"
+                                ),
+                            });
+                        }
+                    }
+                    QueueChange::Changed => {}
+                }
+            }
+            SessionEvent::TurnRefused { reason, .. } if !is_subagent => {
+                self.main_transcript.push(TranscriptEntry::SystemBanner {
+                    tag: "warning".to_string(),
+                    text: reason,
+                });
             }
             _ => {}
         }
@@ -1186,6 +1252,98 @@ impl TuiApp {
                 }
                 _ => TuiCommand::Noop,
             },
+            ActiveOverlay::Queue(queue) => {
+                if let Some(mut draft) = queue.editing.take() {
+                    match key.code {
+                        KeyCode::Esc => TuiCommand::Noop,
+                        KeyCode::Enter => match draft.save() {
+                            Some(edit) => TuiCommand::Session(SessionCommand::EditQueue { edit }),
+                            None => {
+                                // An empty prompt is never saved; keep editing.
+                                queue.editing = Some(draft);
+                                TuiCommand::Noop
+                            }
+                        },
+                        KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            draft.insert_char('\n');
+                            queue.editing = Some(draft);
+                            TuiCommand::Noop
+                        }
+                        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            draft.insert_char(ch);
+                            queue.editing = Some(draft);
+                            TuiCommand::Noop
+                        }
+                        KeyCode::Backspace => {
+                            draft.backspace();
+                            queue.editing = Some(draft);
+                            TuiCommand::Noop
+                        }
+                        KeyCode::Delete => {
+                            draft.delete();
+                            queue.editing = Some(draft);
+                            TuiCommand::Noop
+                        }
+                        KeyCode::Left => {
+                            draft.move_left();
+                            queue.editing = Some(draft);
+                            TuiCommand::Noop
+                        }
+                        KeyCode::Right => {
+                            draft.move_right();
+                            queue.editing = Some(draft);
+                            TuiCommand::Noop
+                        }
+                        KeyCode::Home => {
+                            draft.move_home();
+                            queue.editing = Some(draft);
+                            TuiCommand::Noop
+                        }
+                        KeyCode::End => {
+                            draft.move_end();
+                            queue.editing = Some(draft);
+                            TuiCommand::Noop
+                        }
+                        _ => {
+                            queue.editing = Some(draft);
+                            TuiCommand::Noop
+                        }
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc => {
+                            self.overlay = ActiveOverlay::None;
+                            TuiCommand::Noop
+                        }
+                        KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            TuiCommand::Noop
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            queue.prev();
+                            TuiCommand::Noop
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            queue.next();
+                            TuiCommand::Noop
+                        }
+                        KeyCode::Enter => {
+                            queue.begin_edit();
+                            TuiCommand::Noop
+                        }
+                        KeyCode::Char('u') => queue_edit_command(queue.move_up()),
+                        KeyCode::Char('d') => queue_edit_command(queue.move_down()),
+                        KeyCode::Char('x') | KeyCode::Delete => {
+                            queue_edit_command(queue.remove_selected())
+                        }
+                        KeyCode::Tab => queue_edit_command(queue.toggle_held_selected()),
+                        KeyCode::Char('a') => TuiCommand::Session(SessionCommand::EditQueue {
+                            edit: QueueEdit::ReleaseHeld,
+                        }),
+                        KeyCode::Char('s') => queue_edit_command(queue.send_now_selected()),
+                        _ => TuiCommand::Noop,
+                    }
+                }
+            }
             ActiveOverlay::None => self.handle_normal_key(key),
         }
     }
@@ -1237,6 +1395,17 @@ impl TuiApp {
             self.insert_char_at_cursor('\n');
             return TuiCommand::Noop;
         }
+        // `Ctrl-N` queues the draft as the next user turn (`Up next`), mirroring `Enter`.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('n') {
+            self.completion = None;
+            let submitted = std::mem::take(&mut self.input_buffer);
+            self.cursor_byte_pos = 0;
+            let trimmed = submitted.trim();
+            if trimmed.is_empty() {
+                return TuiCommand::Noop;
+            }
+            return self.dispatch_slash_input(trimmed, SubmitPlacement::UpNext);
+        }
         if key.code == KeyCode::Enter
             && !self.turn_running
             && (key.modifiers.contains(KeyModifiers::ALT)
@@ -1250,7 +1419,7 @@ impl TuiApp {
         // touching the composer draft (open overlays never reach this handler).
         if let Some(spec) = self.match_keymap(key) {
             self.completion = None;
-            return self.dispatch_slash_input(&spec.command, false);
+            return self.dispatch_slash_input(&spec.command, SubmitPlacement::Default);
         }
 
         // Inline `/` and `@file` fuzzy completion popup keyboard navigation
@@ -1329,16 +1498,21 @@ impl TuiApp {
                 if trimmed.is_empty() {
                     return TuiCommand::Noop;
                 }
-                self.dispatch_slash_input(trimmed, key.modifiers.contains(KeyModifiers::ALT))
+                let placement = if key.modifiers.contains(KeyModifiers::ALT) {
+                    SubmitPlacement::Replace
+                } else {
+                    SubmitPlacement::Default
+                };
+                self.dispatch_slash_input(trimmed, placement)
             }
             _ => TuiCommand::Noop,
         }
     }
 
     /// Dispatches one trimmed composer line exactly as pressing <Enter> would: built-in slash
-    /// commands, plugin commands, steering, or a new prompt (`alt` selects Alt+Enter delivery).
-    /// Shared with plugin keymaps, which dispatch a bound command without touching the draft.
-    fn dispatch_slash_input(&mut self, trimmed: &str, alt: bool) -> TuiCommand {
+    /// commands, plugin commands, steering, or a new prompt (`placement` selects Enter, Alt+Enter,
+    /// or Ctrl-N delivery). Shared with plugin keymaps, which pass [`SubmitPlacement::Default`].
+    fn dispatch_slash_input(&mut self, trimmed: &str, placement: SubmitPlacement) -> TuiCommand {
         if trimmed.is_empty() {
             return TuiCommand::Noop;
         }
@@ -1351,6 +1525,14 @@ impl TuiApp {
                 text: self.help_text(),
             });
             return TuiCommand::Noop;
+        }
+        if trimmed == "/queue" || trimmed.starts_with("/queue ") {
+            let arg = trimmed.strip_prefix("/queue").unwrap_or_default().trim();
+            if arg.is_empty() {
+                self.overlay = ActiveOverlay::Queue(QueueOverlayState::new(self.queue.clone()));
+                return TuiCommand::Noop;
+            }
+            return self.dispatch_slash_input(arg, SubmitPlacement::UpNext);
         }
         if trimmed == "/sessions" || trimmed == "/resume" {
             return TuiCommand::OpenSessionsOverlay;
@@ -1598,18 +1780,7 @@ impl TuiApp {
                 });
                 return TuiCommand::Noop;
             }
-            self.main_transcript
-                .push(TranscriptEntry::UserMessage(trimmed.to_string()));
-            let delivery = if self.turn_running {
-                InputDeliveryMode::Guide
-            } else {
-                InputDeliveryMode::Next
-            };
-            return TuiCommand::Session(SessionCommand::SubmitInput {
-                prompt: trimmed.to_string(),
-                delivery,
-                images: Vec::new(),
-            });
+            return self.submit_prompt(trimmed, placement);
         }
         if let Some(after_slash) = trimmed.strip_prefix('/') {
             let mut parts = after_slash.splitn(2, char::is_whitespace);
@@ -1637,22 +1808,84 @@ impl TuiApp {
             };
         }
 
+        self.submit_prompt(trimmed, placement)
+    }
+
+    /// Dispatches one user prompt with `placement`.
+    ///
+    /// `UpNext` while a turn runs joins the session message queue: no optimistic user message is
+    /// pushed (the session announces the prompt when it starts), the queue bounds are pre-checked
+    /// against the mirrored snapshot (a failure keeps the draft), and a `[queue]` banner confirms
+    /// the placement. Every other placement mirrors `Enter`/`Alt-Enter` as before.
+    fn submit_prompt(&mut self, text: &str, placement: SubmitPlacement) -> TuiCommand {
+        if self.turn_running && placement == SubmitPlacement::UpNext {
+            if !self.queue_up_next_precheck(text) {
+                return TuiCommand::Noop;
+            }
+            let position = self.queue.len() + 1;
+            self.main_transcript.push(TranscriptEntry::SystemBanner {
+                tag: "queue".to_string(),
+                text: format!("Up next ({position}): {}", truncate_chars(text, 80)),
+            });
+            return TuiCommand::Session(SessionCommand::SubmitInput {
+                prompt: text.to_string(),
+                delivery: InputDeliveryMode::Next,
+                images: Vec::new(),
+            });
+        }
         self.main_transcript
-            .push(TranscriptEntry::UserMessage(trimmed.to_string()));
+            .push(TranscriptEntry::UserMessage(text.to_string()));
         let delivery = if self.turn_running {
-            if alt {
-                InputDeliveryMode::Replace
-            } else {
-                InputDeliveryMode::Guide
+            match placement {
+                SubmitPlacement::Replace => InputDeliveryMode::Replace,
+                SubmitPlacement::Default | SubmitPlacement::UpNext => InputDeliveryMode::Guide,
             }
         } else {
             InputDeliveryMode::Next
         };
         TuiCommand::Session(SessionCommand::SubmitInput {
-            prompt: trimmed.to_string(),
+            prompt: text.to_string(),
             delivery,
             images: Vec::new(),
         })
+    }
+
+    /// Pre-checks the queue bounds for an `Up next` submission against the mirrored snapshot.
+    /// On failure pushes an `[error]` banner, restores the draft, and returns `false`.
+    fn queue_up_next_precheck(&mut self, text: &str) -> bool {
+        if text.len() > QUEUE_MAX_ITEM_BYTES {
+            self.main_transcript
+                .push(TranscriptEntry::SystemBanner {
+                    tag: "error".to_string(),
+                    text: format!(
+                        "Up next failed: the prompt is {} bytes, over the {} KiB queue limit. The draft was kept.",
+                        text.len(),
+                        QUEUE_MAX_ITEM_BYTES / 1024
+                    ),
+                });
+            self.restore_draft(text);
+            return false;
+        }
+        if self.queue.len() >= QUEUE_MAX_ITEMS {
+            self.main_transcript
+                .push(TranscriptEntry::SystemBanner {
+                    tag: "error".to_string(),
+                    text: format!(
+                        "Up next failed: the queue already holds {} prompts (limit {}). The draft was kept.",
+                        self.queue.len(),
+                        QUEUE_MAX_ITEMS
+                    ),
+                });
+            self.restore_draft(text);
+            return false;
+        }
+        true
+    }
+
+    fn restore_draft(&mut self, text: &str) {
+        self.input_buffer = text.to_string();
+        self.cursor_byte_pos = self.input_buffer.len();
+        self.refresh_completions();
     }
 
     /// Plugin binding for `key`, if any: the last registration whose mode matches the composer
@@ -1698,7 +1931,7 @@ impl TuiApp {
             }
         }
         text.push_str(
-            " Keys: @file & / completion (Tab/Up/Down), Left/Right/Home/End/Delete, Ctrl-J newline, Shift-Tab cycle mode, r/Ctrl-O Raw/Filtered",
+            " Keys: @file & / completion (Tab/Up/Down), Left/Right/Home/End/Delete, Ctrl-J newline, Ctrl-N queue Up next, Shift-Tab cycle mode, r/Ctrl-O Raw/Filtered",
         );
         if !self.keymaps.is_empty() {
             let keys: Vec<String> = self
@@ -1743,6 +1976,7 @@ impl TuiApp {
             ActiveOverlay::Revert(rev) => self.render_revert_modal(frame, rev),
             ActiveOverlay::Question(modal) => self.render_question_modal(frame, modal),
             ActiveOverlay::ModelPicker(picker) => self.render_model_picker(frame, picker),
+            ActiveOverlay::Queue(queue) => self.render_queue_modal(frame, queue),
         }
     }
 
@@ -1757,6 +1991,14 @@ impl TuiApp {
             .map(|g| format!(" | GOAL:{g}"))
             .unwrap_or_default();
         let todo_badge = todo_status_segment(&self.current_todos(), self.turn_running);
+        let held = self.queue.iter().filter(|item| item.held).count();
+        let queue_badge = if self.queue.is_empty() {
+            String::new()
+        } else if held > 0 {
+            format!(" | queue {} | held {held}", self.queue.len())
+        } else {
+            format!(" | queue {}", self.queue.len())
+        };
         let ctx_pct = if self.context_window > 0 {
             format!(
                 " | ctx {:.0}%",
@@ -1768,7 +2010,7 @@ impl TuiApp {
             String::new()
         };
         let status_text = format!(
-            " TEKVRA | {} | mode={:?} | model={} | in={} (cache {:.0}%) out={} ${:.4}{ctx_pct}{}{todo_badge}",
+            " TEKVRA | {} | mode={:?} | model={} | in={} (cache {:.0}%) out={} ${:.4}{ctx_pct}{}{todo_badge}{queue_badge}",
             view_label,
             self.mode,
             self.active_model,
@@ -1876,11 +2118,63 @@ impl TuiApp {
         frame.render_widget(para, area);
     }
 
+    fn render_queue_modal(&self, frame: &mut Frame<'_>, queue: &QueueOverlayState) {
+        let area = centered_rect(80, 60, frame.area());
+        frame.render_widget(Clear, area);
+
+        let mut lines = vec![Line::from(Span::styled(
+            "Queued prompts run one per turn boundary (Ctrl-N adds the draft):",
+            Style::default().add_modifier(Modifier::BOLD),
+        ))];
+        if queue.items.is_empty() {
+            lines.push(Line::from(Span::raw("  (the message queue is empty)")));
+        }
+        for (idx, item) in queue.items.iter().enumerate() {
+            let selected = idx == queue.selected;
+            let mode_flag = if item.mode == self.mode {
+                format!("{:?}", item.mode)
+            } else {
+                format!("{:?} ⚠ now {:?}", item.mode, self.mode)
+            };
+            let held = if item.held { " [held]" } else { "" };
+            let body = match &queue.editing {
+                Some(draft) if draft.id == item.id => format!("> {}▏", draft.buffer),
+                _ => truncate_chars(item.text.lines().next().unwrap_or_default(), 64),
+            };
+            let marker = if selected { "▸" } else { " " };
+            let style = if item.held {
+                Style::default().fg(Color::DarkGray)
+            } else if selected {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{marker} {} [{mode_flag}] {body}{held}", idx + 1),
+                style,
+            )));
+        }
+        lines.push(Line::from(Span::raw("")));
+        lines.push(Line::from(Span::styled(
+            "Enter: edit | u/d: move | x/Del: remove | Tab: hold | a: release all | s: send now | Esc: close",
+            Style::default().fg(Color::Yellow),
+        )));
+        let widget = Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(format!(" Queue ({}) ", queue.items.len()))
+                .border_style(Style::default().fg(Color::Cyan)),
+        );
+        frame.render_widget(widget, area);
+    }
+
     fn render_composer(&self, frame: &mut Frame<'_>, area: Rect) {
         let title = if self.turn_running {
-            " Prompt (running: Enter sends Guide, Alt-Enter sends Replace, Ctrl-C interrupts) "
+            " Prompt (running: Enter: Guide | Alt-Enter: Replace | Ctrl-N: Up next | Ctrl-C: interrupt) "
         } else {
-            " Prompt (/help for commands, Ctrl-J newline) "
+            " Prompt (/help for commands, Ctrl-J newline, Ctrl-N queues up next) "
         };
         let pos = self.clamped_cursor();
         let (before, after) = self.input_buffer.split_at(pos);
@@ -2366,6 +2660,7 @@ pub async fn run_fullscreen_tui(
         std::mem::take(&mut hooks.available_models),
         snap.context_window,
     );
+    app.load_queue(&handle.queue());
     let mut event_rx = handle.subscribe();
     if hooks.continue_interrupted {
         app.main_transcript.push(TranscriptEntry::SystemBanner {
@@ -2450,6 +2745,7 @@ pub async fn run_fullscreen_tui(
                                             new_snap.active_model,
                                             &records,
                                         );
+                                        app.load_queue(&handle.queue());
                                         if continue_interrupted {
                                             app.main_transcript.push(
                                                 TranscriptEntry::SystemBanner {
@@ -2740,6 +3036,12 @@ where
     }
 }
 
+fn queue_edit_command(edit: Option<QueueEdit>) -> TuiCommand {
+    edit.map_or(TuiCommand::Noop, |edit| {
+        TuiCommand::Session(SessionCommand::EditQueue { edit })
+    })
+}
+
 fn event_thread_id(ev: &SessionEvent) -> Option<&str> {
     match ev {
         SessionEvent::TurnStarted { thread_id, .. }
@@ -2757,6 +3059,7 @@ fn event_thread_id(ev: &SessionEvent) -> Option<&str> {
         | SessionEvent::CompactionCompleted { thread_id, .. }
         | SessionEvent::McpProgress { thread_id, .. }
         | SessionEvent::SkillRosterUpdated { thread_id, .. }
+        | SessionEvent::QueueUpdated { thread_id, .. }
         | SessionEvent::TurnCompleted { thread_id, .. } => Some(thread_id.as_str()),
         SessionEvent::ConfigWarning { .. } => None,
     }

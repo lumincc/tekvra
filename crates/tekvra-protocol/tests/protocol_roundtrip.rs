@@ -9,8 +9,9 @@ use tekvra_protocol::codex_v2::{
 };
 use tekvra_protocol::{
     ApprovalPrompt, ApprovalResolution, ApprovalScope, FileChangeKind, FileDiffEntry,
-    GrantLifetime, InputDeliveryMode, PermissionMode, ScopeLadderOption, SessionCommand,
-    SessionEvent, TokenUsage, ToolOutput,
+    GrantLifetime, InputDeliveryMode, PermissionMode, QUEUE_MAX_ITEM_BYTES, QUEUE_MAX_ITEMS,
+    QueueChange, QueueEdit, QueuedPrompt, ScopeLadderOption, SessionCommand, SessionEvent,
+    TokenUsage, ToolOutput,
 };
 
 #[test]
@@ -268,4 +269,125 @@ fn codex_v2_dto_and_sandbox_mapping_roundtrip() {
     );
     assert_eq!(yolo.mode, PermissionMode::Yolo);
     assert!(yolo.warning.is_none());
+}
+
+#[test]
+fn queue_edit_variants_and_edit_queue_command_roundtrip() {
+    assert_eq!(QUEUE_MAX_ITEMS, 32);
+    assert_eq!(QUEUE_MAX_ITEM_BYTES, 16 * 1024);
+
+    let edits: [(QueueEdit, &str); 6] = [
+        (
+            QueueEdit::Edit {
+                id: "q_01".to_string(),
+                text: "edited prompt".to_string(),
+            },
+            "edit",
+        ),
+        (
+            QueueEdit::Move {
+                id: "q_02".to_string(),
+                position: 0,
+            },
+            "move",
+        ),
+        (
+            QueueEdit::Remove {
+                id: "q_03".to_string(),
+            },
+            "remove",
+        ),
+        (
+            QueueEdit::SetHeld {
+                id: "q_04".to_string(),
+                held: true,
+            },
+            "set_held",
+        ),
+        (QueueEdit::ReleaseHeld, "release_held"),
+        (
+            QueueEdit::SendNow {
+                id: "q_05".to_string(),
+            },
+            "send_now",
+        ),
+    ];
+    for (edit, action) in edits {
+        let value = serde_json::to_value(&edit).expect("to_value QueueEdit");
+        assert_eq!(value["action"], action, "{edit:?}");
+        let back: QueueEdit = serde_json::from_value(value).expect("from_value QueueEdit");
+        assert_eq!(back, edit);
+    }
+
+    let cmd = SessionCommand::EditQueue {
+        edit: QueueEdit::SendNow {
+            id: "q_05".to_string(),
+        },
+    };
+    let cmd_value = serde_json::to_value(&cmd).expect("to_value EditQueue command");
+    assert_eq!(cmd_value["command"], "edit_queue");
+    assert_eq!(cmd_value["edit"]["action"], "send_now");
+    let cmd_back: SessionCommand =
+        serde_json::from_value(cmd_value).expect("from_value EditQueue command");
+    assert_eq!(cmd_back, cmd);
+}
+
+#[test]
+fn queue_updated_snapshot_roundtrips_with_every_change() {
+    let items = vec![
+        QueuedPrompt {
+            id: "q_a".to_string(),
+            text: "first prompt".to_string(),
+            mode: PermissionMode::Plan,
+            held: false,
+        },
+        QueuedPrompt {
+            id: "q_b".to_string(),
+            text: "second prompt".to_string(),
+            mode: PermissionMode::ReadOnly,
+            held: true,
+        },
+        QueuedPrompt {
+            id: "q_c".to_string(),
+            text: "third prompt".to_string(),
+            mode: PermissionMode::Auto,
+            held: false,
+        },
+    ];
+    let event = SessionEvent::QueueUpdated {
+        thread_id: "thr_01".to_string(),
+        items: items.clone(),
+        change: QueueChange::Changed,
+    };
+    let value = serde_json::to_value(&event).expect("to_value QueueUpdated");
+    assert_eq!(value["event"], "queue_updated");
+    assert_eq!(value["items"].as_array().map(Vec::len), Some(3));
+    assert_eq!(value["items"][0]["mode"], "plan");
+    assert_eq!(value["items"][1]["mode"], "read_only");
+    assert_eq!(value["items"][1]["held"], true);
+    assert_eq!(value["items"][2]["held"], false);
+    assert_eq!(value["change"], "changed");
+    let back: SessionEvent = serde_json::from_value(value).expect("from_value QueueUpdated");
+    assert_eq!(back, event);
+
+    for (change, expected) in [
+        (QueueChange::Held, serde_json::json!("held")),
+        (
+            QueueChange::Sent {
+                text: "first prompt".to_string(),
+            },
+            serde_json::json!({ "sent": { "text": "first prompt" } }),
+        ),
+    ] {
+        let event = SessionEvent::QueueUpdated {
+            thread_id: "thr_01".to_string(),
+            items: items.clone(),
+            change,
+        };
+        let value = serde_json::to_value(&event).expect("to_value QueueUpdated change");
+        assert_eq!(value["change"], expected);
+        let back: SessionEvent =
+            serde_json::from_value(value).expect("from_value QueueUpdated change");
+        assert_eq!(back, event);
+    }
 }
