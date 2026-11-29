@@ -46,13 +46,16 @@ Triggered on `v*` tags (e.g., `git tag v0.1.0 && git push origin v0.1.0`) or man
 
 1. **`validate`**: Resolves a working Python 3 interpreter (`python3` or `python`, probing `--version` so Windows Store alias stubs are rejected) and runs `ci_verify_packaging.py --verify-tag "$TAG"` to enforce exact parity between the Git tag (`vX.Y.Z`) and `[workspace.package].version` in `Cargo.toml`, `#![forbid(unsafe_code)]`, and `Apache-2.0` attribution completeness (`LICENSE`, `NOTICE.md`, `THIRD_PARTY_LICENSES/`).
 2. **`verify-ci`**: Reuses `./.github/workflows/ci.yml` on the exact release commit before compiling release artifacts.
-3. **`build`**: Compiles `--locked --profile release-lto` binaries across 5 targets, runs CLI smoke checks, bundles license/attribution files, and emits `.sha256` digests:
+3. **`build`**: Compiles `--locked --profile release-lto` binaries across 6 targets, runs CLI smoke checks, bundles license/attribution files, and emits `.sha256` digests:
    - `x86_64-unknown-linux-gnu` (`.tar.gz`)
    - `aarch64-unknown-linux-gnu` (`.tar.gz`)
    - `x86_64-apple-darwin` (`.tar.gz`)
    - `aarch64-apple-darwin` (`.tar.gz`)
    - `x86_64-pc-windows-msvc` (`.zip`)
+   - `aarch64-pc-windows-msvc` (`.zip`, `windows-11-arm`)
 4. **`publish`**: Verifies `SHA256SUMS.txt` and publishes archives, checksums, and generated release notes to GitHub Releases with scoped `contents: write` permission.
+
+   **Dry run**: `gh workflow run release.yml --ref main -f version_tag=<current Cargo.toml version>` executes `validate`, `verify-ci`, and the full `build` matrix (both ARM runners included) on `main` without tagging anything; `publish` is skipped because the ref is not a `v*` tag. Use it to prove the release toolchain (notably `aws-lc-sys` on ARM) before tagging.
 
 The `build` job resolves the same portable `python3`/`python` interpreter before invoking the packager: on `windows-latest` (Git Bash) the bare `python3` name resolves to the Microsoft Store alias stub, so both candidates are probed with `--version` and the first working interpreter wins.
 
