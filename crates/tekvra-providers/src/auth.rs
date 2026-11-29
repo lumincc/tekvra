@@ -380,6 +380,18 @@ impl LoopbackOAuthListener {
                 message: "OAuth callback state mismatch".to_string(),
             });
         }
+        if let Some(error) = params.get("error") {
+            // RFC 6749 §4.1.2.1: the authorization server reports the refusal in the redirect.
+            let detail = params
+                .get("error_description")
+                .map_or_else(String::new, |d| format!(": {d}"));
+            let _ = stream
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 13\r\n\r\nAccess denied")
+                .await;
+            return Err(ProviderError::OAuth {
+                message: format!("authorization denied (`{error}`{detail})"),
+            });
+        }
         let Some(code) = params.get("code").cloned() else {
             let _ = stream
                 .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 12\r\n\r\nMissing code")

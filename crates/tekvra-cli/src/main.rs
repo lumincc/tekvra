@@ -32,7 +32,7 @@ use tekvra_storage::{RolloutLog, RolloutRecord, StateIndex, WorkspaceSnapshotSto
 use tekvra_tools::{
     ConfiguredMcpGateway, McpGateway, format_mcp_status, is_sensitive_credential_path,
 };
-use tekvra_tui::TuiRuntimeHooks;
+use tekvra_tui::{McpAuthAction, TuiNotice, TuiNoticeSender, TuiRuntimeHooks};
 use uuid::Uuid;
 
 mod ops;
@@ -678,7 +678,7 @@ async fn try_main() -> Result<()> {
             for warn in &mcp_report.warnings {
                 eprintln!("notice: {warn}");
             }
-            (!gw.is_empty()).then_some(gw as Arc<dyn McpGateway>)
+            Some(gw as Arc<dyn McpGateway>)
         } else {
             None
         };
@@ -1023,6 +1023,7 @@ async fn launch_interactive_tui(
     let host_for_keys = plugin_host.clone();
     let host_for_cmd = plugin_host;
     let mcp_for_tui = mcp_gateway_opt.clone();
+    let mcp_for_auth = mcp_gateway_opt.clone();
     let review_cwd = resolved.cwd.clone();
     let review_router = router.clone();
     let review_driver = Arc::clone(&driver);
@@ -1108,6 +1109,9 @@ async fn launch_interactive_tui(
                 return "No MCP servers connected.".to_string();
             };
             format_mcp_status(gw.as_ref())
+        })),
+        on_mcp_auth: Some(Box::new(move |action, server, notices| {
+            start_mcp_auth(action, server, &mcp_for_auth, notices)
         })),
         on_run_review: Some(Box::new(move |target| {
             let cwd_cl = review_cwd.clone();
@@ -1239,6 +1243,78 @@ fn scan_workspace_mention_files(root: &Path, max_files: usize) -> Vec<String> {
     }
     out.sort();
     out
+}
+
+/// How long an in-session `/mcp login` waits for the browser callback (same as the CLI default).
+const MCP_LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// `/mcp login|logout <server>`: starts the operation on its own task and returns at once, so
+/// the event loop never blocks on the browser; the authorization URL, the outcome, or the
+/// failure arrive as [`TuiNotice`]s on `notices`. `Err` when no MCP gateway exists.
+fn start_mcp_auth(
+    action: McpAuthAction,
+    server: &str,
+    gateway: &Option<Arc<dyn McpGateway>>,
+    notices: &TuiNoticeSender,
+) -> Result<(), String> {
+    let Some(gateway) = gateway else {
+        return Err("No MCP servers are configured.".to_string());
+    };
+    let gateway = Arc::clone(gateway);
+    let server = server.to_string();
+    let notices = notices.clone();
+    tokio::spawn(async move {
+        let text = match action {
+            McpAuthAction::Login => {
+                let url_server = server.clone();
+                let url_notices = notices.clone();
+                let on_url: tekvra_tools::AuthorizationUrlSink = Box::new(move |url| {
+                    let _ = url_notices.send(TuiNotice {
+                        tag: "mcp".to_string(),
+                        text: format!(
+                            "MCP `{url_server}`: open this URL to authorize tekvra (waiting up to {} s):\n{url}",
+                            MCP_LOGIN_TIMEOUT.as_secs()
+                        ),
+                        completed_login: None,
+                    });
+                    try_open_browser_quietly(url);
+                });
+                match gateway
+                    .login_server(&server, None, MCP_LOGIN_TIMEOUT, Some(on_url))
+                    .await
+                {
+                    Ok(tools) => format!(
+                        "Signed in to MCP `{server}`: connected with {} tool(s) — `mcp_tools()` in `code` lists them.",
+                        tools.len()
+                    ),
+                    Err(err) => format!("MCP `{server}` login failed: {err}"),
+                }
+            }
+            McpAuthAction::Logout => match gateway.logout_server(&server).await {
+                Ok(tekvra_tools::McpLogout {
+                    removed,
+                    disconnected,
+                }) if removed && disconnected => {
+                    format!(
+                        "Removed the stored credentials of MCP `{server}` and disconnected it (`/mcp login {server}` signs in again)."
+                    )
+                }
+                Ok(tekvra_tools::McpLogout { removed: true, .. }) => {
+                    format!(
+                        "Removed the stored credentials of MCP `{server}` (it was not connected through them)."
+                    )
+                }
+                Ok(_) => format!("No stored credentials for MCP `{server}`."),
+                Err(err) => format!("MCP `{server}` logout failed: {err}"),
+            },
+        };
+        let _ = notices.send(TuiNotice {
+            tag: "mcp".to_string(),
+            text,
+            completed_login: Some(server),
+        });
+    });
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

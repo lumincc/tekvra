@@ -21,7 +21,8 @@ use tekvra_protocol::ToolOutput;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::ToolsError;
-use crate::mcp_oauth::{McpAuthStatus, sign_in_required};
+use crate::mcp_client::McpLogout;
+use crate::mcp_oauth::{AuthorizationUrlSink, McpAuthStatus, login_command};
 
 const MAX_REDIRECT_HOPS: usize = 5;
 const MAX_WEBFETCH_BYTES: usize = 512 * 1024;
@@ -347,6 +348,31 @@ pub trait McpGateway: Send + Sync {
     /// gateways without HTTP servers.
     fn auth_statuses(&self) -> Vec<(String, McpAuthStatus)> {
         Vec::new()
+    }
+
+    /// Runs the browser sign-in for HTTP `server` (discovery, registration, PKCE loopback login,
+    /// token store) and swaps a fresh connected transport in, returning its tools; `on_url`
+    /// receives the authorization URL once known. Unsupported by default.
+    async fn login_server(
+        &self,
+        server: &str,
+        scopes: Option<Vec<String>>,
+        timeout: Duration,
+        on_url: Option<AuthorizationUrlSink>,
+    ) -> Result<Vec<McpToolDescriptor>, ToolsError> {
+        let _ = (server, scopes, timeout, on_url);
+        Err(ToolsError::invalid(
+            "this gateway cannot sign in to MCP servers",
+        ))
+    }
+
+    /// Removes the stored credentials of `server` and disconnects it when they were in use.
+    /// Unsupported by default.
+    async fn logout_server(&self, server: &str) -> Result<McpLogout, ToolsError> {
+        let _ = server;
+        Err(ToolsError::invalid(
+            "this gateway cannot sign out of MCP servers",
+        ))
     }
 
     /// Validates that `server` can serve `operation` (`"tools/call"`, `"resources/read"`,
@@ -1066,7 +1092,10 @@ pub fn format_mcp_status(gateway: &dyn McpGateway) -> String {
     }
     for (server, status) in gateway.auth_statuses() {
         if status == McpAuthStatus::NotLoggedIn {
-            text.push_str(&format!("\n{server}: {}", sign_in_required(&server)));
+            text.push_str(&format!(
+                "\n{server}: sign-in required — run `/mcp login {server}` here or {}",
+                login_command(&server)
+            ));
         }
     }
     text

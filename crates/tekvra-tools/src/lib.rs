@@ -25,10 +25,11 @@ pub use fs_tools::{
     file_read, file_write, is_sensitive_credential_path, view_image,
 };
 pub use lsp_client::{LspDiagnostic, LspManager};
-pub use mcp_client::{ConfiguredMcpGateway, McpStartupReport};
+pub use mcp_client::{ConfiguredMcpGateway, McpLogout, McpReconnect, McpStartupReport};
 pub use mcp_oauth::{
-    LoginOptions, McpAuthStatus, McpOAuthError, McpOAuthStore, OAuthCredential, RegisteredClient,
-    StoredMcpOAuth, canonical_server_uri, login, login_command, sign_in_required,
+    AuthorizationUrlSink, LoginOptions, McpAuthStatus, McpOAuthError, McpOAuthStore,
+    OAuthCredential, RegisteredClient, StoredMcpOAuth, canonical_server_uri, login, login_command,
+    sign_in_required,
 };
 pub use memory::{MEMORY_ENTRY_LIMIT, MEMORY_FILE_LIMIT, MemoryStore, memory_slug};
 pub use output_filter::{

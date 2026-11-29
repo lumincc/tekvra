@@ -285,6 +285,7 @@ impl JsonRpcConnection {
             "modelProvider/list" => self.rpc_provider_list(),
             "skills/list" => self.rpc_skills_list(),
             "mcpServerStatus/list" => self.rpc_mcp_status_list(),
+            "mcpServer/oauth/login" => self.rpc_mcp_oauth_login(params).await,
             "config/read" => self.rpc_config_read(),
             "config/value/write" => self.rpc_config_write_single(params),
             "config/batchWrite" => self.rpc_config_write_batch(params),
@@ -1208,6 +1209,13 @@ impl JsonRpcConnection {
                 server_names.push(server.clone());
             }
         }
+        // A server the gateway still reports an authentication state for (a sign-in that
+        // changed it live) stays listed even when it advertises nothing yet.
+        for (server, _) in &auth_statuses {
+            if !server_names.contains(server) {
+                server_names.push(server.clone());
+            }
+        }
 
         let mut data = Vec::with_capacity(server_names.len());
         for name in server_names {
@@ -1273,6 +1281,116 @@ impl JsonRpcConnection {
             }));
         }
         Ok(json!({ "data": data }))
+    }
+
+    /// `mcpServer/oauth/login` (Codex v2): starts the browser sign-in for HTTP server `name`,
+    /// answers `{ authorizationUrl, loginId }` as soon as the URL exists (a JSON-RPC error when
+    /// the server is unknown or discovery fails first), and reports the outcome of the sign-in
+    /// and live reconnect to this connection through `mcpServer/oauthLogin/completed`.
+    async fn rpc_mcp_oauth_login(&self, params: Value) -> Result<Value, (i64, String)> {
+        let invalid = |message: &str| (-32602, format!("Invalid params: {message}"));
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| invalid("`name` must be a non-empty string"))?
+            .to_string();
+        let scopes = match params.get("scopes") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(items)) => Some(
+                items
+                    .iter()
+                    .map(|item| {
+                        item.as_str()
+                            .map(str::to_string)
+                            .ok_or_else(|| invalid("`scopes` must be an array of strings"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            ),
+            Some(_) => return Err(invalid("`scopes` must be an array of strings")),
+        };
+        let timeout_secs = match params.get("timeoutSecs") {
+            None | Some(Value::Null) => 300,
+            Some(Value::Number(n)) => n
+                .as_u64()
+                .filter(|s| *s > 0)
+                .ok_or_else(|| invalid("`timeoutSecs` must be a positive integer"))?,
+            Some(_) => return Err(invalid("`timeoutSecs` must be a positive integer")),
+        };
+        let gateway = self.state.mcp_gateway.clone().ok_or_else(|| {
+            (
+                -32602,
+                format!("MCP server `{name}` is not configured or is disabled"),
+            )
+        })?;
+        let login_id = Uuid::now_v7().to_string();
+        // The URL hand-off: `on_url` resolves it with `Ok`; a failure before any URL exists
+        // resolves it with the error so the request itself can report it.
+        let (url_tx, url_rx) = oneshot::channel::<Result<String, String>>();
+        let url_tx = Arc::new(std::sync::Mutex::new(Some(url_tx)));
+        let out_tx = self.out_tx.clone();
+        let task_name = name.clone();
+        let task_login_id = login_id.clone();
+        tokio::spawn(async move {
+            let on_url: tekvra_tools::AuthorizationUrlSink = {
+                let url_tx = Arc::clone(&url_tx);
+                Box::new(move |url| {
+                    if let Some(tx) = url_tx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    {
+                        let _ = tx.send(Ok(url.to_string()));
+                    }
+                })
+            };
+            let result = gateway
+                .login_server(
+                    &task_name,
+                    scopes,
+                    std::time::Duration::from_secs(timeout_secs),
+                    Some(on_url),
+                )
+                .await;
+            let error = result.err().map(|err| err.to_string());
+            if let Some(message) = &error {
+                let pending = url_tx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(tx) = pending {
+                    // No authorization URL was ever produced: the request itself reports this
+                    // failure and no completion notification follows.
+                    let _ = tx.send(Err(message.clone()));
+                    return;
+                }
+            }
+            emit_notif_raw(
+                &out_tx,
+                "mcpServer/oauthLogin/completed",
+                json!({
+                    "name": task_name,
+                    "success": error.is_none(),
+                    "error": error,
+                    "loginId": task_login_id,
+                }),
+            );
+        });
+        let authorization_url = match url_rx.await {
+            Ok(Ok(url)) => url,
+            Ok(Err(err)) => return Err((-32603, err)),
+            Err(_) => {
+                return Err((
+                    -32603,
+                    format!("MCP login for `{name}` ended before an authorization URL existed"),
+                ));
+            }
+        };
+        Ok(json!({
+            "authorizationUrl": authorization_url,
+            "loginId": login_id,
+        }))
     }
 
     fn rpc_config_read(&self) -> Result<Value, (i64, String)> {

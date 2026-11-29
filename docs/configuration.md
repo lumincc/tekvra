@@ -127,7 +127,7 @@ tekvra mcp test remote_docs                  # one-shot handshake; prints tools,
 
 ### Remote MCP Servers with OAuth (`[mcp_servers.<name>.oauth]`)
 
-HTTP servers that answer `401` with a `WWW-Authenticate: Bearer` challenge (RFC 9728 protected-resource metadata, then RFC 8414 authorization-server metadata) are logged into outside a session — there is no in-session login:
+HTTP servers that answer `401` with a `WWW-Authenticate: Bearer` challenge (RFC 9728 protected-resource metadata, then RFC 8414 authorization-server metadata) are logged into from inside a session or from the shell:
 
 ```bash
 tekvra mcp login remote_docs                        # opens the browser, waits up to 300 s for the callback
@@ -136,7 +136,12 @@ tekvra mcp login remote_docs --scopes "mcp:read,mcp:write" --timeout-secs 120
 tekvra mcp logout remote_docs
 ```
 
-`login` probes the server without credentials, follows the challenge's `resource_metadata` (falling back to the well-known locations), registers a public client dynamically (RFC 7591) unless one is configured or already stored, and runs the authorization-code + PKCE (`S256`) flow on a loopback redirect. Scopes come from `--scopes`, else the challenge's `scope`, else the protected-resource metadata, else none. A session started before `tekvra mcp login` must be restarted to pick up the new credentials.
+```text
+/mcp login remote_docs                           # inside a session: connects the server live, no restart
+/mcp logout remote_docs
+```
+
+`login` probes the server without credentials, follows the challenge's `resource_metadata` (falling back to the well-known locations), registers a public client dynamically (RFC 7591) unless one is configured or already stored, and runs the authorization-code + PKCE (`S256`) flow on a loopback redirect. Scopes come from `--scopes`, else the challenge's `scope`, else the protected-resource metadata, else none. `/mcp login <name>` (TUI) and `mcpServer/oauth/login` (app-server) run the same flow against the running session: the authorization URL is printed as a banner (and the browser is opened), and once the callback arrives the server's tools are connected immediately — no restart; a failed or denied sign-in changes nothing. `tekvra mcp login` run from another shell only stores the credentials, so a session that is already running still needs `/mcp login <name>` or a restart. `/mcp logout <name>` drops the stored credentials and disconnects the server (a `bearer_token_env_var` server keeps its transport).
 
 ```toml
 [mcp_servers.remote_docs]
@@ -150,7 +155,7 @@ client_secret_env_var = "DOCS_OAUTH_SECRET"    # optional: confidential-client s
 - Tokens live in `<state_dir>/mcp-oauth.json` (mode `0600`, written atomically, never logged), bound to the canonical server URI: they are sent only to that URI, refreshed 60 s before expiry and once after a `401`; a rejected refresh drops the tokens but keeps the client registration, so the next `login` needs no new registration.
 - Every endpoint (server, authorization, token, registration) must use `https://`; plain `http://` is accepted only for loopback hosts (`127.0.0.1`, `[::1]`, `localhost`).
 - Not supported: Client ID Metadata Documents, `403` step-up, `client_credentials`, and `stdio` servers.
-- `mcp list` prints `auth` = `bearer` (`bearer_token_env_var`), `oauth` (stored login), or `-`. A server that answers `401` without a usable token is reported as `` <name>: sign-in required — run `tekvra mcp login <name>` `` by the startup warning, `/mcp`, and `mcp test` (which still exits `0`); a server whose token exists but is rejected by the server fails with the same hint after one refresh attempt.
+- `mcp list` prints `auth` = `bearer` (`bearer_token_env_var`), `oauth` (stored login), or `-`. A server that answers `401` without a usable token is reported as `` <name>: sign-in required — run `/mcp login <name>` here or `tekvra mcp login <name>` `` by `/mcp`, and as `` <name>: sign-in required — run `tekvra mcp login <name>` `` by the startup warning and `mcp test` (which still exits `0`); a server whose token exists but is rejected by the server fails with the same hint after one refresh attempt.
 
 ## Spend Cap (`agent.spend_limit_usd`)
 

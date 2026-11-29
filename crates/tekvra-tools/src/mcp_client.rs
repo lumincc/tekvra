@@ -16,10 +16,10 @@
 //!   subsequent request, and released via `DELETE` on drop (opt-out: `mcp_servers.<name>.session = false`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -35,7 +35,8 @@ use tokio::time::Instant;
 
 use crate::ToolsError;
 use crate::mcp_oauth::{
-    McpAuthStatus, McpOAuthStore, OAuthCredential, canonical_server_uri, login_command,
+    AuthorizationUrlSink, LoginOptions, McpAuthStatus, McpOAuthStore, OAuthCredential,
+    canonical_server_uri, login, login_command,
 };
 use crate::pty::build_sanitized_shell_env;
 use crate::web_and_code::{
@@ -1604,18 +1605,57 @@ fn resolve_http_credential(
     (HttpCredential::None, McpAuthStatus::Unsupported)
 }
 
+/// Outcome of [`ConfiguredMcpGateway::reconnect_server`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpReconnect {
+    /// Authentication state of the fresh transport.
+    pub auth_status: McpAuthStatus,
+    /// Tools the server advertised after the fresh handshake.
+    pub tools: Vec<McpToolDescriptor>,
+    /// Non-fatal catalog list failures of the fresh handshake.
+    pub warnings: Vec<String>,
+}
+
+/// Outcome of [`ConfiguredMcpGateway::logout_server`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpLogout {
+    /// Whether stored credentials existed and were removed.
+    pub removed: bool,
+    /// Whether a transport connected through those credentials was dropped.
+    pub disconnected: bool,
+}
+
+/// Everything needed to connect one enabled server again after a sign-in.
+struct ServerRecipe {
+    cfg: McpServerConfig,
+    cwd: PathBuf,
+    agent_settings: AgentSettings,
+    sampling_allowed: bool,
+    oauth: Option<Arc<McpOAuthStore>>,
+}
+
 /// Multi-server MCP client gateway bridging child `stdio` processes and Streamable HTTP endpoints.
+///
+/// The gateway is live: [`ConfiguredMcpGateway::login_server`] and
+/// [`ConfiguredMcpGateway::reconnect_server`] swap one server's transport in place, so a running
+/// session picks a sign-in up without restarting; every other server is untouched.
 pub struct ConfiguredMcpGateway {
-    transports: BTreeMap<String, Arc<McpClientTransport>>,
+    transports: RwLock<BTreeMap<String, Arc<McpClientTransport>>>,
     /// Late-bound server→client hooks shared by every transport handler task.
     hooks: SharedMcpHooks,
     /// Authentication state per configured HTTP server (see [`McpAuthStatus`]).
-    auth_statuses: BTreeMap<String, McpAuthStatus>,
+    auth_statuses: RwLock<BTreeMap<String, McpAuthStatus>>,
+    /// Connect recipe of every enabled server, keyed by name.
+    recipes: BTreeMap<String, ServerRecipe>,
 }
 
 impl std::fmt::Debug for ConfiguredMcpGateway {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let servers: Vec<&String> = self.transports.keys().collect();
+        let transports = self
+            .transports
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let servers: Vec<&String> = transports.keys().collect();
         f.debug_struct("ConfiguredMcpGateway")
             .field("servers", &servers)
             .finish_non_exhaustive()
@@ -1634,7 +1674,8 @@ impl ConfiguredMcpGateway {
     /// globally (per-server `[mcp_servers.<name>.sampling]` opts in additionally).
     ///
     /// Individual server failures are recorded in [`McpStartupReport::warnings`] without aborting
-    /// the remaining servers or crashing CLI startup.
+    /// the remaining servers or crashing CLI startup. The gateway is returned even when no server
+    /// connected, so an auth-required server can still be signed in from a running session.
     pub async fn connect_all(
         servers: &IndexMap<String, McpServerConfig>,
         cwd: &Path,
@@ -1644,6 +1685,7 @@ impl ConfiguredMcpGateway {
     ) -> (Arc<Self>, McpStartupReport) {
         let mut transports = BTreeMap::new();
         let mut auth_statuses = BTreeMap::new();
+        let mut recipes = BTreeMap::new();
         let mut report = McpStartupReport::default();
         let hooks: SharedMcpHooks = Arc::new(std::sync::Mutex::new(None));
 
@@ -1651,84 +1693,14 @@ impl ConfiguredMcpGateway {
             if !cfg.enabled {
                 continue;
             }
-            let handshake_timeout = cfg
-                .startup_timeout_sec
-                .filter(|&s| s > 0)
-                .map_or(DEFAULT_HANDSHAKE_TIMEOUT, Duration::from_secs);
-            let call_timeout = cfg
-                .tool_timeout_sec
-                .filter(|&s| s > 0)
-                .map_or(DEFAULT_CALL_TIMEOUT, Duration::from_secs);
-            let session_enabled = cfg.session.unwrap_or(true);
-            let sampling_allowed = experimental_mcp_sampling && cfg.sampling;
-
-            let outcome = if let Some(cmd) = cfg.command.as_deref().filter(|s| !s.trim().is_empty())
-            {
-                McpClientTransport::connect_stdio(StdioConnectParams {
-                    server_name: name,
-                    executable: cmd,
-                    args: &cfg.args,
-                    extra_env: &cfg.env,
-                    cwd,
-                    agent_settings,
-                    handshake_timeout,
-                    call_timeout,
-                    sampling_allowed,
-                    hooks: Arc::clone(&hooks),
-                })
-                .await
-                .map(|transport| (transport, McpAuthStatus::Unsupported))
-                .map_err(|err| (err, McpAuthStatus::Unsupported))
-            } else if let Some(url) = cfg.url.as_deref().filter(|s| !s.trim().is_empty()) {
-                let bearer_token = cfg
-                    .bearer_token_env_var
-                    .as_deref()
-                    .filter(|k| !k.trim().is_empty())
-                    .and_then(|k| {
-                        cfg.env
-                            .get(k)
-                            .cloned()
-                            .or_else(|| std::env::var(k).ok())
-                            .filter(|v| !v.trim().is_empty())
-                    });
-                let (credential, mut auth_status) =
-                    resolve_http_credential(name, url, bearer_token, &oauth);
-                McpClientTransport::connect_http(
-                    name,
-                    url,
-                    credential,
-                    session_enabled,
-                    sampling_allowed,
-                    Arc::clone(&hooks),
-                    handshake_timeout,
-                    call_timeout,
-                    cfg.http_header_timeout_sec
-                        .filter(|&s| s > 0)
-                        .map_or(HTTP_HEADER_TIMEOUT, Duration::from_secs),
-                    cfg.http_idle_timeout_sec
-                        .filter(|&s| s > 0)
-                        .map_or(HTTP_IDLE_CHUNK_TIMEOUT, Duration::from_secs),
-                )
-                .await
-                .map(|transport| (transport, auth_status))
-                .map_err(|err| {
-                    if matches!(err, ToolsError::McpAuthRequired { .. })
-                        && auth_status != McpAuthStatus::BearerToken
-                    {
-                        auth_status = McpAuthStatus::NotLoggedIn;
-                    }
-                    (err, auth_status)
-                })
-            } else {
-                Err((
-                    ToolsError::invalid(format!(
-                        "MCP server `{name}` is enabled but specifies neither `command` nor `url`"
-                    )),
-                    McpAuthStatus::Unsupported,
-                ))
+            let recipe = ServerRecipe {
+                cfg: cfg.clone(),
+                cwd: cwd.to_path_buf(),
+                agent_settings: agent_settings.clone(),
+                sampling_allowed: experimental_mcp_sampling && cfg.sampling,
+                oauth: oauth.clone(),
             };
-
-            match outcome {
+            match Self::connect_server(name, &recipe, &hooks).await {
                 Ok((transport, auth_status)) => {
                     report.connected_servers.push(name.clone());
                     report.warnings.extend(transport.catalog_warnings());
@@ -1755,14 +1727,233 @@ impl ConfiguredMcpGateway {
                         .push(format!("MCP `{name}` unavailable: {err}"));
                 }
             }
+            recipes.insert(name.clone(), recipe);
         }
 
         let gateway = Arc::new(Self {
-            transports,
+            transports: RwLock::new(transports),
             hooks,
-            auth_statuses,
+            auth_statuses: RwLock::new(auth_statuses),
+            recipes,
         });
         (gateway, report)
+    }
+
+    /// Connects one enabled server from `recipe`; `Err` pairs the failure with the
+    /// authentication status to report for it.
+    async fn connect_server(
+        name: &str,
+        recipe: &ServerRecipe,
+        hooks: &SharedMcpHooks,
+    ) -> Result<(McpClientTransport, McpAuthStatus), (ToolsError, McpAuthStatus)> {
+        let ServerRecipe {
+            cfg,
+            cwd,
+            agent_settings,
+            sampling_allowed,
+            oauth,
+        } = recipe;
+        let handshake_timeout = cfg
+            .startup_timeout_sec
+            .filter(|&s| s > 0)
+            .map_or(DEFAULT_HANDSHAKE_TIMEOUT, Duration::from_secs);
+        let call_timeout = cfg
+            .tool_timeout_sec
+            .filter(|&s| s > 0)
+            .map_or(DEFAULT_CALL_TIMEOUT, Duration::from_secs);
+        let session_enabled = cfg.session.unwrap_or(true);
+
+        if let Some(cmd) = cfg.command.as_deref().filter(|s| !s.trim().is_empty()) {
+            return McpClientTransport::connect_stdio(StdioConnectParams {
+                server_name: name,
+                executable: cmd,
+                args: &cfg.args,
+                extra_env: &cfg.env,
+                cwd,
+                agent_settings,
+                handshake_timeout,
+                call_timeout,
+                sampling_allowed: *sampling_allowed,
+                hooks: Arc::clone(hooks),
+            })
+            .await
+            .map(|transport| (transport, McpAuthStatus::Unsupported))
+            .map_err(|err| (err, McpAuthStatus::Unsupported));
+        }
+        let Some(url) = cfg.url.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return Err((
+                ToolsError::invalid(format!(
+                    "MCP server `{name}` is enabled but specifies neither `command` nor `url`"
+                )),
+                McpAuthStatus::Unsupported,
+            ));
+        };
+        let bearer_token = cfg
+            .bearer_token_env_var
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+            .and_then(|k| {
+                cfg.env
+                    .get(k)
+                    .cloned()
+                    .or_else(|| std::env::var(k).ok())
+                    .filter(|v| !v.trim().is_empty())
+            });
+        let (credential, mut auth_status) = resolve_http_credential(name, url, bearer_token, oauth);
+        McpClientTransport::connect_http(
+            name,
+            url,
+            credential,
+            session_enabled,
+            *sampling_allowed,
+            Arc::clone(hooks),
+            handshake_timeout,
+            call_timeout,
+            cfg.http_header_timeout_sec
+                .filter(|&s| s > 0)
+                .map_or(HTTP_HEADER_TIMEOUT, Duration::from_secs),
+            cfg.http_idle_timeout_sec
+                .filter(|&s| s > 0)
+                .map_or(HTTP_IDLE_CHUNK_TIMEOUT, Duration::from_secs),
+        )
+        .await
+        .map(|transport| (transport, auth_status))
+        .map_err(|err| {
+            if matches!(err, ToolsError::McpAuthRequired { .. })
+                && auth_status != McpAuthStatus::BearerToken
+            {
+                auth_status = McpAuthStatus::NotLoggedIn;
+            }
+            (err, auth_status)
+        })
+    }
+
+    /// Runs `f` on the transport map under its read lock (never held across an `await`).
+    fn with_transports<R>(
+        &self,
+        f: impl FnOnce(&BTreeMap<String, Arc<McpClientTransport>>) -> R,
+    ) -> R {
+        f(&self
+            .transports
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    /// The connect recipe of `server`; `Err` for a server that is not configured or disabled.
+    fn recipe(&self, server: &str) -> Result<&ServerRecipe, ToolsError> {
+        self.recipes.get(server).ok_or_else(|| {
+            ToolsError::invalid(format!(
+                "MCP server `{server}` is not configured or is disabled"
+            ))
+        })
+    }
+
+    /// The OAuth token store the gateway was started with; `Err` when it could not be loaded.
+    fn oauth_store(&self, server: &str) -> Result<&Arc<McpOAuthStore>, ToolsError> {
+        self.recipe(server)?.oauth.as_ref().ok_or_else(|| {
+            ToolsError::invalid(format!(
+                "MCP OAuth credentials for `{server}` are unavailable: the token store could not be loaded"
+            ))
+        })
+    }
+
+    /// Reconnects `server` from its recorded recipe — the OAuth credential is resolved again from
+    /// the token store — and swaps the fresh transport in atomically. In-flight requests on the
+    /// previous transport finish on it; on failure the previous transport and status stay.
+    ///
+    /// # Errors
+    /// Returns [`ToolsError`] for an unknown server or when the fresh handshake fails.
+    pub async fn reconnect_server(&self, server: &str) -> Result<McpReconnect, ToolsError> {
+        let recipe = self.recipe(server)?;
+        let (transport, auth_status) = Self::connect_server(server, recipe, &self.hooks)
+            .await
+            .map_err(|(err, _)| err)?;
+        let transport = Arc::new(transport);
+        let reconnect = McpReconnect {
+            auth_status,
+            tools: transport.catalog_list(|catalog| &catalog.tools),
+            warnings: transport.catalog_warnings(),
+        };
+        drop(
+            self.transports
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(server.to_string(), Arc::clone(&transport)),
+        );
+        self.auth_statuses
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(server.to_string(), auth_status);
+        Ok(reconnect)
+    }
+
+    /// Runs the browser sign-in for HTTP `server` (discovery, client registration, PKCE loopback
+    /// authorization, token store: see [`login`]) and reconnects it, so its tools are callable
+    /// without a restart. `on_url` receives the authorization URL once it is known.
+    ///
+    /// # Errors
+    /// Returns [`ToolsError`] naming the failing step (unknown server, unavailable token store,
+    /// denied or timed-out authorization, failed reconnect); nothing is swapped in on failure.
+    pub async fn login_server(
+        &self,
+        server: &str,
+        scopes: Option<Vec<String>>,
+        timeout: Duration,
+        on_url: Option<AuthorizationUrlSink>,
+    ) -> Result<McpReconnect, ToolsError> {
+        let recipe = self.recipe(server)?;
+        let store = self.oauth_store(server)?;
+        login(
+            server,
+            &recipe.cfg,
+            store,
+            LoginOptions {
+                scopes,
+                timeout,
+                on_url,
+            },
+        )
+        .await
+        .map_err(|err| ToolsError::invalid(err.to_string()))?;
+        self.reconnect_server(server).await
+    }
+
+    /// Removes the stored OAuth credentials (tokens and client registration) of `server`. A
+    /// server connected through those credentials is disconnected and reported as
+    /// [`McpAuthStatus::NotLoggedIn`]; a server connected through `bearer_token_env_var` or
+    /// without credentials keeps its transport.
+    ///
+    /// # Errors
+    /// Returns [`ToolsError`] for an unknown server or when the store cannot be written.
+    pub async fn logout_server(&self, server: &str) -> Result<McpLogout, ToolsError> {
+        let store = self.oauth_store(server)?;
+        let removed = store
+            .remove(server)
+            .map_err(|err| ToolsError::invalid(err.to_string()))?;
+        let was_oauth = self
+            .auth_statuses
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(server)
+            == Some(&McpAuthStatus::OAuth);
+        let mut logout = McpLogout {
+            removed,
+            disconnected: false,
+        };
+        if removed && was_oauth {
+            drop(
+                self.transports
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(server),
+            );
+            self.auth_statuses
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(server.to_string(), McpAuthStatus::NotLoggedIn);
+            logout.disconnected = true;
+        }
+        Ok(logout)
     }
 
     /// Re-queries every catalog of `server_name` (`tools/list` plus the resource/prompt lists it
@@ -1788,9 +1979,7 @@ impl ConfiguredMcpGateway {
     }
 
     fn transport(&self, server: &str) -> Result<Arc<McpClientTransport>, ToolsError> {
-        self.transports
-            .get(server)
-            .cloned()
+        self.with_transports(|transports| transports.get(server).cloned())
             .ok_or_else(|| ToolsError::CodeSandbox {
                 message: format!("MCP server `{server}` is not connected"),
             })
@@ -1821,59 +2010,86 @@ impl ConfiguredMcpGateway {
     /// Returns `true` when no MCP servers are currently connected.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.transports.is_empty()
+        self.with_transports(BTreeMap::is_empty)
     }
 
     /// Returns the number of connected MCP servers.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.transports.len()
+        self.with_transports(BTreeMap::len)
     }
 }
 
 #[async_trait]
 impl McpGateway for ConfiguredMcpGateway {
     fn list_tools(&self) -> Vec<McpToolDescriptor> {
-        self.transports
-            .values()
-            .flat_map(|transport| transport.catalog_list(|catalog| &catalog.tools))
-            .collect()
+        self.with_transports(|transports| {
+            transports
+                .values()
+                .flat_map(|transport| transport.catalog_list(|catalog| &catalog.tools))
+                .collect()
+        })
     }
-
     fn list_resources(&self) -> Vec<McpResourceDescriptor> {
-        self.transports
-            .values()
-            .flat_map(|transport| transport.catalog_list(|catalog| &catalog.resources))
-            .collect()
+        self.with_transports(|transports| {
+            transports
+                .values()
+                .flat_map(|transport| transport.catalog_list(|catalog| &catalog.resources))
+                .collect()
+        })
     }
 
     fn list_resource_templates(&self) -> Vec<McpResourceTemplateDescriptor> {
-        self.transports
-            .values()
-            .flat_map(|transport| transport.catalog_list(|catalog| &catalog.resource_templates))
-            .collect()
+        self.with_transports(|transports| {
+            transports
+                .values()
+                .flat_map(|transport| transport.catalog_list(|catalog| &catalog.resource_templates))
+                .collect()
+        })
     }
 
     fn list_prompts(&self) -> Vec<McpPromptDescriptor> {
-        self.transports
-            .values()
-            .flat_map(|transport| transport.catalog_list(|catalog| &catalog.prompts))
-            .collect()
+        self.with_transports(|transports| {
+            transports
+                .values()
+                .flat_map(|transport| transport.catalog_list(|catalog| &catalog.prompts))
+                .collect()
+        })
     }
 
     /// Authentication state of every configured HTTP server, sorted by name; `stdio` servers
     /// are absent.
     fn auth_statuses(&self) -> Vec<(String, McpAuthStatus)> {
         self.auth_statuses
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .map(|(name, status)| (name.clone(), *status))
             .collect()
     }
 
+    async fn login_server(
+        &self,
+        server: &str,
+        scopes: Option<Vec<String>>,
+        timeout: Duration,
+        on_url: Option<AuthorizationUrlSink>,
+    ) -> Result<Vec<McpToolDescriptor>, ToolsError> {
+        ConfiguredMcpGateway::login_server(self, server, scopes, timeout, on_url)
+            .await
+            .map(|reconnect| reconnect.tools)
+    }
+
+    async fn logout_server(&self, server: &str) -> Result<McpLogout, ToolsError> {
+        ConfiguredMcpGateway::logout_server(self, server).await
+    }
+
     fn check_support(&self, server: &str, operation: &str) -> Result<(), ToolsError> {
-        let transport = self.transports.get(server).ok_or_else(|| {
-            ToolsError::invalid(format!("MCP server `{server}` is not connected"))
-        })?;
+        let transport = self
+            .with_transports(|transports| transports.get(server).cloned())
+            .ok_or_else(|| {
+                ToolsError::invalid(format!("MCP server `{server}` is not connected"))
+            })?;
         if transport.capabilities().supports(operation) {
             return Ok(());
         }

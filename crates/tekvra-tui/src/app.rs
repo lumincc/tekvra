@@ -129,6 +129,14 @@ pub enum TuiCommand {
     ReloadPlugins,
     /// Display live MCP server & tool inventory (`/mcp`).
     ShowMcpStatus,
+    /// Sign in to (`/mcp login <server>`) or out of (`/mcp logout <server>`) an MCP server
+    /// without leaving the session.
+    McpAuth {
+        /// Requested action.
+        action: McpAuthAction,
+        /// Server name.
+        server: String,
+    },
     /// Run a read-only `/review` workflow against the selected Git diff target.
     RunReview {
         /// Selected review diff target.
@@ -175,6 +183,35 @@ pub type PluginSlashCommandsProvider = Box<dyn Fn() -> Vec<(String, String)> + S
 pub type SwitchSessionHandler =
     Box<dyn FnMut(&str, bool) -> Result<SwitchSessionOutcome, String> + Send>;
 
+/// Sign-in or sign-out requested through `/mcp login` / `/mcp logout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpAuthAction {
+    /// `/mcp login <server>`: browser sign-in followed by a live reconnect.
+    Login,
+    /// `/mcp logout <server>`: drop the stored credentials and disconnect.
+    Logout,
+}
+
+/// One asynchronous host message rendered as a system banner (e.g. an MCP authorization URL).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiNotice {
+    /// Banner tag.
+    pub tag: String,
+    /// Banner text.
+    pub text: String,
+    /// Server whose pending `/mcp login` this notice finishes (`None` for progress notices).
+    pub completed_login: Option<String>,
+}
+
+/// Sender side of the notice channel the event loop drains on every iteration.
+pub type TuiNoticeSender = tokio::sync::mpsc::UnboundedSender<TuiNotice>;
+
+/// Boxed callback for `/mcp login|logout <server>`: starts the (possibly long-running) host
+/// operation on its own task, reports progress and the outcome through the notice sender, and
+/// returns at once (`Err` = the request was refused before anything started).
+pub type McpAuthHandler =
+    Box<dyn FnMut(McpAuthAction, &str, &TuiNoticeSender) -> Result<(), String> + Send>;
+
 /// Optional host callbacks wired into [`run_fullscreen_tui`].
 #[derive(Default)]
 pub struct TuiRuntimeHooks {
@@ -199,6 +236,9 @@ pub struct TuiRuntimeHooks {
     pub on_plugin_command: Option<PluginCommandHandler>,
     /// Invoked on `/mcp` to format live MCP server and tool status.
     pub on_mcp_status: Option<Box<dyn FnMut() -> String + Send>>,
+    /// Invoked on `/mcp login|logout <server>` to sign in to or out of an MCP server from the
+    /// running session (see [`McpAuthHandler`]).
+    pub on_mcp_auth: Option<McpAuthHandler>,
 
     /// `/memory` support: returns the project memory content plus its file path.
     pub on_memory_view: Option<Box<dyn FnMut() -> String + Send>>,
@@ -524,6 +564,14 @@ impl TuiApp {
         self.main_transcript.push(TranscriptEntry::SystemBanner {
             tag: "mcp".to_string(),
             text: status_text.into(),
+        });
+    }
+
+    /// Appends a host notice (e.g. an MCP authorization URL or sign-in outcome) as a banner.
+    pub fn apply_notice(&mut self, notice: TuiNotice) {
+        self.main_transcript.push(TranscriptEntry::SystemBanner {
+            tag: notice.tag,
+            text: notice.text,
         });
     }
 
@@ -1268,8 +1316,38 @@ impl TuiApp {
         if trimmed == "/reload" {
             return TuiCommand::ReloadPlugins;
         }
-        if trimmed == "/mcp" {
+        if trimmed == "/mcp" || trimmed == "/mcp status" {
             return TuiCommand::ShowMcpStatus;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/mcp ") {
+            let (verb, arg) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
+            let server = arg.trim();
+            let action = match verb {
+                "login" => McpAuthAction::Login,
+                "logout" => McpAuthAction::Logout,
+                _ => {
+                    self.main_transcript.push(TranscriptEntry::SystemBanner {
+                        tag: "error".to_string(),
+                        text: format!(
+                            "Usage: `/mcp [status | login <server> | logout <server>]` (got `{verb}`)"
+                        ),
+                    });
+                    return TuiCommand::Noop;
+                }
+            };
+            if server.is_empty() {
+                self.main_transcript.push(TranscriptEntry::SystemBanner {
+                    tag: "error".to_string(),
+                    text: format!(
+                        "Usage: `/mcp {verb} <server>` (`/mcp` lists servers needing sign-in)"
+                    ),
+                });
+                return TuiCommand::Noop;
+            }
+            return TuiCommand::McpAuth {
+                action,
+                server: server.to_string(),
+            };
         }
         if trimmed == "/memory" || trimmed == "/memory edit" {
             let edit = trimmed == "/memory edit";
@@ -2135,6 +2213,10 @@ pub async fn run_fullscreen_tui(
     );
     let mut event_rx = handle.subscribe();
     let mut term_events = EventStream::new();
+    let (notice_tx, mut notice_rx) = tokio::sync::mpsc::unbounded_channel::<TuiNotice>();
+    // Servers whose `/mcp login` is still waiting for the browser; a second login is refused.
+    let mut pending_mcp_logins: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let mut tick = tokio::time::interval(Duration::from_millis(16)); // ~60 FPS
 
     loop {
@@ -2144,6 +2226,12 @@ pub async fn run_fullscreen_tui(
             _ = tick.tick() => {}
             Ok(sev) = event_rx.recv() => {
                 app.apply_session_event(sev);
+            }
+            Some(notice) = notice_rx.recv() => {
+                if let Some(server) = &notice.completed_login {
+                    pending_mcp_logins.remove(server);
+                }
+                app.apply_notice(notice);
             }
             Some(Ok(ev)) = term_events.next() => {
                 match ev {
@@ -2248,6 +2336,41 @@ pub async fn run_fullscreen_tui(
                                 .as_mut()
                                 .map_or_else(|| "No MCP servers connected.".to_string(), |cb| cb());
                             app.apply_mcp_status(msg);
+                        }
+                        TuiCommand::McpAuth { action, server } => {
+                            if action == McpAuthAction::Login && !pending_mcp_logins.insert(server.clone())
+                            {
+                                app.apply_notice(TuiNotice {
+                                    tag: "mcp".to_string(),
+                                    text: format!(
+                                        "A login for MCP `{server}` is already waiting for the browser."
+                                    ),
+                                    completed_login: None,
+                                });
+                            } else if let Some(cb) = &mut hooks.on_mcp_auth {
+                                let text = match cb(action, &server, &notice_tx) {
+                                    Ok(()) => match action {
+                                        McpAuthAction::Login => {
+                                            format!("Signing in to MCP `{server}`…")
+                                        }
+                                        McpAuthAction::Logout => {
+                                            format!("Signing out of MCP `{server}`…")
+                                        }
+                                    },
+                                    Err(err) => err,
+                                };
+                                app.apply_notice(TuiNotice {
+                                    tag: "mcp".to_string(),
+                                    text,
+                                    completed_login: None,
+                                });
+                            } else {
+                                app.apply_notice(TuiNotice {
+                                    tag: "mcp".to_string(),
+                                    text: "MCP sign-in unavailable: no MCP hook attached.".to_string(),
+                                    completed_login: None,
+                                });
+                            }
                         }
                         TuiCommand::RunReview { target } => {
                             if let Some(cb) = &mut hooks.on_run_review {
