@@ -34,6 +34,7 @@ API = "https://api.github.com"
 POLL_SECONDS = 15
 APPEAR_TIMEOUT_SECONDS = 180
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
+LOG_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T[\d:.]+Z ?", re.M)
 FAILED_TEST = re.compile(r"^test (\S+) \.\.\. FAILED\s*$", re.M)
 ERROR_LINE = re.compile(r"^(error(?:\[E\d+\])?: .*)$", re.M)
 MAX_ERROR_LINES = 8
@@ -195,7 +196,8 @@ def report_run(slug: str, token: str, run: dict[str, Any]) -> bool:
         suffix = f": {', '.join(failed_steps)}" if failed_steps else ""
         print(f"FAILED {job['name']} ({job['conclusion']}){suffix}")
         try:
-            log = ANSI.sub("", api("GET", f"/repos/{slug}/actions/jobs/{job['id']}/logs", token, raw=True))
+            raw_log = api("GET", f"/repos/{slug}/actions/jobs/{job['id']}/logs", token, raw=True)
+            log = LOG_TIMESTAMP.sub("", ANSI.sub("", raw_log.lstrip("\ufeff")))
         except RuntimeError as error:
             print(f"  (log unavailable: {error})")
             continue
