@@ -266,16 +266,19 @@ pub fn build_tool_definitions_for_model(model: &ModelCapabilities) -> Vec<ToolDe
         ),
         (
             "lsp_request",
-            "Ask a configured language server about a workspace file: hover, definition, declaration, typeDefinition, implementation, references, documentSymbol, completion, or codeAction. Positions are 1-based (column in UTF-16 code units). Results are read-only text; code actions are listed, never applied.",
+            "Ask a configured language server about a workspace file: hover, definition, declaration, typeDefinition, implementation, references, documentSymbol, workspaceSymbol, completion, resolveCompletion, callHierarchy, or codeAction. Positions are 1-based (column in UTF-16 code units). Results are read-only text; code actions are listed, never applied.",
             json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["hover", "definition", "declaration", "typeDefinition", "implementation", "references", "documentSymbol", "completion", "codeAction"] },
+                    "action": { "type": "string", "enum": ["hover", "definition", "declaration", "typeDefinition", "implementation", "references", "documentSymbol", "workspaceSymbol", "completion", "resolveCompletion", "callHierarchy", "codeAction"] },
                     "path": { "type": "string", "description": "Workspace file to query." },
-                    "line": { "type": "integer", "minimum": 1, "description": "1-based line; required except for documentSymbol." },
+                    "line": { "type": "integer", "minimum": 1, "description": "1-based line; required except for documentSymbol and workspaceSymbol." },
                     "column": { "type": "integer", "minimum": 1, "description": "1-based column in UTF-16 code units; required when `line` is." },
                     "end_line": { "type": "integer", "minimum": 1, "description": "codeAction only: range end (defaults to `line`)." },
                     "end_column": { "type": "integer", "minimum": 1, "description": "codeAction only: range end column (defaults to `column`)." },
+                    "query": { "type": "string", "description": "workspaceSymbol only: symbol name substring to search the workspace for." },
+                    "direction": { "type": "string", "enum": ["incoming", "outgoing"], "description": "callHierarchy only: callers of the item, or what it calls." },
+                    "index": { "type": "integer", "minimum": 0, "description": "resolveCompletion only: index into the `lsp_request completion` list for the same position." },
                     "server": { "type": "string", "description": "Optional [lsp.<id>] key; auto-selected when omitted." }
                 },
                 "required": ["action", "path"]
@@ -810,8 +813,8 @@ impl NativeToolRegistry {
                         "`lsp_request` requires configured `[lsp.*]` servers",
                     ));
                 };
-                let (method, params) = build_feature_request(action, args)?;
-                let result = manager.request(&server_id, &file, method, params).await?;
+                let request = build_feature_request(action, args)?;
+                let result = manager.feature(&server_id, &file, &request).await?;
                 Ok(ToolOutput::Text {
                     text: format_feature_result(action, &result, &ctx.workspace_root, path, args),
                 })

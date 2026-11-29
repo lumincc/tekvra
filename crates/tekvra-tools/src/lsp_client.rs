@@ -125,12 +125,13 @@ impl LspManager {
         method: &str,
         params: Value,
     ) -> Result<Value, ToolsError> {
-        self.request_as("lsp_request", server_id, file, method, params)
+        self.request_as("lsp_request", server_id, file, method, params, true)
             .await
     }
 
     /// Sends one request on `file`'s server, syncing the document first; `tool` names the caller
-    /// in every error.
+    /// in every error. `document` attaches the file as `textDocument` (workspace-level requests
+    /// and follow-ups carrying their own item skip it).
     async fn request_as(
         &self,
         tool: &'static str,
@@ -138,6 +139,7 @@ impl LspManager {
         file: &Path,
         method: &str,
         mut params: Value,
+        document: bool,
     ) -> Result<Value, ToolsError> {
         let (config_id, config) = self.server_for(tool, server_id, file)?;
         let handle = self.get_or_spawn(&config_id, &config).await?;
@@ -145,7 +147,9 @@ impl LspManager {
         if !params.is_object() {
             params = json!({});
         }
-        params["textDocument"] = json!({ "uri": path_to_uri(file) });
+        if document {
+            params["textDocument"] = json!({ "uri": path_to_uri(file) });
+        }
         let id = handle.next_id.fetch_add(1, Ordering::Relaxed);
         let frame = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let (tx, rx) = oneshot::channel();
@@ -183,6 +187,107 @@ impl LspManager {
                     REQUEST_TIMEOUT.as_secs()
                 ),
             }),
+        }
+    }
+
+    /// Runs an `lsp_request` feature — one request, or the two-step call hierarchy and completion
+    /// resolution — and returns the value `format_feature_result` renders.
+    ///
+    /// # Errors
+    /// Returns the bounded [`ToolsError`]s of [`Self::request`], plus a position with no call
+    /// hierarchy item and an out-of-range completion `index`.
+    pub(crate) async fn feature(
+        &self,
+        server_id: &str,
+        file: &Path,
+        request: &FeatureRequest,
+    ) -> Result<Value, ToolsError> {
+        let invalid = |message: String| ToolsError::invalid(format!("`lsp_request`: {message}"));
+        let first = self
+            .request_as(
+                "lsp_request",
+                server_id,
+                file,
+                request.method,
+                request.params.clone(),
+                !request.workspace_level,
+            )
+            .await?;
+        match request.steps {
+            FeatureSteps::Single | FeatureSteps::Query => Ok(first),
+            FeatureSteps::CallHierarchy => {
+                let Some(item) = first
+                    .as_array()
+                    .and_then(|items| items.first())
+                    .filter(|item| item.is_object())
+                else {
+                    let (line, column) = (
+                        request
+                            .params
+                            .pointer("/position/line")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                            + 1,
+                        request
+                            .params
+                            .pointer("/position/character")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                            + 1,
+                    );
+                    return Err(invalid(format!(
+                        "no call hierarchy item at `{}:{line}:{column}`",
+                        workspace_relative(file, &self.workspace_root).display()
+                    )));
+                };
+                let incoming = request.direction == Some("incoming");
+                let method = if incoming {
+                    "callHierarchy/incomingCalls"
+                } else {
+                    "callHierarchy/outgoingCalls"
+                };
+                let calls = self
+                    .request_as(
+                        "lsp_request",
+                        server_id,
+                        file,
+                        method,
+                        json!({ "item": item }),
+                        false,
+                    )
+                    .await?;
+                let side = if incoming { "from" } else { "to" };
+                Ok(Value::Array(
+                    calls
+                        .as_array()
+                        .map(|calls| {
+                            calls
+                                .iter()
+                                .filter_map(|call| call.get(side).cloned())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                ))
+            }
+            FeatureSteps::ResolveCompletion => {
+                let items = completion_items(&first);
+                let index = request.index.unwrap_or(0);
+                let Some(item) = items.get(index) else {
+                    return Err(invalid(format!(
+                        "`completion` returned {} items; `index` {index} is out of range",
+                        items.len()
+                    )));
+                };
+                self.request_as(
+                    "lsp_request",
+                    server_id,
+                    file,
+                    "completionItem/resolve",
+                    item.clone(),
+                    false,
+                )
+                .await
+            }
         }
     }
 
@@ -602,7 +707,7 @@ impl LspManager {
             }
         };
         let result = self
-            .request_as("lsp_apply", server_id, file, method, params)
+            .request_as("lsp_apply", server_id, file, method, params, true)
             .await?;
         match request {
             ApplyRequest::CodeAction { index, .. } => {
@@ -1159,42 +1264,179 @@ fn describe_lsp_error(error: &Value) -> String {
     }
 }
 
-/// `lsp_request` actions: tool argument → (LSP method, needs a position, takes a range).
-const FEATURE_ACTIONS: &[(&str, &str, bool, bool)] = &[
-    ("hover", "textDocument/hover", true, false),
-    ("definition", "textDocument/definition", true, false),
-    ("declaration", "textDocument/declaration", true, false),
-    ("typeDefinition", "textDocument/typeDefinition", true, false),
-    ("implementation", "textDocument/implementation", true, false),
-    ("references", "textDocument/references", true, false),
+/// Follow-up round trips an `lsp_request` action needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FeatureSteps {
+    /// One request; its result renders as is.
+    Single,
+    /// `workspace/symbol`: a `query` parameter, no position, no `textDocument`.
+    Query,
+    /// `textDocument/prepareCallHierarchy`, then `incomingCalls`/`outgoingCalls` on the item.
+    CallHierarchy,
+    /// `textDocument/completion`, then `completionItem/resolve` on the `index`-th item.
+    ResolveCompletion,
+}
+
+/// One `lsp_request` action.
+struct FeatureAction {
+    method: &'static str,
+    /// Needs `line`/`column`.
+    positional: bool,
+    /// Takes `end_line`/`end_column`.
+    ranged: bool,
+    steps: FeatureSteps,
+}
+
+/// `lsp_request` actions by tool argument name.
+const FEATURE_ACTIONS: &[(&str, FeatureAction)] = &[
+    (
+        "hover",
+        FeatureAction {
+            method: "textDocument/hover",
+            positional: true,
+            ranged: false,
+            steps: FeatureSteps::Single,
+        },
+    ),
+    (
+        "definition",
+        FeatureAction {
+            method: "textDocument/definition",
+            positional: true,
+            ranged: false,
+            steps: FeatureSteps::Single,
+        },
+    ),
+    (
+        "declaration",
+        FeatureAction {
+            method: "textDocument/declaration",
+            positional: true,
+            ranged: false,
+            steps: FeatureSteps::Single,
+        },
+    ),
+    (
+        "typeDefinition",
+        FeatureAction {
+            method: "textDocument/typeDefinition",
+            positional: true,
+            ranged: false,
+            steps: FeatureSteps::Single,
+        },
+    ),
+    (
+        "implementation",
+        FeatureAction {
+            method: "textDocument/implementation",
+            positional: true,
+            ranged: false,
+            steps: FeatureSteps::Single,
+        },
+    ),
+    (
+        "references",
+        FeatureAction {
+            method: "textDocument/references",
+            positional: true,
+            ranged: false,
+            steps: FeatureSteps::Single,
+        },
+    ),
     (
         "documentSymbol",
-        "textDocument/documentSymbol",
-        false,
-        false,
+        FeatureAction {
+            method: "textDocument/documentSymbol",
+            positional: false,
+            ranged: false,
+            steps: FeatureSteps::Single,
+        },
     ),
-    ("completion", "textDocument/completion", true, false),
-    ("codeAction", "textDocument/codeAction", true, true),
+    (
+        "completion",
+        FeatureAction {
+            method: "textDocument/completion",
+            positional: true,
+            ranged: false,
+            steps: FeatureSteps::Single,
+        },
+    ),
+    (
+        "codeAction",
+        FeatureAction {
+            method: "textDocument/codeAction",
+            positional: true,
+            ranged: true,
+            steps: FeatureSteps::Single,
+        },
+    ),
+    (
+        "workspaceSymbol",
+        FeatureAction {
+            method: "workspace/symbol",
+            positional: false,
+            ranged: false,
+            steps: FeatureSteps::Query,
+        },
+    ),
+    (
+        "callHierarchy",
+        FeatureAction {
+            method: "textDocument/prepareCallHierarchy",
+            positional: true,
+            ranged: false,
+            steps: FeatureSteps::CallHierarchy,
+        },
+    ),
+    (
+        "resolveCompletion",
+        FeatureAction {
+            method: "textDocument/completion",
+            positional: true,
+            ranged: false,
+            steps: FeatureSteps::ResolveCompletion,
+        },
+    ),
 ];
 
 /// Most items an action lists before a `… N more` trailer.
 const FEATURE_LIST_CAP: usize = 50;
 
-/// Builds the LSP method and params for an `lsp_request` action from the tool arguments.
-/// Tool positions are 1-based (`line`, `column`, UTF-16 code units); the params are 0-based.
+/// Most documentation lines a resolved completion shows before a `… N more lines` trailer.
+const FEATURE_DOC_CAP: usize = 40;
+
+/// A validated `lsp_request`: the first request plus the follow-up it needs.
+#[derive(Debug, Clone)]
+pub(crate) struct FeatureRequest {
+    /// LSP method of the first request.
+    pub method: &'static str,
+    /// Params of the first request (0-based positions).
+    pub params: Value,
+    /// Follow-up round trips.
+    pub steps: FeatureSteps,
+    /// `callHierarchy`: `"incoming"` or `"outgoing"`.
+    pub direction: Option<&'static str>,
+    /// `resolveCompletion`: index into the completion list.
+    pub index: Option<usize>,
+    /// Whether the first request is workspace-level (no `textDocument`).
+    pub workspace_level: bool,
+}
+
+/// Builds the first LSP request of an `lsp_request` action from the tool arguments. Tool
+/// positions are 1-based (`line`, `column`, UTF-16 code units); the params are 0-based.
 ///
 /// # Errors
-/// Returns [`ToolsError::invalid`] for unknown actions, missing positions, and non-positive
-/// numbers.
+/// Returns [`ToolsError::invalid`] for unknown actions, missing positions, non-positive
+/// numbers, a missing `query`, an invalid `direction`, and a missing `index`.
 pub(crate) fn build_feature_request(
     action: &str,
     args: &Value,
-) -> Result<(&'static str, Value), ToolsError> {
+) -> Result<FeatureRequest, ToolsError> {
     let invalid = |message: String| ToolsError::invalid(format!("`lsp_request`: {message}"));
-    let Some((method, positional, ranged)) = FEATURE_ACTIONS
+    let Some(feature) = FEATURE_ACTIONS
         .iter()
         .find(|(name, ..)| *name == action)
-        .map(|&(_, method, positional, ranged)| (method, positional, ranged))
+        .map(|(_, feature)| feature)
     else {
         let names = FEATURE_ACTIONS
             .iter()
@@ -1206,7 +1448,7 @@ pub(crate) fn build_feature_request(
         )));
     };
     let mut params = json!({});
-    if positional {
+    if feature.positional {
         let number = |key: &str| -> Result<u64, ToolsError> {
             args.get(key)
                 .and_then(Value::as_u64)
@@ -1216,7 +1458,7 @@ pub(crate) fn build_feature_request(
         let line = number("line")?;
         let column = number("column")?;
         let start = json!({ "line": line - 1, "character": column - 1 });
-        if ranged {
+        if feature.ranged {
             let end = match (args.get("end_line"), args.get("end_column")) {
                 (None, None) => start.clone(),
                 (Some(_), Some(_)) => json!({
@@ -1238,7 +1480,48 @@ pub(crate) fn build_feature_request(
             }
         }
     }
-    Ok((method, params))
+    let (mut direction, mut index) = (None, None);
+    match feature.steps {
+        FeatureSteps::Single => {}
+        FeatureSteps::Query => {
+            params["query"] = json!(
+                args.get("query")
+                    .and_then(Value::as_str)
+                    .filter(|query| !query.is_empty())
+                    .ok_or_else(|| invalid("`query` must be a non-empty string".to_string()))?
+            );
+        }
+        FeatureSteps::CallHierarchy => {
+            direction = Some(match args.get("direction").and_then(Value::as_str) {
+                Some("incoming") => "incoming",
+                Some("outgoing") => "outgoing",
+                _ => {
+                    return Err(invalid(
+                        "`direction` must be `incoming` or `outgoing`".to_string(),
+                    ));
+                }
+            });
+        }
+        FeatureSteps::ResolveCompletion => {
+            index = Some(
+                usize::try_from(args.get("index").and_then(Value::as_u64).ok_or_else(|| {
+                    invalid(
+                        "`index` must be the 0-based position in the `lsp_request completion` list"
+                            .to_string(),
+                    )
+                })?)
+                .unwrap_or(usize::MAX),
+            );
+        }
+    }
+    Ok(FeatureRequest {
+        method: feature.method,
+        params,
+        steps: feature.steps,
+        direction,
+        index,
+        workspace_level: feature.steps == FeatureSteps::Query,
+    })
 }
 
 /// Renders an LSP `result` for a `lsp_request` action as plain text: 1-based positions, paths
@@ -1288,22 +1571,7 @@ pub(crate) fn format_feature_result(
             let mut lines: Vec<String> = items
                 .iter()
                 .take(FEATURE_LIST_CAP)
-                .map(|item| {
-                    let mut line = item
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    if let Some(kind) = item.get("kind").and_then(Value::as_u64) {
-                        line.push_str(&format!(" — {}", completion_kind_name(kind)));
-                    }
-                    if let Some(detail) = item.get("detail").and_then(Value::as_str)
-                        && !detail.is_empty()
-                    {
-                        line.push_str(&format!(" — {detail}"));
-                    }
-                    line
-                })
+                .map(completion_line)
                 .collect();
             if items.len() > FEATURE_LIST_CAP {
                 lines.push(format!("… {} more", items.len() - FEATURE_LIST_CAP));
@@ -1360,6 +1628,69 @@ pub(crate) fn format_feature_result(
             } else {
                 lines.join("\n")
             }
+        }
+        "workspaceSymbol" | "callHierarchy" => {
+            let items = result.as_array().map_or(&[][..], Vec::as_slice);
+            let mut lines: Vec<String> = items
+                .iter()
+                .take(FEATURE_LIST_CAP)
+                .filter_map(|item| {
+                    let name = item.get("name").and_then(Value::as_str)?;
+                    let location = item
+                        .get("location")
+                        .filter(|location| location.is_object())
+                        .or_else(|| item.get("uri").map(|_| item));
+                    let mut line = name.to_string();
+                    if let Some(kind) = item.get("kind").and_then(Value::as_u64) {
+                        line.push_str(&format!(" — {}", symbol_kind_name(kind)));
+                    }
+                    if let Some(container) = item
+                        .get("containerName")
+                        .or_else(|| item.get("detail"))
+                        .and_then(Value::as_str)
+                        .filter(|container| !container.is_empty())
+                    {
+                        line.push_str(&format!(" — {container}"));
+                    }
+                    if let Some(location) = location {
+                        line.push_str(&format!(" — {}", format_location(location, workspace_root)));
+                    }
+                    Some(line)
+                })
+                .collect();
+            if let Some(extra) = items
+                .len()
+                .checked_sub(FEATURE_LIST_CAP)
+                .filter(|extra| *extra > 0)
+            {
+                lines.push(format!("… {extra} more"));
+            }
+            if lines.is_empty() {
+                match action {
+                    "workspaceSymbol" => format!(
+                        "No workspace symbols matching `{}`.",
+                        args.get("query")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                    ),
+                    _ => format!(
+                        "No {} calls at {anchor}.",
+                        args.get("direction")
+                            .and_then(Value::as_str)
+                            .unwrap_or("incoming")
+                    ),
+                }
+            } else {
+                lines.join("\n")
+            }
+        }
+        "resolveCompletion" => {
+            let mut out = completion_line(result);
+            if let Some(docs) = documentation_text(result.get("documentation")) {
+                out.push_str("\n\n");
+                out.push_str(&docs);
+            }
+            out
         }
         _ => format!("No {action} results at {anchor}."),
     }
@@ -1550,6 +1881,47 @@ fn completion_items(result: &Value) -> Vec<Value> {
             .unwrap_or_default(),
         _ => Vec::new(),
     }
+}
+
+/// One completion item as `label — kind — detail`.
+fn completion_line(item: &Value) -> String {
+    let mut line = item
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if let Some(kind) = item.get("kind").and_then(Value::as_u64) {
+        line.push_str(&format!(" — {}", completion_kind_name(kind)));
+    }
+    if let Some(detail) = item
+        .get("detail")
+        .and_then(Value::as_str)
+        .filter(|detail| !detail.is_empty())
+    {
+        line.push_str(&format!(" — {detail}"));
+    }
+    line
+}
+
+/// `documentation` as text (plain string or `{ kind, value }`), capped at [`FEATURE_DOC_CAP`]
+/// lines.
+fn documentation_text(value: Option<&Value>) -> Option<String> {
+    let text = value
+        .and_then(|docs| {
+            docs.as_str()
+                .or_else(|| docs.get("value").and_then(Value::as_str))
+        })
+        .filter(|text| !text.is_empty())?;
+    let mut out = text
+        .lines()
+        .take(FEATURE_DOC_CAP)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let extra = text.lines().count().saturating_sub(FEATURE_DOC_CAP);
+    if extra > 0 {
+        out.push_str(&format!("\n… {extra} more lines"));
+    }
+    Some(out)
 }
 
 fn symbol_kind_name(kind: u64) -> &'static str {
@@ -1890,5 +2262,177 @@ mod tests {
             })
             .collect();
         assert!(err(&json!({ "changes": many })).contains("capped at 32"));
+    }
+
+    #[test]
+    fn build_feature_request_validates_workspace_symbol_call_hierarchy_and_resolve() {
+        let request = build_feature_request(
+            "workspaceSymbol",
+            &json!({ "path": "a.rs", "query": "sample" }),
+        )
+        .unwrap();
+        assert_eq!(request.method, "workspace/symbol");
+        assert!(request.workspace_level);
+        assert_eq!(request.params, json!({ "query": "sample" }));
+        assert_eq!(request.steps, FeatureSteps::Query);
+
+        let request = build_feature_request(
+            "callHierarchy",
+            &json!({ "line": 2, "column": 5, "direction": "outgoing" }),
+        )
+        .unwrap();
+        assert_eq!(request.method, "textDocument/prepareCallHierarchy");
+        assert_eq!(request.direction, Some("outgoing"));
+        assert_eq!(
+            request.params,
+            json!({ "position": { "line": 1, "character": 4 } })
+        );
+        assert!(!request.workspace_level);
+
+        let request = build_feature_request(
+            "resolveCompletion",
+            &json!({ "line": 2, "column": 5, "index": 3 }),
+        )
+        .unwrap();
+        assert_eq!(request.method, "textDocument/completion");
+        assert_eq!(request.index, Some(3));
+        assert_eq!(request.steps, FeatureSteps::ResolveCompletion);
+
+        let err = |action: &str, args: &Value| {
+            build_feature_request(action, args).unwrap_err().to_string()
+        };
+        assert!(
+            err("workspaceSymbol", &json!({ "query": "" }))
+                .contains("`query` must be a non-empty string")
+        );
+        assert!(
+            err("callHierarchy", &json!({ "line": 2, "column": 5 }))
+                .contains("`direction` must be")
+        );
+        assert!(
+            err(
+                "callHierarchy",
+                &json!({ "line": 2, "column": 5, "direction": "up" })
+            )
+            .contains("`direction` must be")
+        );
+        assert!(
+            err("resolveCompletion", &json!({ "line": 2, "column": 5 }))
+                .contains("`index` must be")
+        );
+        // `workspaceSymbol` takes no position: a stray `line` is simply ignored.
+        assert!(
+            build_feature_request("workspaceSymbol", &json!({ "query": "x", "line": 0 })).is_ok()
+        );
+    }
+
+    #[test]
+    fn format_feature_result_renders_symbols_calls_and_resolved_completions() {
+        let root = Path::new("/tekvra-root/repo");
+        let location = |uri: &str, line: u64, col: u64| {
+            json!({
+                "uri": uri,
+                "range": {
+                    "start": { "line": line, "character": col },
+                    "end": { "line": line, "character": col + 6 },
+                },
+            })
+        };
+        let symbols = json!([
+            { "name": "sample", "kind": 12, "location": location("file:///tekvra-root/repo/src/a.rs", 1, 4),
+              "containerName": "crate::a" },
+            { "name": "Sample", "kind": 23, "location": location("file:///usr/lib/rust/stdlib.rs", 41, 2) },
+            { "name": "no-location" },
+        ]);
+        assert_eq!(
+            format_feature_result(
+                "workspaceSymbol",
+                &symbols,
+                root,
+                "a.rs",
+                &json!({ "query": "sample" })
+            ),
+            format!(
+                "sample — Function — crate::a — {}\nSample — Struct — {}\nno-location",
+                native("src/a.rs:2:5"),
+                native("/usr/lib/rust/stdlib.rs:42:3")
+            )
+        );
+        assert_eq!(
+            format_feature_result(
+                "workspaceSymbol",
+                &json!([]),
+                root,
+                "a.rs",
+                &json!({ "query": "zzz" })
+            ),
+            "No workspace symbols matching `zzz`."
+        );
+        let calls = json!([{
+            "name": "host", "kind": 12, "uri": "file:///tekvra-root/repo/src/other.rs",
+            "range": { "start": { "line": 9, "character": 3 }, "end": { "line": 9, "character": 7 } },
+            "detail": "fn host()",
+        }]);
+        assert_eq!(
+            format_feature_result(
+                "callHierarchy",
+                &calls,
+                root,
+                "a.rs",
+                &json!({ "line": 2, "column": 5, "direction": "incoming" })
+            ),
+            format!(
+                "host — Function — fn host() — {}",
+                native("src/other.rs:10:4")
+            )
+        );
+        assert_eq!(
+            format_feature_result(
+                "callHierarchy",
+                &json!([]),
+                root,
+                "a.rs",
+                &json!({ "line": 2, "column": 5, "direction": "outgoing" })
+            ),
+            "No outgoing calls at a.rs:2:5."
+        );
+        // Lists cap at 50 with a trailer.
+        let many: Vec<Value> = (0..60)
+            .map(|i| json!({ "name": format!("s{i}"), "kind": 12, "location": location("file:///tekvra-root/repo/a.rs", 0, 0) }))
+            .collect();
+        let out = format_feature_result(
+            "workspaceSymbol",
+            &Value::Array(many),
+            root,
+            "a.rs",
+            &json!({ "query": "s" }),
+        );
+        assert!(out.ends_with("… 10 more"), "{out}");
+        assert_eq!(out.lines().count(), 51);
+
+        let resolved = json!({
+            "label": "item2", "kind": 3, "detail": "resolved",
+            "documentation": { "kind": "markdown", "value": "Line one\nLine two" },
+        });
+        assert_eq!(
+            format_feature_result(
+                "resolveCompletion",
+                &resolved,
+                root,
+                "a.rs",
+                &json!({ "index": 2 })
+            ),
+            "item2 — Function — resolved\n\nLine one\nLine two"
+        );
+        let long: String = (0..45).map(|i| format!("l{i}\n")).collect();
+        let out = format_feature_result(
+            "resolveCompletion",
+            &json!({ "label": "x", "documentation": long }),
+            root,
+            "a.rs",
+            &json!({}),
+        );
+        assert!(out.ends_with("… 5 more lines"), "{out}");
+        assert_eq!(out.lines().count(), 43);
     }
 }
