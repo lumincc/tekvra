@@ -10,7 +10,8 @@ on:
         type: number
         default: 5
 
-permissions: contents: read
+permissions:
+  contents: read
 
 concurrency:
   group: flake-watch

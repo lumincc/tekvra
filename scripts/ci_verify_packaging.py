@@ -95,6 +95,7 @@ def verify_workspace_and_attribution(root: Path) -> str:
 WORKFLOW_FILES = ("ci.yml", "release.yml", "flake-watch.yml")
 PINNED_USE = re.compile(r"^\s*(?:-\s+)?uses:\s*(?P<ref>\S+)(?:\s+#\s*(?P<tag>\S+))?\s*$")
 COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
+ONE_LINE_MAPPING = re.compile(r"^\s*(?:-\s+)?[\w.-]+:\s+[\w.-]+:\s")
 
 
 def verify_action_pins(label: str, lines: list[str], pinned_toolchain: str) -> None:
@@ -131,6 +132,12 @@ def verify_workflows(root: Path) -> None:
         raw = wf.read_text(encoding="utf-8")
         if "\t" in raw:
             fail(f"YAML file contains tab characters: {wf.relative_to(root)}")
+        for idx, line in enumerate(raw.splitlines(), start=1):
+            if ONE_LINE_MAPPING.match(line):
+                fail(
+                    f"{wf.relative_to(root)}:{idx} nests two mappings on one line, which GitHub "
+                    f"rejects as an invalid workflow: {line.strip()}"
+                )
 
     ci_text = ci_yml.read_text(encoding="utf-8")
     for job in REQUIRED_CI_JOBS:

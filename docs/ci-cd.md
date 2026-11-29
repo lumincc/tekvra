@@ -15,7 +15,7 @@ Triggered on every push to `main` / `release/**` / `ci/probe/**`, every pull req
 | `deny` | `ubuntu-24.04` | `cargo deny --locked check advisories licenses bans sources` |
 | `ci-gate` | `ubuntu-24.04` | Single required branch-protection check (`CI`) aggregating all upstream jobs |
 
-Every test job runs with `--no-fail-fast`, so one failing test binary no longer hides the rest, and every job carries a `timeout-minutes` budget (`fmt` 15, `lint` 30, `test` 45, `windows` 60, `deny` 15, `ci-gate` 10) so a hung test cannot occupy a runner for the six-hour platform default. All third-party actions are pinned to commit SHAs with a `# <tag>` comment; `python3 scripts/ci_verify_packaging.py --check-workflows` rejects mutable refs such as `@master` or `@v7`, and Dependabot's weekly `github-actions` group re-pins them.
+Every test job runs with `--no-fail-fast`, so one failing test binary no longer hides the rest, and every job carries a `timeout-minutes` budget (`fmt` 15, `lint` 30, `test` 45, `windows` 60, `deny` 15, `ci-gate` 10) so a hung test cannot occupy a runner for the six-hour platform default. All third-party actions are pinned to commit SHAs with a `# <tag>` comment; `python3 scripts/ci_verify_packaging.py --check-workflows` rejects mutable refs such as `@master` or `@v7` and workflow lines that nest two mappings on one line (GitHub reports those only after a push), and Dependabot's weekly `github-actions` group re-pins the SHAs.
 
 ## 1b. Checksum-Verified Installers
 

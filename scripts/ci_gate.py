@@ -137,22 +137,36 @@ def api(method: str, path: str, token: str, raw: bool = False, **params: Any) ->
     return data.decode("utf-8", "replace") if raw else json.loads(data)
 
 
-def find_run(slug: str, token: str, sha: str, event: str, branch: str | None) -> dict[str, Any] | None:
+def find_run(
+    slug: str,
+    token: str,
+    sha: str,
+    event: str,
+    branch: str | None,
+    newer_than: int | None = None,
+) -> dict[str, Any] | None:
     runs = api(
         "GET", f"/repos/{slug}/actions/runs", token, head_sha=sha, event=event, per_page=30
     )["workflow_runs"]
     for run in runs:
         same_branch = branch is None or run["head_branch"] == branch
-        if run["name"] == WORKFLOW_NAME and run["head_sha"] == sha and same_branch:
+        too_old = newer_than is not None and run["id"] <= newer_than
+        if run["name"] == WORKFLOW_NAME and run["head_sha"] == sha and same_branch and not too_old:
             return run
     return None
 
 
 def wait_for_run(
-    slug: str, token: str, sha: str, event: str, branch: str | None, timeout_seconds: int
+    slug: str,
+    token: str,
+    sha: str,
+    event: str,
+    branch: str | None,
+    timeout_seconds: int,
+    newer_than: int | None = None,
 ) -> dict[str, Any]:
     deadline = time.monotonic() + APPEAR_TIMEOUT_SECONDS
-    run = find_run(slug, token, sha, event, branch)
+    run = find_run(slug, token, sha, event, branch, newer_than)
     while run is None:
         if time.monotonic() > deadline:
             raise RuntimeError(
@@ -160,7 +174,7 @@ def wait_for_run(
                 f"within {APPEAR_TIMEOUT_SECONDS // 60} minutes"
             )
         time.sleep(POLL_SECONDS)
-        run = find_run(slug, token, sha, event, branch)
+        run = find_run(slug, token, sha, event, branch, newer_than)
     print(
         f"{WORKFLOW_NAME} run {run['id']} for {sha[:10]} ({event} {run['head_branch']}): "
         f"{run['html_url']}",
@@ -236,10 +250,23 @@ def cmd_probe(args: argparse.Namespace) -> int:
     local_branch = git("rev-parse", "--abbrev-ref", "HEAD")
     name = args.name or (local_branch if local_branch != "HEAD" else "detached")
     branch = PROBE_PREFIX + re.sub(r"[^A-Za-z0-9._/-]+", "-", name)
-    subprocess.run(["git", "push", "--force", "origin", f"{sha}:refs/heads/{branch}"], cwd=ROOT, check=True)
     token, slug = github_token(), repo_slug()
     try:
-        run = wait_for_run(slug, token, sha, "push", branch, args.timeout_minutes * 60)
+        previous = find_run(slug, token, sha, "push", branch)
+        push = subprocess.run(
+            ["git", "push", "--force", "origin", f"{sha}:refs/heads/{branch}"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if push.returncode != 0:
+            return fail(f"git push failed: {push.stderr.strip()}")
+        print(push.stderr.strip(), flush=True)
+        # A push that moved the ref starts a new run; an up-to-date ref reuses the old one.
+        moved_ref = "Everything up-to-date" not in push.stderr
+        run = wait_for_run(
+            slug, token, sha, "push", branch, args.timeout_minutes * 60, previous["id"] if moved_ref and previous else None
+        )
         passed = report_run(slug, token, run)
         tip = git("ls-remote", "origin", f"refs/heads/{branch}").split()
     except RuntimeError as error:
