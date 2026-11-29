@@ -86,6 +86,53 @@ jobs:
       - name: Run workspace unit & integration tests
         run: cargo test --locked --workspace --no-fail-fast
 
+  contract:
+    name: contract (real implementations)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.99.0"
+          components: rust-analyzer, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: contract
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+          # The workspace has no package.json; hash the Cargo lockfile for the npm cache key.
+          cache-dependency-path: Cargo.lock
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: otelcol-cache
+        with:
+          path: ${{ runner.temp }}/otelcol
+          key: otelcol-contrib-0.166.0-linux-amd64
+      - name: Install pinned OTel collector
+        if: steps.otelcol-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/otelcol"
+          ARCHIVE="${RUNNER_TEMP}/otelcol/otelcol-contrib_0.166.0_linux_amd64.tar.gz"
+          curl -fsSLo "${ARCHIVE}" \
+            "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.166.0/otelcol-contrib_0.166.0_linux_amd64.tar.gz"
+          printf '%s  %s\n' \
+            "928cb39c115d428c53211818b7e33cd8b26810b8896dc74e0bd13b8d1457c391" \
+            "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          sha256sum -c "${ARCHIVE}.sha256"
+          tar -xzf "${ARCHIVE}" -C "${RUNNER_TEMP}/otelcol" otelcol-contrib
+      - name: Add pinned OTel collector to PATH
+        run: echo "${RUNNER_TEMP}/otelcol" >> "${GITHUB_PATH}"
+      - name: Run real-implementation contract suites
+        run: python3 scripts/contract_tests.py --all
+
   windows:
     name: Check & Build (Windows)
     runs-on: windows-latest

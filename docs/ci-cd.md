@@ -11,11 +11,14 @@ Triggered on every push to `main` / `release/**` / `ci/probe/**`, every pull req
 | `fmt` | `ubuntu-24.04` | `cargo fmt --all -- --check` + `python3 scripts/ci_verify_packaging.py --check-workflows` |
 | `lint` | `ubuntu-24.04` | `cargo clippy --locked --workspace --all-targets -- -D warnings` |
 | `test` | `ubuntu-24.04`, `macos-latest` | `cargo test --locked --workspace --no-fail-fast` across all 11 crates |
+| `contract` | `ubuntu-24.04` | `python3 scripts/contract_tests.py --all`: real rust-analyzer, MCP everything server, and OTLP collector |
 | `windows` | `windows-latest` | Windows Clippy check + `cargo test --locked --workspace` + `cargo build --locked --bin tekvra` |
 | `deny` | `ubuntu-24.04` | `cargo deny --locked check advisories licenses bans sources` |
 | `ci-gate` | `ubuntu-24.04` | Single required branch-protection check (`CI`) aggregating all upstream jobs |
 
-Every test job runs with `--no-fail-fast`, so one failing test binary no longer hides the rest, and every job carries a `timeout-minutes` budget (`fmt` 15, `lint` 30, `test` 45, `windows` 60, `deny` 15, `ci-gate` 10) so a hung test cannot occupy a runner for the six-hour platform default. All third-party actions are pinned to commit SHAs with a `# <tag>` comment; `python3 scripts/ci_verify_packaging.py --check-workflows` rejects mutable refs such as `@master` or `@v7` and workflow lines that nest two mappings on one line (GitHub reports those only after a push), and Dependabot's weekly `github-actions` group re-pins the SHAs.
+Every test job runs with `--no-fail-fast`, so one failing test binary no longer hides the rest, and every job carries a `timeout-minutes` budget (`fmt` 15, `lint` 30, `test` 45, `contract` 20, `windows` 60, `deny` 15, `ci-gate` 10) so a hung test cannot occupy a runner for the six-hour platform default. All third-party actions are pinned to commit SHAs with a `# <tag>` comment; `python3 scripts/ci_verify_packaging.py --check-workflows` rejects mutable refs such as `@master` or `@v7` and workflow lines that nest two mappings on one line (GitHub reports those only after a push), and Dependabot's weekly `github-actions` group re-pins the SHAs.
+
+The `contract` job runs only on `ubuntu-24.04` and is additive: it does not gate `ci-gate` and does not change what `cargo test --workspace` needs. It installs every tool at a recorded pin — `rust-analyzer` and `rustfmt` as components of the pinned `dtolnay/rust-toolchain`, `@modelcontextprotocol/server-everything@2.4.0` on Node 24 through `actions/setup-node`, and `otelcol-contrib` 0.166.0 (linux/amd64 tarball SHA-256-verified before extraction and cached by version) — then runs `python3 scripts/contract_tests.py --all`. That script discovers suites as `crates/*/tests/*contract*_spec.rs`, sets `TEKVRA_CONTRACT_TESTS=1`, runs each with `--ignored --test-threads=1 --nocapture`, streams the output, and fails on the first failing suite or when no test executed at all. A missing tool is a counted `contract: skipping …` line, never a failure of an unrelated test. `python3 scripts/contract_tests.py --check` lists each tool's path and version (or `missing`) and always exits 0; `--versions` prints the pinned collector digest/URL and the everything-server version.
 
 ## 1b. Checksum-Verified Installers
 
@@ -68,6 +71,13 @@ Nightly at 03:17 UTC and on demand (`workflow_dispatch`, `iterations` input, def
 ```bash
 # Audit Cargo manifests, Apache-2.0 attribution, and GitHub Actions workflows
 python3 scripts/ci_verify_packaging.py --check-workflows
+
+# List the real-implementation contract tools (path + version, or `missing`); always exits 0
+python3 scripts/contract_tests.py --check
+
+# Run the contract suites (--only filters by test-binary name; --all is what CI runs)
+python3 scripts/contract_tests.py --only lsp
+python3 scripts/contract_tests.py --all
 
 # Verify tag parity against Cargo.toml
 python3 scripts/ci_verify_packaging.py --verify-tag v0.1.0

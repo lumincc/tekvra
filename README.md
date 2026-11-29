@@ -152,6 +152,11 @@ cargo deny --offline check licenses bans sources
 python3 scripts/ci_verify_packaging.py --check-workflows
 # Eval gate: hermetic golden-task evals + perf smokes (also runs under `cargo test --workspace`).
 cargo test --locked -p tekvra-eval
+
+# Real-implementation contract suites (the tools are optional locally; missing ones skip explicitly).
+python3 scripts/contract_tests.py --check      # list rust-analyzer / node / npx / otelcol-contrib
+python3 scripts/contract_tests.py --only lsp   # one suite, filtered by name substring
+python3 scripts/contract_tests.py --all        # every suite, as the CI `contract` job runs them
 ```
 
 One command runs the gates that can run locally, in CI order: `python3 scripts/ci_gate.py local` (add `--fast` to skip the workspace tests).

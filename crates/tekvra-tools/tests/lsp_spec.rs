@@ -428,6 +428,9 @@ while True:
     elif m == "textDocument/formatting":
         opts = msg["params"]["options"]
         log("formatting opts=" + json.dumps(opts, sort_keys=False))
+        if msg["params"]["textDocument"]["uri"].endswith("/clean.rs"):
+            send({"jsonrpc": "2.0", "id": mid, "result": None})
+            continue
         lines = doc_text.split("\n")
         send({"jsonrpc": "2.0", "id": mid, "result": [
             {"range": {"start": {"line": 0, "character": 0},
@@ -895,6 +898,7 @@ fn apply_workspace(tmp: &TempDir) -> (PathBuf, PathBuf) {
     std::fs::create_dir_all(&state).expect("mkdir state");
     std::fs::write(ws.join("broken.rs"), "fn a() {\n    sample();\n}\n").expect("write broken.rs");
     std::fs::write(ws.join("messy.rs"), "fn a() {\n\t sample();\n}\n").expect("write messy.rs");
+    std::fs::write(ws.join("clean.rs"), "fn a() {\n    sample();\n}\n").expect("write clean.rs");
     let mut other = String::new();
     for i in 1..=8 {
         other.push_str(&format!("// filler {i}\n"));
@@ -993,6 +997,26 @@ async fn lsp_apply_formats_renames_and_applies_code_actions_as_diffs() {
         lines.contains(&r#"formatting opts={"insertSpaces": true, "tabSize": 2}"#.to_string()),
         "{lines:?}"
     );
+
+    // A `null` formatting result means "no edits" (LSP allows `TextEdit[] | null`): the tool
+    // reports no changes and writes nothing.
+    let clean_before = read(&ws.join("clean.rs"));
+    match apply(
+        &reg,
+        &ctx,
+        "lspa_null",
+        json!({ "action": "format", "path": "clean.rs" }),
+    )
+    .await
+    .expect("null format")
+    {
+        ToolOutput::Text { text } => {
+            assert!(text.starts_with("no changes:"), "got: {text}");
+            assert!(text.contains("already formatted"), "got: {text}");
+        }
+        other => panic!("expected a no-changes text output, got {other:?}"),
+    }
+    assert_eq!(read(&ws.join("clean.rs")), clean_before);
 
     // `codeAction`: index 0 carries an edit (an import inserted at the top), index 1 only a command.
     let ToolOutput::Diff { files, .. } = apply(

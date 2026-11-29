@@ -754,6 +754,12 @@ impl LspManager {
                 workspace_edit_to_plan(&result, &self.workspace_root)
             }
             ApplyRequest::Format { .. } => {
+                // The LSP allows `TextEdit[] | null`; `null` means the server needs no edits.
+                if result.is_null() {
+                    return Ok(ApplyPlan::NoChanges(
+                        "the file is already formatted".to_string(),
+                    ));
+                }
                 let Some(edits) = result.as_array() else {
                     return Err(apply_invalid(
                         "`formatting` returned no edit list".to_string(),
