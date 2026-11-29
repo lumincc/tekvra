@@ -1,12 +1,14 @@
-//! Specification tests for the `lsp_diagnostics` tool (`phase6-mcp-streaming-lsp-websearch`):
-//! framed JSON-RPC round trip, per-session server reuse, bounded startup-crash errors,
-//! missing-config errors, and read-ladder authorization.
+//! Specification tests for the `lsp_diagnostics` tool (`phase6-mcp-streaming-lsp-websearch`),
+//! the `lsp_request` feature tool (`phase8-lsp-navigation-actions`), and the `lsp_apply` write
+//! tool (`phase8-lsp-apply-edits`): framed JSON-RPC round trip, per-session server reuse,
+//! bounded startup-crash errors, missing-config errors, the read/write authorization ladders, and
+//! refusals that leave the workspace untouched.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use tekvra_config::{LspServerConfig, PermissionRule};
-use tekvra_protocol::{PermissionMode, RuleAction, ToolOutput};
+use tekvra_protocol::{FileChangeKind, PermissionMode, RuleAction, ToolOutput};
 use tekvra_tools::{LspManager, NativeToolRegistry};
 use tempfile::TempDir;
 
@@ -367,6 +369,7 @@ def send(obj):
 def log(text):
     with open(state_path, "a") as f:
         f.write(text + "\n")
+doc_text = ""
 
 while True:
     try:
@@ -384,6 +387,8 @@ while True:
         log("cfg_reply=" + json.dumps(msg.get("result")))
     elif m in ("textDocument/didOpen", "textDocument/didChange"):
         log(m)
+        p = msg["params"]
+        doc_text = p.get("textDocument", {}).get("text") or p["contentChanges"][0]["text"]
     elif m == "textDocument/hover":
         log("hover pos=" + json.dumps(msg["params"]["position"], sort_keys=False))
         send({"jsonrpc": "2.0", "id": mid,
@@ -414,9 +419,52 @@ while True:
         log("codeAction range=" + json.dumps(msg["params"]["range"], sort_keys=False)
             + " ctx=" + json.dumps(msg["params"]["context"], sort_keys=False))
         send({"jsonrpc": "2.0", "id": mid, "result": [
-            {"title": "Import `sample`", "kind": "quickfix", "edit": {"changes": {}},
+            {"title": "Import `helpers`", "kind": "quickfix",
+             "edit": {"changes": {msg["params"]["textDocument"]["uri"]: [
+                 {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                  "newText": "use crate::helpers;\n"}]}},
              "command": {"title": "Run tests", "command": "tests"}},
             {"title": "Reveal", "command": "reveal"}]})
+    elif m == "textDocument/formatting":
+        opts = msg["params"]["options"]
+        log("formatting opts=" + json.dumps(opts, sort_keys=False))
+        lines = doc_text.split("\n")
+        send({"jsonrpc": "2.0", "id": mid, "result": [
+            {"range": {"start": {"line": 0, "character": 0},
+                       "end": {"line": len(lines) - 1, "character": len(lines[-1])}},
+             "newText": doc_text.replace("\t", " " * opts["tabSize"])}]})
+    elif m == "textDocument/rename":
+        p = msg["params"]
+        pos, new, doc_uri = p["position"], p["newName"], p["textDocument"]["uri"]
+        log("rename pos=" + json.dumps(pos, sort_keys=False) + " name=" + new)
+        if new == "nothing":
+            send({"jsonrpc": "2.0", "id": mid, "result": None})
+            continue
+        line = doc_text.split("\n")[pos["line"]]
+        s, e = pos["character"], pos["character"]
+        while s > 0 and (line[s - 1].isalnum() or line[s - 1] == "_"):
+            s -= 1
+        while e < len(line) and (line[e].isalnum() or line[e] == "_"):
+            e += 1
+        word = line[s:e]
+        def span(i, text):
+            c = text.index(word)
+            return {"start": {"line": i, "character": c}, "end": {"line": i, "character": c + len(word)}}
+        edits = [{"range": span(i, l), "newText": new}
+                 for i, l in enumerate(doc_text.split("\n")) if word in l]
+        changes = {doc_uri: edits,
+                   ws_uri + "/src/other.rs": [{"range": span(9, "    " + word + "();"), "newText": new}]}
+        if new == "escape":
+            changes["file:///usr/lib/rust/stdlib.rs"] = [{"range": span(0, word), "newText": new}]
+        if new == "gone":
+            changes[ws_uri + "/src/gone.rs"] = [{"range": span(0, word), "newText": new}]
+        if new == "mkfile":
+            result = {"documentChanges": [
+                {"kind": "create", "uri": ws_uri + "/new_file.rs"},
+                {"textDocument": {"uri": doc_uri, "version": 2}, "edits": edits}]}
+        else:
+            result = {"changes": changes}
+        send({"jsonrpc": "2.0", "id": mid, "result": result})
 "#,
     )
     .expect("write mock feature server");
@@ -616,7 +664,7 @@ async fn lsp_request_answers_features_with_one_based_positions_and_capped_lists(
     .expect("codeAction");
     assert_eq!(
         actions,
-        "quickfix: Import `sample` [edit] [command: Run tests]\ncommand: Reveal (reveal)"
+        "quickfix: Import `helpers` [edit] [command: Run tests]\ncommand: Reveal (reveal)"
     );
     assert!(
         logged(&log).iter().any(|l| l == "codeAction range={\"end\": {\"character\": 8, \"line\": 2}, \"start\": {\"character\": 4, \"line\": 2}} ctx={\"diagnostics\": []}"),
@@ -803,4 +851,330 @@ async fn lsp_request_requires_configuration_and_the_read_ladder() {
         "got: {err}"
     );
     assert!(!log.exists(), "no server was started for a denied call");
+}
+
+/// Workspace for the `lsp_apply` tests: `broken.rs` (primary file), `src/other.rs` (a second
+/// file the mock's rename touches) and `messy.rs` (tab-indented, for `format`).
+fn apply_workspace(tmp: &TempDir) -> (PathBuf, PathBuf) {
+    let ws = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(ws.join(".git")).expect("mkdir ws/.git");
+    std::fs::create_dir_all(ws.join("src")).expect("mkdir ws/src");
+    std::fs::create_dir_all(&state).expect("mkdir state");
+    std::fs::write(ws.join("broken.rs"), "fn a() {\n    sample();\n}\n").expect("write broken.rs");
+    std::fs::write(ws.join("messy.rs"), "fn a() {\n\t sample();\n}\n").expect("write messy.rs");
+    let mut other = String::new();
+    for i in 1..=8 {
+        other.push_str(&format!("// filler {i}\n"));
+    }
+    other.push_str("fn host() {\n    sample();\n}\n");
+    std::fs::write(ws.join("src").join("other.rs"), other).expect("write other.rs");
+    (ws, state)
+}
+
+async fn apply(
+    reg: &NativeToolRegistry,
+    ctx: &tekvra_tools::ToolExecutionContext,
+    call_id: &str,
+    args: serde_json::Value,
+) -> Result<ToolOutput, tekvra_tools::ToolsError> {
+    reg.execute(ctx, call_id, "lsp_apply", &args).await
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).expect("read file")
+}
+
+fn rename_args(new_name: &str) -> serde_json::Value {
+    json!({ "action": "rename", "path": "broken.rs", "line": 2, "column": 5, "new_name": new_name })
+}
+
+/// `rename` args for `broken.rs` after the code action prepended an import (line 3).
+fn renamed_args(new_name: &str) -> serde_json::Value {
+    json!({ "action": "rename", "path": "broken.rs", "line": 3, "column": 5, "new_name": new_name })
+}
+
+#[tokio::test]
+async fn lsp_apply_formats_renames_and_applies_code_actions_as_diffs() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (ws, state) = apply_workspace(&tmp);
+    let ws_canon = std::fs::canonicalize(&ws).expect("canonicalize ws");
+    let log = ws.join("lsp_apply_log");
+    let config = feature_config(&write_feature_server(&tmp), &log, &ws_canon);
+    let ctx = make_ctx(
+        ws.clone(),
+        state,
+        PermissionMode::Build,
+        Vec::new(),
+        Some(LspManager::new(
+            [("mock".to_string(), config)].into_iter().collect(),
+            ws_canon.clone(),
+        )),
+    );
+    let reg = NativeToolRegistry::new();
+
+    // `format`: options inferred from the file (a leading tab → tabs); the whole-document edit
+    // is written atomically and reported as one diff with a pre-mutation snapshot.
+    let ToolOutput::Diff { files, snapshot_id } = apply(
+        &reg,
+        &ctx,
+        "lspa_1",
+        json!({ "action": "format", "path": "messy.rs" }),
+    )
+    .await
+    .expect("format") else {
+        panic!("expected a diff");
+    };
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, PathBuf::from("messy.rs"));
+    assert_eq!(files[0].change_kind, FileChangeKind::Update);
+    assert!(snapshot_id.is_some(), "snapshot captured before the write");
+    let formatted = "fn a() {\n     sample();\n}\n";
+    assert_eq!(
+        files[0].old_text.as_deref(),
+        Some("fn a() {\n\t sample();\n}\n")
+    );
+    assert_eq!(files[0].new_text.as_deref(), Some(formatted));
+    assert_eq!(files[0].additions, 1);
+    assert_eq!(files[0].deletions, 1);
+    assert!(
+        files[0].unified_diff.contains("-\t sample();"),
+        "{}",
+        files[0].unified_diff
+    );
+    assert_eq!(read(&ws.join("messy.rs")), formatted);
+    // Explicit overrides reach the server as `FormattingOptions`.
+    apply(
+        &reg,
+        &ctx,
+        "lspa_2",
+        json!({ "action": "format", "path": "messy.rs", "tab_size": 2, "insert_spaces": true }),
+    )
+    .await
+    .expect("format override");
+    let lines = logged(&log);
+    assert!(
+        lines.contains(&r#"formatting opts={"insertSpaces": false, "tabSize": 4}"#.to_string()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&r#"formatting opts={"insertSpaces": true, "tabSize": 2}"#.to_string()),
+        "{lines:?}"
+    );
+
+    // `codeAction`: index 0 carries an edit (an import inserted at the top), index 1 only a command.
+    let ToolOutput::Diff { files, .. } = apply(
+        &reg,
+        &ctx,
+        "lspa_3",
+        json!({ "action": "codeAction", "path": "broken.rs", "line": 2, "column": 5, "index": 0 }),
+    )
+    .await
+    .expect("code action") else {
+        panic!("expected a diff");
+    };
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, PathBuf::from("broken.rs"));
+    assert_eq!(files[0].additions, 1);
+    assert_eq!(files[0].deletions, 0);
+    let imported = "use crate::helpers;\nfn a() {\n    sample();\n}\n";
+    assert_eq!(read(&ws.join("broken.rs")), imported);
+    let err = apply(
+        &reg,
+        &ctx,
+        "lspa_4",
+        json!({ "action": "codeAction", "path": "broken.rs", "line": 2, "column": 5, "index": 1 }),
+    )
+    .await
+    .expect_err("command-only action");
+    assert!(
+        err.to_string()
+            .contains("code action 1 (`Reveal`) only offers the command `reveal`"),
+        "{err}"
+    );
+    let err = apply(
+        &reg,
+        &ctx,
+        "lspa_5",
+        json!({ "action": "codeAction", "path": "broken.rs", "line": 2, "column": 5, "index": 7 }),
+    )
+    .await
+    .expect_err("index out of range");
+    assert!(
+        err.to_string().contains("`index` 7 is out of range"),
+        "{err}"
+    );
+    // The 1-based range reached the server 0-based; a missing range end defaults to the start.
+    let lines = logged(&log);
+    assert!(
+        lines.iter().any(|l| l.contains(
+            r#"codeAction range={"end": {"character": 4, "line": 1}, "start": {"character": 4, "line": 1}}"#
+        )),
+        "{lines:?}"
+    );
+
+    // `rename`: the mock edits `sample` in the open document and in `src/other.rs`.
+    let ToolOutput::Diff { files, snapshot_id } =
+        apply(&reg, &ctx, "lspa_6", renamed_args("sample2"))
+            .await
+            .expect("rename")
+    else {
+        panic!("expected a diff");
+    };
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].path, PathBuf::from("broken.rs"));
+    assert_eq!(files[1].path, Path::new("src").join("other.rs"));
+    assert!(snapshot_id.is_some());
+    assert_eq!(
+        read(&ws.join("broken.rs")),
+        "use crate::helpers;\nfn a() {\n    sample2();\n}\n"
+    );
+    assert_eq!(
+        read(&ws.join("src").join("other.rs")).lines().nth(9),
+        Some("    sample2();")
+    );
+    let lines = logged(&log);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains(r#"rename pos={"character": 4, "line": 2} name=sample2"#)),
+        "{lines:?}"
+    );
+    // Nothing to rename: a text answer and no write.
+    match apply(&reg, &ctx, "lspa_7", renamed_args("nothing"))
+        .await
+        .expect("no-op rename")
+    {
+        ToolOutput::Text { text } => assert!(
+            text.contains("no changes: nothing to rename at 3:5"),
+            "{text}"
+        ),
+        other => panic!("expected text, got {other:?}"),
+    }
+    assert_eq!(
+        read(&ws.join("broken.rs")),
+        "use crate::helpers;\nfn a() {\n    sample2();\n}\n"
+    );
+}
+
+#[tokio::test]
+async fn lsp_apply_refuses_before_writing_when_unauthorized_or_unsafe() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (ws, state) = apply_workspace(&tmp);
+    let ws_canon = std::fs::canonicalize(&ws).expect("canonicalize ws");
+    let log = ws.join("lsp_apply_log");
+    let config = feature_config(&write_feature_server(&tmp), &log, &ws_canon);
+    let manager = || {
+        LspManager::new(
+            [("mock".to_string(), config.clone())].into_iter().collect(),
+            ws_canon.clone(),
+        )
+    };
+    let reg = NativeToolRegistry::new();
+    let other = ws.join("src").join("other.rs");
+    let (before, other_before) = (read(&ws.join("broken.rs")), read(&other));
+
+    // Plan mode: refused as a workspace write before the server is contacted.
+    let plan = make_ctx(
+        ws.clone(),
+        tmp.path().join("plan"),
+        PermissionMode::Plan,
+        Vec::new(),
+        Some(manager()),
+    );
+    let err = apply(&reg, &plan, "lspq_1", rename_args("sample2"))
+        .await
+        .expect_err("plan mode");
+    assert!(err.to_string().contains("blocked in `Plan` mode"), "{err}");
+    assert!(!log.exists(), "no server was started for a plan-mode call");
+
+    // A `deny` rule on the second file a rename touches refuses the whole call.
+    let deny = vec![PermissionRule {
+        tool: "lsp_apply".to_string(),
+        pattern: std::fs::canonicalize(&other)
+            .expect("canonicalize other")
+            .to_string_lossy()
+            .into_owned(),
+        action: RuleAction::Deny,
+    }];
+    let denied = make_ctx(
+        ws.clone(),
+        tmp.path().join("denied"),
+        PermissionMode::Build,
+        deny,
+        Some(manager()),
+    );
+    let err = apply(&reg, &denied, "lspq_2", rename_args("sample2"))
+        .await
+        .expect_err("deny rule");
+    assert!(
+        err.to_string().contains("denied") || err.to_string().contains("Denied"),
+        "{err}"
+    );
+    assert_eq!(
+        (read(&ws.join("broken.rs")), read(&other)),
+        (before.clone(), other_before.clone())
+    );
+
+    // Build mode: every refusal below leaves both files untouched.
+    let ctx = make_ctx(
+        ws.clone(),
+        state,
+        PermissionMode::Build,
+        Vec::new(),
+        Some(manager()),
+    );
+    for (call_id, args, needle) in [
+        ("lspq_3", rename_args("escape"), "outside the workspace"),
+        ("lspq_4", rename_args("mkfile"), "`create`"),
+        (
+            "lspq_5",
+            json!({ "action": "codeAction", "path": "broken.rs", "line": 2, "column": 5 }),
+            "`index` must be",
+        ),
+        (
+            "lspq_6",
+            json!({ "action": "format", "path": "missing.rs" }),
+            "cannot read",
+        ),
+        ("lspq_7", rename_args("gone"), "Cannot edit missing file"),
+        (
+            "lspq_8",
+            json!({ "action": "hover", "path": "broken.rs" }),
+            "unknown action `hover`",
+        ),
+    ] {
+        let err = apply(&reg, &ctx, call_id, args).await.expect_err(call_id);
+        assert!(err.to_string().contains(needle), "{call_id}: {err}");
+        assert_eq!(
+            (read(&ws.join("broken.rs")), read(&other)),
+            (before.clone(), other_before.clone()),
+            "{call_id} wrote anyway"
+        );
+    }
+    assert!(!ws.join("src").join("gone.rs").exists());
+    assert!(!ws.join("new_file.rs").exists());
+
+    // No configured servers: a clear error, nothing written.
+    let bare = make_ctx(
+        ws.clone(),
+        tmp.path().join("bare"),
+        PermissionMode::Build,
+        Vec::new(),
+        None,
+    );
+    let err = apply(
+        &reg,
+        &bare,
+        "lspq_9",
+        json!({ "action": "format", "path": "broken.rs" }),
+    )
+    .await
+    .expect_err("no servers");
+    assert!(
+        err.to_string()
+            .contains("requires configured `[lsp.*]` servers"),
+        "{err}"
+    );
+    assert_eq!(read(&ws.join("broken.rs")), before);
 }
