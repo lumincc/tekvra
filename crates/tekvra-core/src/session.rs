@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use tekvra_config::{LspServerConfig, ResolvedConfig};
 use tekvra_protocol::{
     ApprovalPrompt, ApprovalResolution, FileDiffEntry, InputDeliveryMode, InputImage,
-    PermissionMode, RevertScope, SessionCommand, SessionEvent, TokenUsage, ToolOutput,
+    PermissionMode, RevertScope, SessionCommand, SessionEvent, TodoItem, TodoStatus, TokenUsage,
+    ToolOutput,
 };
 use tekvra_providers::{
     CompletionRequest, JobRole, MessagePart, MessageRole, ModelRouter, ProviderDriver,
@@ -81,6 +82,8 @@ pub struct SessionRuntimeState {
     pub goal: Option<String>,
     /// Current session plan Markdown.
     pub plan_markdown: String,
+    /// Latest session todo list stored via `todo_write` (replace-all).
+    pub todos: Vec<TodoItem>,
     /// Cumulative token/cache/cost usage.
     pub cumulative_usage: TokenUsage,
     /// Context window of the active model (tokens) for utilization telemetry.
@@ -647,6 +650,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
             _ => {}
         }
     }
+    let restored_todos = latest_stored_todos(&rollout_records);
     let restored_messages: Vec<ProviderMessage> = rollout_records
         .iter()
         .filter_map(|r| match r {
@@ -691,6 +695,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
         mode,
         goal: None,
         plan_markdown: restored_plan.clone(),
+        todos: restored_todos.clone(),
         cumulative_usage: restored_usage,
         context_window: initial_caps.context_window,
         last_frame_snapshot: Some(frame.snapshot()),
@@ -830,6 +835,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
             plugin_executor: bootstrap.plugin_executor,
             extra_plugin_tools: bootstrap.extra_plugin_tools,
             allow_subagents: bootstrap.allow_subagents,
+            subagent_depth: bootstrap.subagent_depth,
             subagents: runner_subagents,
             lsp_manager,
             memory_store: Some(Arc::new(memory_store)),
@@ -837,6 +843,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
             mode,
             active_goal: None,
             plan_markdown: Arc::new(Mutex::new(restored_plan)),
+            todos: Arc::new(Mutex::new(restored_todos)),
             cumulative_usage: restored_usage,
             bridge: Arc::new(InteractiveBridge {
                 session_id: runner_session_id,
@@ -957,6 +964,8 @@ struct SessionActor {
     plugin_executor: Option<Arc<dyn PluginToolExecutor>>,
     extra_plugin_tools: Vec<ToolDefinition>,
     allow_subagents: bool,
+    /// Nesting depth of this session (`0` = top-level); subagents never get reminders.
+    subagent_depth: u32,
     subagents: Option<SubagentManager>,
     lsp_manager: Option<Arc<LspManager>>,
     memory_store: Option<Arc<tekvra_tools::MemoryStore>>,
@@ -964,6 +973,8 @@ struct SessionActor {
     mode: PermissionMode,
     active_goal: Option<String>,
     plan_markdown: Arc<Mutex<String>>,
+    /// Latest session todo list stored via `todo_write` (replace-all).
+    todos: Arc<Mutex<Vec<TodoItem>>>,
     cumulative_usage: TokenUsage,
     bridge: Arc<InteractiveBridge>,
     event_tx: broadcast::Sender<SessionEvent>,
@@ -1175,6 +1186,12 @@ impl SessionActor {
                             caps.uses_apply_patch,
                         );
                     }
+                    // Rewind the todo list to the last one stored before the reverted turns.
+                    *self
+                        .todos
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        latest_stored_todos(&self.rollout_records);
                 }
                 self.sync_shared_state();
             }
@@ -1366,6 +1383,7 @@ impl SessionActor {
         let mut steering = SteeringDetector::new(self.config.settings.agent.max_steering_nudges);
         let mut failure_tracker = ToolFailureTracker::new();
         let mut had_tool_execution = false;
+        let mut todo_written_this_turn = false;
         let mut goal_iterations = 0u32;
         let mut turn_usage = TokenUsage::default();
         let mut turn_diffs: Vec<FileDiffEntry> = Vec::new();
@@ -1725,6 +1743,9 @@ impl SessionActor {
                                     turn_id: turn_id.clone(),
                                     markdown: markdown.clone(),
                                 });
+                            } else if matches!(output, ToolOutput::TodoList { .. }) {
+                                // A stored list counts as an update this turn, even if it repeats.
+                                todo_written_this_turn = true;
                             }
 
                             let model_text = output.to_model_text();
@@ -1914,6 +1935,36 @@ impl SessionActor {
             }
 
             break;
+        }
+
+        // Open-todo reminder: one bounded note at the turn boundary, never an extra request.
+        // Rejected/denied calls do not count as an update, so a stale list still gets the note.
+        if final_status == "completed" && self.subagent_depth == 0 && !todo_written_this_turn {
+            let todos = self
+                .todos
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(reminder) = build_todo_reminder(&todos) {
+                let before_reminder = self.frame.snapshot();
+                let msg = self.frame.append_system_reminder(&reminder);
+                let _ = self.frame.assert_append_only(&before_reminder);
+                let _ = self.append_rollout(RolloutRecord::SteeringNote {
+                    turn_id: turn_id.clone(),
+                    kind: "todo_reminder".to_string(),
+                    text: reminder.clone(),
+                });
+                let _ = self.append_rollout(RolloutRecord::Message {
+                    turn_id: turn_id.clone(),
+                    message: msg,
+                });
+                let _ = self.event_tx.send(SessionEvent::SteeringInjected {
+                    thread_id: self.session_id.clone(),
+                    turn_id: turn_id.clone(),
+                    reason: "todo_reminder".to_string(),
+                    message: reminder,
+                });
+            }
         }
 
         // Persist turn usage & completion
@@ -2301,6 +2352,7 @@ impl SessionActor {
             lsp_manager: self.lsp_manager.clone(),
             memory_store: self.memory_store.clone(),
             plan_markdown: Arc::clone(&self.plan_markdown),
+            todos: Arc::clone(&self.todos),
         };
 
         let span = tekvra_tools::telemetry::trace_span(
@@ -2442,6 +2494,11 @@ impl SessionActor {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let todos = self
+            .todos
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let mut st = self
             .shared_state
             .lock()
@@ -2450,10 +2507,74 @@ impl SessionActor {
         st.mode = self.mode;
         st.goal.clone_from(&self.active_goal);
         st.plan_markdown = plan_md;
+        st.todos = todos;
         st.cumulative_usage = self.cumulative_usage;
         st.context_window = context_window;
         st.last_frame_snapshot = Some(self.frame.snapshot());
     }
+}
+
+/// Maximum number of open items listed in the turn-boundary todo reminder.
+const TODO_REMINDER_MAX_ITEMS: usize = 20;
+
+/// Maximum character count of one item `content` listed in the todo reminder.
+const TODO_REMINDER_ITEM_CHARS: usize = 120;
+
+/// Returns the items of the last successful `todo_write` card in `records`, or an empty list.
+///
+/// This is the resume/fork/revert source of truth: the newest `ToolOutput::TodoList` record is
+/// the whole list, exactly like the latest `plan` card restores `plan_markdown`.
+fn latest_stored_todos(records: &[RolloutRecord]) -> Vec<TodoItem> {
+    records
+        .iter()
+        .rev()
+        .find_map(|record| match record {
+            RolloutRecord::ToolCard {
+                output: ToolOutput::TodoList { todos },
+                ..
+            } => Some(todos.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Builds the bounded open-todo reminder appended at the end of a completed top-level turn.
+///
+/// Returns `None` when no item is `pending` or `in_progress`. At most
+/// [`TODO_REMINDER_MAX_ITEMS`] open items are listed in stored order, each `content` cut to
+/// [`TODO_REMINDER_ITEM_CHARS`] characters, followed by a not-listed trailer when more are open.
+fn build_todo_reminder(todos: &[TodoItem]) -> Option<String> {
+    let open: Vec<&TodoItem> = todos
+        .iter()
+        .filter(|item| matches!(item.status, TodoStatus::Pending | TodoStatus::InProgress))
+        .collect();
+    if open.is_empty() {
+        return None;
+    }
+    let mut out = format!(
+        "The todo list still has {} open item(s), and `todo_write` did not update it during the last turn:",
+        open.len()
+    );
+    for (index, item) in open.iter().take(TODO_REMINDER_MAX_ITEMS).enumerate() {
+        let status = if item.status == TodoStatus::InProgress {
+            "in_progress"
+        } else {
+            "pending"
+        };
+        let content: String = item
+            .content
+            .chars()
+            .take(TODO_REMINDER_ITEM_CHARS)
+            .collect();
+        out.push_str(&format!("\n{}. [{status}] {content}", index + 1));
+    }
+    if let Some(more) = open.len().checked_sub(TODO_REMINDER_MAX_ITEMS) {
+        out.push_str(&format!("\n(+ {more} more open item(s) not listed)"));
+    }
+    out.push_str(
+        "\nCheck each open item against the work already done, correct the list with `todo_write` (send the complete list), and continue any work that can proceed now.",
+    );
+    Some(out)
 }
 
 /// Joins the plain `Text` parts of a provider message (used by auto-titling).

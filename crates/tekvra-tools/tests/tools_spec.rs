@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use tekvra_config::{AgentSettings, PermissionRule};
 use tekvra_protocol::{
     ApprovalResolution, ApprovalScope, FileChangeKind, GrantLifetime, PermissionMode, RuleAction,
-    ToolOutput,
+    TodoItem, TodoStatus, ToolOutput,
 };
 use tekvra_providers::ModelCapabilities;
 use tekvra_storage::{StateIndex, WorkspaceSnapshotStore};
@@ -19,6 +19,7 @@ use tekvra_tools::{
     PtySessionManager, SafeWebFetcher, ShellSyntax, ToolAction, ToolExecutionContext,
     WorkspacePathLocks, active_shell_syntax, build_tool_definitions_for_model,
     decompose_bash_command, decompose_powershell_command, decompose_shell_command_for, memory_slug,
+    validate_todo_list,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -57,6 +58,7 @@ fn make_ctx(
         lsp_manager: None,
         memory_store: None,
         plan_markdown: Arc::new(Mutex::new(String::new())),
+        todos: Arc::new(Mutex::new(Vec::new())),
     }
 }
 
@@ -7063,4 +7065,342 @@ async fn mcp_oauth_pathless_issuer_falls_back_to_root_oidc_document() {
         ],
         "exactly the two root candidates, RFC 8414 first: {well_known:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// `phase9-todo-write`: `todo_write` schema, validation, and permission ladder.
+// ---------------------------------------------------------------------------
+
+fn todo_error_message(args: &Value) -> String {
+    let err = validate_todo_list(args).expect_err("malformed todo list must be rejected");
+    let tekvra_tools::ToolsError::InvalidInput { message } = err else {
+        panic!("expected InvalidInput, got {err:?}");
+    };
+    message
+}
+
+#[test]
+fn todo_schema_entry_is_static_lands_after_plan_and_has_no_list_state() {
+    let codex = ModelCapabilities::resolve("openai", "gpt-5.4-codex", None);
+    let claude = ModelCapabilities::resolve("anthropic", "claude-sonnet-4-5", None);
+
+    for caps in [&codex, &claude] {
+        let tools = build_tool_definitions_for_model(caps);
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        let plan_at = names.iter().position(|n| *n == "plan").expect("plan tool");
+        assert_eq!(
+            names.get(plan_at + 1).copied(),
+            Some("todo_write"),
+            "`todo_write` must be the entry directly after `plan`: {names:?}"
+        );
+
+        let entry = &tools[plan_at + 1];
+        assert_eq!(
+            entry.parameters,
+            json!({
+                "type": "object",
+                "properties": {
+                    "todos": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": { "type": "string" },
+                                "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] },
+                                "activeForm": { "type": "string" }
+                            },
+                            "required": ["content", "status"]
+                        }
+                    }
+                },
+                "required": ["todos"]
+            }),
+            "static todo_write schema"
+        );
+        assert!(
+            entry.description.contains("replaces the previous list"),
+            "description must explain replace-all semantics: {}",
+            entry.description
+        );
+        assert!(
+            entry.description.contains("never an echo of the list"),
+            "description must say arguments are not echoed: {}",
+            entry.description
+        );
+        for leak in ["Todo list stored", "Todo list cleared", "Fix the parser"] {
+            assert!(
+                !entry.description.contains(leak),
+                "description must not carry list state (`{leak}`): {}",
+                entry.description
+            );
+        }
+
+        assert_eq!(
+            tools,
+            build_tool_definitions_for_model(caps),
+            "tool roster must stay stable across builds (prompt cache)"
+        );
+    }
+}
+
+#[test]
+fn todo_validate_rejects_every_error_row() {
+    let too_many: Vec<Value> = (0..51)
+        .map(|i| json!({ "content": format!("item {i}"), "status": "pending" }))
+        .collect();
+    let cases: Vec<(Value, &[&str])> = vec![
+        (json!({}), &["`todos`"]),
+        (json!({ "todos": "nope" }), &["`todos`", "array"]),
+        (json!({ "todos": [7] }), &["item 0", "object"]),
+        (
+            json!({ "todos": [{ "status": "pending" }] }),
+            &["item 0", "content"],
+        ),
+        (
+            json!({ "todos": [{ "content": 9, "status": "pending" }] }),
+            &["item 0", "content"],
+        ),
+        (
+            json!({ "todos": [{ "content": "   ", "status": "pending" }] }),
+            &["item 0", "blank"],
+        ),
+        (
+            json!({ "todos": [{ "content": "x".repeat(201), "status": "pending" }] }),
+            &["item 0", "200"],
+        ),
+        (
+            json!({ "todos": [{ "content": "step", "status": "done" }] }),
+            &["item 0", "done"],
+        ),
+        (
+            json!({ "todos": [{ "content": "step" }] }),
+            &["item 0", "status"],
+        ),
+        (
+            json!({ "todos": [
+                { "content": "first", "status": "in_progress" },
+                { "content": "second", "status": "in_progress" }
+            ] }),
+            &["item", "0", "1", "at most one"],
+        ),
+        (json!({ "todos": too_many }), &["50"]),
+        (
+            json!({ "todos": [{ "content": "step", "status": "pending", "activeForm": 3 }] }),
+            &["item 0", "activeForm"],
+        ),
+        (
+            json!({ "todos": [{ "content": "step", "status": "pending", "activeForm": "y".repeat(81) }] }),
+            &["item 0", "activeForm", "80"],
+        ),
+    ];
+
+    for (args, needles) in cases {
+        let message = todo_error_message(&args);
+        for needle in needles {
+            assert!(
+                message.contains(needle),
+                "error for {args} must name `{needle}`: {message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn todo_validate_trims_accepts_absent_active_form_and_ignores_unknown_fields() {
+    let todos = validate_todo_list(&json!({ "todos": [
+        {
+            "content": "  Fix the parser  ",
+            "status": "in_progress",
+            "activeForm": "  Fixing the parser  ",
+            "priority": "high"
+        },
+        {
+            "content": "  Add tests  ",
+            "status": "completed",
+            "activeForm": "   "
+        },
+        { "content": "Ship it", "status": "pending" }
+    ] }))
+    .expect("valid list");
+
+    assert_eq!(todos.len(), 3);
+    assert_eq!(todos[0].content, "Fix the parser");
+    assert_eq!(todos[0].status, TodoStatus::InProgress);
+    assert_eq!(todos[0].active_form.as_deref(), Some("Fixing the parser"));
+    assert_eq!(todos[1].content, "Add tests");
+    assert_eq!(todos[1].status, TodoStatus::Completed);
+    assert_eq!(todos[1].active_form, None, "blank activeForm means absent");
+    assert_eq!(todos[2].active_form, None);
+
+    assert!(
+        validate_todo_list(&json!({ "todos": [] }))
+            .expect("empty list clears")
+            .is_empty()
+    );
+
+    let exact = "é".repeat(200);
+    let todos = validate_todo_list(&json!({ "todos": [
+        { "content": exact, "status": "pending", "activeForm": "a".repeat(80) }
+    ] }))
+    .expect("limits count characters, not bytes");
+    assert_eq!(todos[0].content.chars().count(), 200);
+
+    let encoded = serde_json::to_value(TodoItem {
+        content: "Fix".to_string(),
+        status: TodoStatus::InProgress,
+        active_form: Some("Fixing".to_string()),
+    })
+    .expect("serialize todo item");
+    assert_eq!(encoded["status"], "in_progress");
+    assert_eq!(encoded["activeForm"], "Fixing");
+    let encoded = serde_json::to_value(TodoItem {
+        content: "Fix".to_string(),
+        status: TodoStatus::Pending,
+        active_form: None,
+    })
+    .expect("serialize todo item");
+    assert!(encoded.get("activeForm").is_none());
+    assert_eq!(encoded["status"], "pending");
+}
+
+#[test]
+fn todo_output_reports_counts_and_clears_without_echoing_items() {
+    let cleared = ToolOutput::TodoList { todos: Vec::new() };
+    assert_eq!(cleared.to_model_text(), "Todo list cleared.");
+
+    let output = ToolOutput::TodoList {
+        todos: vec![
+            TodoItem {
+                content: "Secret first step".to_string(),
+                status: TodoStatus::Completed,
+                active_form: None,
+            },
+            TodoItem {
+                content: "Secret second step".to_string(),
+                status: TodoStatus::InProgress,
+                active_form: Some("Doing the second".to_string()),
+            },
+            TodoItem {
+                content: "Secret third step".to_string(),
+                status: TodoStatus::Pending,
+                active_form: None,
+            },
+        ],
+    };
+    let text = output.to_model_text();
+    assert_eq!(
+        text,
+        "Todo list stored: 3 (1 completed, 1 in_progress, 1 pending)."
+    );
+    assert!(!text.contains("Secret"), "result must not echo the list");
+}
+
+#[tokio::test]
+async fn todo_permission_deny_rule_wins_in_every_mode_and_stores_nothing() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(&ws).expect("mkdir");
+    let deny = PermissionRule {
+        tool: "todo_write".to_string(),
+        pattern: "*".to_string(),
+        action: RuleAction::Deny,
+    };
+    let reg = NativeToolRegistry::new();
+
+    for mode in [
+        PermissionMode::Plan,
+        PermissionMode::ReadOnly,
+        PermissionMode::Build,
+        PermissionMode::Auto,
+        PermissionMode::Yolo,
+    ] {
+        let ctx = make_ctx(ws.clone(), state.clone(), mode, vec![deny.clone()]);
+        let err = reg
+            .execute(
+                &ctx,
+                "c_todo_denied",
+                "todo_write",
+                &json!({ "todos": [{ "content": "step", "status": "pending" }] }),
+            )
+            .await
+            .expect_err("explicit deny must stop todo_write");
+        assert!(
+            matches!(err, tekvra_tools::ToolsError::PermissionDenied { .. }),
+            "{mode:?} must deny with PermissionDenied, got {err:?}"
+        );
+        assert!(
+            ctx.todos.lock().expect("todos lock").is_empty(),
+            "{mode:?} must leave the stored list unchanged"
+        );
+    }
+}
+
+#[tokio::test]
+async fn todo_permission_allow_and_ask_rules_are_ignored_and_every_mode_allows_without_prompt() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ws = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(&ws).expect("mkdir");
+    let rules = vec![
+        PermissionRule {
+            tool: "todo_write".to_string(),
+            pattern: "*".to_string(),
+            action: RuleAction::Allow,
+        },
+        PermissionRule {
+            tool: "todo_write".to_string(),
+            pattern: "*".to_string(),
+            action: RuleAction::Ask,
+        },
+    ];
+    let reg = NativeToolRegistry::new();
+
+    for mode in [
+        PermissionMode::Plan,
+        PermissionMode::ReadOnly,
+        PermissionMode::Build,
+        PermissionMode::Auto,
+        PermissionMode::Yolo,
+    ] {
+        let ctx = make_ctx(ws.clone(), state.clone(), mode, rules.clone());
+        assert!(ctx.approval_cb.is_none(), "no prompt callback installed");
+        let out = reg
+            .execute(
+                &ctx,
+                "c_todo_allowed",
+                "todo_write",
+                &json!({ "todos": [
+                    { "content": "Fix", "status": "in_progress", "activeForm": "Fixing" },
+                    { "content": "Test", "status": "completed" }
+                ] }),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{mode:?} must allow todo_write without a prompt: {err}"));
+        assert_eq!(
+            out.to_model_text(),
+            "Todo list stored: 2 (1 completed, 1 in_progress, 0 pending)."
+        );
+        let ToolOutput::TodoList { todos } = &out else {
+            panic!("expected TodoList output");
+        };
+        assert_eq!(todos.len(), 2);
+        assert_eq!(
+            ctx.todos.lock().expect("todos lock").as_slice(),
+            todos.as_slice(),
+            "{mode:?} must store the validated list"
+        );
+
+        let cleared = reg
+            .execute(
+                &ctx,
+                "c_todo_cleared",
+                "todo_write",
+                &json!({ "todos": [] }),
+            )
+            .await
+            .expect("empty list clears");
+        assert_eq!(cleared.to_model_text(), "Todo list cleared.");
+        assert!(ctx.todos.lock().expect("todos lock").is_empty());
+    }
 }

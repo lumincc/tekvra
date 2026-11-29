@@ -391,6 +391,8 @@ pub enum ToolAction {
     },
     /// Updating the session Markdown `plan` document (allowed in `Plan` mode).
     UpdatePlan,
+    /// Updating the session todo list (`todo_write`): session state with no workspace effect.
+    UpdateTodo,
     /// Mutating workspace files (`apply_patch`, `file_write`, `file_edit`).
     WriteWorkspace {
         /// Tool name.
@@ -517,6 +519,7 @@ impl PermissionEvaluator {
                     PermissionDecision::Allow
                 }
             }
+            ToolAction::UpdateTodo => PermissionDecision::Allow,
             ToolAction::ReadWorkspace { .. } => PermissionDecision::Allow,
             ToolAction::WriteWorkspace { tool_name, .. } => {
                 if !self.mode.allows_workspace_writes() {
@@ -862,6 +865,9 @@ impl PermissionEvaluator {
                     .then(|| format!("MCP call `{target}` blocked by explicit `deny` rule"))
             }
             ToolAction::UpdatePlan => None,
+            ToolAction::UpdateTodo => self
+                .matches_rule("todo_write", "*", RuleAction::Deny)
+                .then(|| "`todo_write` blocked by explicit `deny` rule".to_string()),
             ToolAction::UpdateMemory => self
                 .matches_rule("memory_save", "*", RuleAction::Deny)
                 .then(|| "`memory_save` blocked by explicit `deny` rule".to_string()),

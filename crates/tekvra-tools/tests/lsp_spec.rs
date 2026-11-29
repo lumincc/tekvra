@@ -46,6 +46,7 @@ fn make_ctx(
         lsp_manager: lsp.map(std::sync::Arc::new),
         memory_store: None,
         plan_markdown: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
+        todos: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     }
 }
 

@@ -7,18 +7,21 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::json;
-use tekvra_config::{CliConfigOverrides, ConfigPaths, TrustStore, load_config};
+use tekvra_config::{CliConfigOverrides, ConfigPaths, PermissionRule, TrustStore, load_config};
 use tekvra_core::{
-    CompactionConfig, Frame, ReviewTarget, SessionBootstrap, run_code_review, spawn_session,
+    CompactionConfig, Frame, ReviewTarget, SessionBootstrap, SessionHandle, run_code_review,
+    spawn_session,
 };
 use tekvra_protocol::{
-    InputDeliveryMode, PermissionMode, SessionCommand, SessionEvent, TokenUsage,
+    InputDeliveryMode, PermissionMode, RevertScope, RuleAction, SessionCommand, SessionEvent,
+    TodoItem, TodoStatus, TokenUsage, ToolOutput,
 };
 use tekvra_providers::{
     CompletionRequest, CompletionResponse, MessagePart, MessageRole, ModelCapabilities,
     ModelRouter, ProviderDefinition, ProviderDriver, ProviderError, ProviderMessage,
     ProviderRegistry, StreamDelta,
 };
+use tekvra_storage::{StateIndex, WorkspaceSnapshotStore};
 use tempfile::TempDir;
 use tokio::process::Command;
 
@@ -191,6 +194,68 @@ async fn wait_for_turn_complete(rx: &mut tokio::sync::broadcast::Receiver<Sessio
             return status;
         }
     }
+}
+
+/// Waits for the next `TurnCompleted`, returning its status plus every `SteeringInjected`
+/// reason emitted since the last turn boundary.
+async fn wait_for_turn_and_steering(
+    rx: &mut tokio::sync::broadcast::Receiver<SessionEvent>,
+) -> (String, Vec<String>) {
+    let mut reasons = Vec::new();
+    loop {
+        match rx.recv().await.expect("event") {
+            SessionEvent::SteeringInjected { reason, .. } => reasons.push(reason),
+            SessionEvent::TurnCompleted { status, .. } => return (status, reasons),
+            _ => {}
+        }
+    }
+}
+
+async fn submit_prompt(handle: &SessionHandle, prompt: &str) {
+    handle
+        .send(SessionCommand::SubmitInput {
+            prompt: prompt.to_string(),
+            delivery: InputDeliveryMode::Next,
+            images: Vec::new(),
+        })
+        .await
+        .expect("submit");
+}
+
+/// Builds `todo_write` arguments from `(content, status)` pairs.
+fn todo_write_args(items: &[(&str, &str)]) -> serde_json::Value {
+    json!({
+        "todos": items
+            .iter()
+            .map(|(content, status)| json!({ "content": content, "status": status }))
+            .collect::<Vec<_>>()
+    })
+}
+
+/// Flattens every text-bearing part (including tool results) of `request`.
+fn flat_all_text(request: &CompletionRequest) -> String {
+    request
+        .messages
+        .iter()
+        .map(|m| {
+            m.parts
+                .iter()
+                .filter_map(|p| match p {
+                    MessagePart::Text { text, .. } => Some(text.as_str()),
+                    MessagePart::ToolResult { output, .. } => Some(output.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .collect::<Vec<_>>()
+        .join("\n----\n")
+}
+
+/// Flattens the most recent provider request's text and tool-result parts.
+fn last_request_text(driver: &ScriptedDriver) -> String {
+    let requests = driver.recorded_requests();
+    flat_all_text(&requests.last().expect("recorded request").1)
 }
 
 /// Flattens all `Text` parts of every message in `request` for plain-substring assertions
@@ -2022,4 +2087,445 @@ async fn turns_and_tool_calls_emit_trace_spans_attributed_to_the_workspace() {
     );
     assert!(!turn_attrs.contains_key("tekvra.turn.error"));
     assert!(!tool_attrs.values().any(|value| value.contains("notes.txt")));
+}
+
+async fn wait_for_turn_and_todo_lists(
+    rx: &mut tokio::sync::broadcast::Receiver<SessionEvent>,
+) -> (String, Vec<Vec<TodoItem>>) {
+    let mut lists = Vec::new();
+    loop {
+        match rx.recv().await.expect("event") {
+            SessionEvent::ItemCompleted {
+                tool_output: Some(ToolOutput::TodoList { todos }),
+                ..
+            } => lists.push(todos),
+            SessionEvent::TurnCompleted { status, .. } => return (status, lists),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn todo_write_store_replace_clear_and_invalid_calls_update_state() {
+    let tmp = TempDir::new().expect("tempdir");
+    let driver = ScriptedDriver::from_queue(vec![
+        // Turn 1: store two items.
+        tool_call_resp(
+            "td1",
+            "todo_write",
+            json!({"todos": [
+                {"content": "Alpha", "status": "pending"},
+                {"content": "Beta", "status": "completed"}
+            ]}),
+        ),
+        text_resp("stored two"),
+        // Turn 2: replace with a single in-progress item.
+        tool_call_resp(
+            "td2",
+            "todo_write",
+            json!({"todos": [{"content": "Gamma", "status": "in_progress"}]}),
+        ),
+        text_resp("replaced"),
+        // Turn 3: invalid (two in_progress items) leaves the list unchanged.
+        tool_call_resp(
+            "td3",
+            "todo_write",
+            json!({"todos": [
+                {"content": "Delta", "status": "in_progress"},
+                {"content": "Epsilon", "status": "in_progress"}
+            ]}),
+        ),
+        text_resp("invalid attempted"),
+        // Turn 4: `[]` clears.
+        tool_call_resp("td4", "todo_write", json!({"todos": []})),
+        text_resp("cleared"),
+    ]);
+    let handle = spawn_session(setup_bootstrap(&tmp, driver.clone(), PermissionMode::Build))
+        .expect("spawn session");
+    let mut rx = handle.subscribe();
+
+    submit_prompt(&handle, "turn one").await;
+    let (status, lists) = wait_for_turn_and_todo_lists(&mut rx).await;
+    assert_eq!(status, "completed");
+    assert_eq!(lists.len(), 1, "one TodoList result event");
+    let snap = handle.state_snapshot();
+    assert_eq!(
+        snap.todos, lists[0],
+        "runtime state mirrors the tool output"
+    );
+    assert_eq!(snap.todos.len(), 2);
+    assert_eq!(snap.todos[0].content, "Alpha");
+    assert_eq!(snap.todos[0].status, TodoStatus::Pending);
+    assert_eq!(snap.todos[1].status, TodoStatus::Completed);
+    let stored_text = last_request_text(&driver);
+    assert!(
+        stored_text.contains("Todo list stored: 2 (1 completed, 0 in_progress, 1 pending)."),
+        "result line missing: {stored_text}"
+    );
+
+    submit_prompt(&handle, "turn two").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    let snap = handle.state_snapshot();
+    assert_eq!(snap.todos.len(), 1, "replace-all dropped the old list");
+    assert_eq!(snap.todos[0].content, "Gamma");
+
+    submit_prompt(&handle, "turn three").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    let snap = handle.state_snapshot();
+    assert_eq!(
+        snap.todos.len(),
+        1,
+        "invalid call leaves the list unchanged"
+    );
+    assert_eq!(snap.todos[0].content, "Gamma");
+    assert!(
+        last_request_text(&driver).contains("at most one `in_progress`"),
+        "invalid call must report the validation error"
+    );
+
+    submit_prompt(&handle, "turn four").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    assert!(
+        handle.state_snapshot().todos.is_empty(),
+        "an empty array clears the list"
+    );
+    assert!(
+        last_request_text(&driver).contains("Todo list cleared."),
+        "clear result line missing"
+    );
+}
+
+#[tokio::test]
+async fn todo_persistence_resume_restores_latest_stored_list() {
+    let tmp = TempDir::new().expect("tempdir");
+    let driver_a = ScriptedDriver::from_queue(vec![
+        tool_call_resp(
+            "pr1",
+            "todo_write",
+            json!({"todos": [{"content": "Step one", "status": "pending"}]}),
+        ),
+        text_resp("first"),
+        tool_call_resp(
+            "pr2",
+            "todo_write",
+            json!({"todos": [
+                {"content": "Step one", "status": "completed"},
+                {"content": "Step two", "status": "pending"}
+            ]}),
+        ),
+        text_resp("second"),
+    ]);
+    let mut bootstrap_a = setup_bootstrap(&tmp, driver_a, PermissionMode::Build);
+    bootstrap_a.session_id = Some("thr_todo_resume_01".to_string());
+    let handle_a = spawn_session(bootstrap_a).expect("spawn session a");
+    let mut rx_a = handle_a.subscribe();
+    submit_prompt(&handle_a, "turn one").await;
+    assert_eq!(wait_for_turn_complete(&mut rx_a).await, "completed");
+    submit_prompt(&handle_a, "turn two").await;
+    assert_eq!(wait_for_turn_complete(&mut rx_a).await, "completed");
+    drop(rx_a);
+    drop(handle_a);
+    let _ = std::fs::remove_file(
+        tmp.path()
+            .join("state")
+            .join("leases")
+            .join("thr_todo_resume_01.lock"),
+    );
+
+    let driver_b = ScriptedDriver::from_queue(vec![text_resp("resumed")]);
+    let mut bootstrap_b = setup_bootstrap(&tmp, driver_b, PermissionMode::Build);
+    bootstrap_b.session_id = Some("thr_todo_resume_01".to_string());
+    let handle_b = spawn_session(bootstrap_b).expect("resume session");
+    let snap = handle_b.state_snapshot();
+    assert_eq!(snap.todos.len(), 2, "latest list must be restored");
+    assert_eq!(snap.todos[0].content, "Step one");
+    assert_eq!(snap.todos[0].status, TodoStatus::Completed);
+    assert_eq!(snap.todos[1].content, "Step two");
+    assert_eq!(snap.todos[1].status, TodoStatus::Pending);
+}
+
+#[tokio::test]
+async fn todo_persistence_revert_rewinds_to_the_prior_list() {
+    let tmp = TempDir::new().expect("tempdir");
+    let driver = ScriptedDriver::from_queue(vec![
+        text_resp("first"),
+        tool_call_resp(
+            "rv1",
+            "todo_write",
+            todo_write_args(&[("Earlier work", "pending")]),
+        ),
+        text_resp("second"),
+        tool_call_resp(
+            "rv2",
+            "todo_write",
+            todo_write_args(&[("Later work", "pending")]),
+        ),
+        text_resp("third"),
+    ]);
+    let handle = spawn_session(setup_bootstrap(&tmp, driver.clone(), PermissionMode::Build))
+        .expect("spawn session");
+    let mut rx = handle.subscribe();
+    for prompt in ["one", "two", "three"] {
+        submit_prompt(&handle, prompt).await;
+        assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    }
+    assert_eq!(handle.state_snapshot().todos[0].content, "Later work");
+
+    handle
+        .send(SessionCommand::UndoLastTurn {
+            scope: RevertScope::ConversationOnly,
+        })
+        .await
+        .expect("undo");
+
+    let mut content = String::new();
+    for _ in 0..50 {
+        let todos = handle.state_snapshot().todos;
+        if let Some(first) = todos.first() {
+            content.clone_from(&first.content);
+        }
+        if content == "Earlier work" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        content, "Earlier work",
+        "revert must rewind the list to the last card before the undone turn"
+    );
+}
+
+#[tokio::test]
+async fn todo_persistence_fork_inherits_the_list_through_the_rollout_slice() {
+    let tmp = TempDir::new().expect("tempdir");
+    let driver = ScriptedDriver::from_queue(vec![
+        tool_call_resp(
+            "fk1",
+            "todo_write",
+            todo_write_args(&[("Forked work", "pending"), ("Done work", "completed")]),
+        ),
+        text_resp("parent done"),
+    ]);
+    let mut bootstrap = setup_bootstrap(&tmp, driver, PermissionMode::Build);
+    bootstrap.session_id = Some("thr_todo_parent".to_string());
+    let handle = spawn_session(bootstrap).expect("spawn parent");
+    let mut rx = handle.subscribe();
+    submit_prompt(&handle, "parent turn").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    drop(rx);
+    drop(handle);
+    let _ = std::fs::remove_file(
+        tmp.path()
+            .join("state")
+            .join("leases")
+            .join("thr_todo_parent.lock"),
+    );
+
+    let state_dir = tmp.path().join("state");
+    let index = StateIndex::open(&state_dir).expect("open index");
+    let snapshots = WorkspaceSnapshotStore::new(&state_dir);
+    let child_id = snapshots
+        .fork_session(&index, "thr_todo_parent", None, 1_700_000_000)
+        .expect("fork session");
+
+    let driver_b = ScriptedDriver::from_queue(vec![text_resp("child")]);
+    let mut bootstrap_b = setup_bootstrap(&tmp, driver_b, PermissionMode::Build);
+    bootstrap_b.session_id = Some(child_id);
+    let handle_b = spawn_session(bootstrap_b).expect("spawn fork");
+    let todos = handle_b.state_snapshot().todos;
+    assert_eq!(todos.len(), 2, "fork inherits the pre-fork list");
+    assert_eq!(todos[0].content, "Forked work");
+    assert_eq!(todos[1].content, "Done work");
+}
+
+#[tokio::test]
+async fn todo_reminder_appends_once_for_open_items_and_is_suppressed_by_a_write() {
+    let tmp = TempDir::new().expect("tempdir");
+    let driver = ScriptedDriver::from_queue(vec![
+        tool_call_resp(
+            "tr1",
+            "todo_write",
+            todo_write_args(&[
+                ("Implement parser", "pending"),
+                ("Write tests", "completed"),
+            ]),
+        ),
+        text_resp("list stored"),
+        text_resp("still working"),
+    ]);
+    let handle = spawn_session(setup_bootstrap(&tmp, driver.clone(), PermissionMode::Build))
+        .expect("spawn session");
+    let mut rx = handle.subscribe();
+
+    submit_prompt(&handle, "start").await;
+    let (status, reasons) = wait_for_turn_and_steering(&mut rx).await;
+    assert_eq!(status, "completed");
+    assert!(
+        !reasons.iter().any(|reason| reason == "todo_reminder"),
+        "a write during the turn suppresses the reminder: {reasons:?}"
+    );
+
+    submit_prompt(&handle, "continue").await;
+    let (status, reasons) = wait_for_turn_and_steering(&mut rx).await;
+    assert_eq!(status, "completed");
+    assert_eq!(
+        reasons
+            .iter()
+            .filter(|reason| *reason == "todo_reminder")
+            .count(),
+        1,
+        "exactly one reminder for a completed turn with open items: {reasons:?}"
+    );
+
+    submit_prompt(&handle, "next prompt").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    let text = last_request_text(&driver);
+    assert!(
+        text.contains("The todo list still has 1 open item(s)"),
+        "reminder body must reach the next request: {text}"
+    );
+    assert!(
+        text.contains("1. [pending] Implement parser"),
+        "reminder must name the open item: {text}"
+    );
+}
+
+#[tokio::test]
+async fn todo_reminder_fires_after_a_denied_write() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // Seed the list in a session without the deny rule, then resume under the rule.
+    let seed_driver = ScriptedDriver::from_queue(vec![
+        tool_call_resp(
+            "dn0",
+            "todo_write",
+            todo_write_args(&[("Blocked item", "pending")]),
+        ),
+        text_resp("stored"),
+    ]);
+    let mut seed = setup_bootstrap(&tmp, seed_driver, PermissionMode::Build);
+    seed.session_id = Some("thr_todo_denied".to_string());
+    let seed_handle = spawn_session(seed).expect("spawn seed session");
+    let mut seed_rx = seed_handle.subscribe();
+    submit_prompt(&seed_handle, "seed").await;
+    assert_eq!(wait_for_turn_complete(&mut seed_rx).await, "completed");
+    drop(seed_rx);
+    drop(seed_handle);
+    let _ = std::fs::remove_file(
+        tmp.path()
+            .join("state")
+            .join("leases")
+            .join("thr_todo_denied.lock"),
+    );
+
+    let driver = ScriptedDriver::from_queue(vec![
+        tool_call_resp(
+            "dn1",
+            "todo_write",
+            todo_write_args(&[("Blocked item", "completed")]),
+        ),
+        text_resp("attempted blocked update"),
+    ]);
+    let mut bootstrap = setup_bootstrap(&tmp, driver, PermissionMode::Build);
+    bootstrap.session_id = Some("thr_todo_denied".to_string());
+    bootstrap.config.permission_rules.push(PermissionRule {
+        tool: "todo_write".to_string(),
+        pattern: "*".to_string(),
+        action: RuleAction::Deny,
+    });
+    let handle = spawn_session(bootstrap).expect("resume with deny rule");
+    let mut rx = handle.subscribe();
+
+    submit_prompt(&handle, "second").await;
+    let (status, reasons) = wait_for_turn_and_steering(&mut rx).await;
+    assert_eq!(status, "completed");
+    assert!(
+        reasons.iter().any(|reason| reason == "todo_reminder"),
+        "a denied call does not count as an update, so the reminder still fires: {reasons:?}"
+    );
+    assert_eq!(
+        handle.state_snapshot().todos[0].status,
+        TodoStatus::Pending,
+        "denied call must not mutate the stored list"
+    );
+}
+
+#[tokio::test]
+async fn todo_reminder_is_skipped_for_subagent_turns() {
+    let tmp = TempDir::new().expect("tempdir");
+    let driver = ScriptedDriver::from_queue(vec![
+        tool_call_resp(
+            "sg1",
+            "todo_write",
+            todo_write_args(&[("Subagent item", "pending")]),
+        ),
+        text_resp("child done"),
+        text_resp("child follow-up"),
+    ]);
+    let mut bootstrap = setup_bootstrap(&tmp, driver, PermissionMode::Build);
+    bootstrap.subagent_depth = 1;
+    let handle = spawn_session(bootstrap).expect("spawn child session");
+    let mut rx = handle.subscribe();
+
+    submit_prompt(&handle, "first").await;
+    let (status, _) = wait_for_turn_and_steering(&mut rx).await;
+    assert_eq!(status, "completed");
+
+    submit_prompt(&handle, "second").await;
+    let (status, reasons) = wait_for_turn_and_steering(&mut rx).await;
+    assert_eq!(status, "completed");
+    assert!(
+        !reasons.iter().any(|reason| reason == "todo_reminder"),
+        "subagent turns never get the reminder: {reasons:?}"
+    );
+}
+
+#[tokio::test]
+async fn todo_reminder_is_bounded_to_twenty_items_and_120_chars() {
+    let tmp = TempDir::new().expect("tempdir");
+    let long_content = "x".repeat(200);
+    let mut items = vec![json!({"content": long_content, "status": "pending"})];
+    for index in 2..=25 {
+        items.push(json!({"content": format!("item {index}"), "status": "pending"}));
+    }
+    let driver = ScriptedDriver::from_queue(vec![
+        tool_call_resp("bd1", "todo_write", json!({"todos": items})),
+        text_resp("stored many"),
+        text_resp("open items remain"),
+        text_resp("still open"),
+    ]);
+    let handle = spawn_session(setup_bootstrap(&tmp, driver.clone(), PermissionMode::Build))
+        .expect("spawn session");
+    let mut rx = handle.subscribe();
+
+    submit_prompt(&handle, "store many").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    submit_prompt(&handle, "no update").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+    // The reminder appended at the end of the second turn reaches the third request.
+    submit_prompt(&handle, "observe").await;
+    assert_eq!(wait_for_turn_complete(&mut rx).await, "completed");
+
+    let text = last_request_text(&driver);
+    assert!(
+        text.contains("The todo list still has 25 open item(s)"),
+        "open count must cover every open item: {text}"
+    );
+    assert!(
+        text.contains(&format!("1. [pending] {}", "x".repeat(120))),
+        "each content is capped at 120 characters"
+    );
+    assert!(
+        !text.contains(&"x".repeat(121)),
+        "no item content may exceed 120 characters"
+    );
+    assert!(text.contains("20. [pending] item 20"), "20 items listed");
+    assert!(
+        !text.contains("21. [pending]"),
+        "at most 20 items are listed"
+    );
+    assert!(
+        text.contains("(+ 5 more open item(s) not listed)"),
+        "not-listed trailer must report the remainder"
+    );
 }

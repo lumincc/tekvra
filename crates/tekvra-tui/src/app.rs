@@ -25,14 +25,15 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use tekvra_core::{ReviewTarget, SessionHandle, SubagentEntry};
+use tekvra_protocol::tools::{TodoItem, TodoStatus};
 use tekvra_protocol::{
     ApprovalResolution, InputDeliveryMode, KeyChord, KeySpec, KeymapSpec, PermissionMode,
-    RevertScope, ReviewFinding, SessionCommand, SessionEvent, TokenUsage,
+    RevertScope, ReviewFinding, SessionCommand, SessionEvent, TokenUsage, ToolOutput,
 };
 use tekvra_storage::{RolloutRecord, StateIndex, WorkspaceSnapshotStore};
 
 use crate::TuiError;
-use crate::cards::{ToolCardState, render_tool_card};
+use crate::cards::{ToolCardState, render_tool_card, truncate_chars};
 use crate::markdown::render_markdown_lines;
 use crate::modals::{
     ApprovalModalState, BUILTIN_SLASH_COMMANDS, CompletionKind, CompletionPopupState,
@@ -607,6 +608,27 @@ impl TuiApp {
         } else {
             &self.main_transcript
         }
+    }
+
+    /// Returns the latest `todo_write` list recorded in the main transcript, or an empty list.
+    ///
+    /// The list is derived from the visible transcript so live events, resume, fork, session
+    /// switch, and conversation revert all agree without any extra stored TUI state.
+    #[must_use]
+    pub fn current_todos(&self) -> Vec<TodoItem> {
+        self.main_transcript
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                TranscriptEntry::ToolCard(card) if card.tool_name == "todo_write" => {
+                    match &card.output {
+                        ToolOutput::TodoList { todos } => Some(todos.clone()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 
     fn active_transcript_mut(&mut self) -> &mut Vec<TranscriptEntry> {
@@ -1638,6 +1660,7 @@ impl TuiApp {
             .as_deref()
             .map(|g| format!(" | GOAL:{g}"))
             .unwrap_or_default();
+        let todo_badge = todo_status_segment(&self.current_todos(), self.turn_running);
         let ctx_pct = if self.context_window > 0 {
             format!(
                 " | ctx {:.0}%",
@@ -1649,7 +1672,7 @@ impl TuiApp {
             String::new()
         };
         let status_text = format!(
-            " TEKVRA | {} | mode={:?} | model={} | in={} (cache {:.0}%) out={} ${:.4}{ctx_pct}{}",
+            " TEKVRA | {} | mode={:?} | model={} | in={} (cache {:.0}%) out={} ${:.4}{ctx_pct}{}{todo_badge}",
             view_label,
             self.mode,
             self.active_model,
@@ -2619,6 +2642,27 @@ fn event_thread_id(ev: &SessionEvent) -> Option<&str> {
     }
 }
 
+/// Formats the status-bar todo segment: ` | ⦿ <activeForm or content>` for the `in_progress`
+/// item while a turn runs, otherwise empty. The segment is cut to 80 characters plus `…`.
+#[must_use]
+pub fn todo_status_segment(todos: &[TodoItem], turn_running: bool) -> String {
+    if !turn_running {
+        return String::new();
+    }
+    let Some(item) = todos
+        .iter()
+        .find(|item| item.status == TodoStatus::InProgress)
+    else {
+        return String::new();
+    };
+    let label = item
+        .active_form
+        .as_deref()
+        .filter(|form| !form.is_empty())
+        .unwrap_or(&item.content);
+    truncate_chars(&format!(" | ⦿ {label}"), 80)
+}
+
 /// Formats the MCP progress status line: `mcp server/tool: progress[/total][ message]`.
 pub fn format_mcp_progress(
     server: &str,
@@ -2656,6 +2700,7 @@ fn infer_tool_label(out: &tekvra_protocol::ToolOutput) -> &'static str {
         tekvra_protocol::ToolOutput::Outline { .. } => "file_index",
         tekvra_protocol::ToolOutput::Search { .. } => "file_grep",
         tekvra_protocol::ToolOutput::Plan { .. } => "plan",
+        tekvra_protocol::ToolOutput::TodoList { .. } => "todo_write",
         tekvra_protocol::ToolOutput::Question { .. } => "question",
         tekvra_protocol::ToolOutput::SubagentCard { .. } => "task",
         tekvra_protocol::ToolOutput::CodeExecution { .. } => "code",

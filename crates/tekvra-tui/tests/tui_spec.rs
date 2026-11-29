@@ -11,13 +11,16 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use tekvra_core::SubagentEntry;
+use tekvra_protocol::tools::{TodoItem, TodoStatus};
 use tekvra_protocol::{
     ApprovalPrompt, ApprovalResolution, ApprovalScope, GrantLifetime, InputDeliveryMode,
     KeymapSpec, PermissionMode, ScopeLadderOption, SessionCommand, SessionEvent, ToolOutput,
 };
+use tekvra_storage::RolloutRecord;
+use tekvra_tui::app::todo_status_segment;
 use tekvra_tui::{
-    ActiveOverlay, BUILTIN_SLASH_COMMANDS, CodeHighlighter, SearchOverlayState, TranscriptEntry,
-    TuiApp, TuiCommand, TuiRuntimeHooks, build_completion_popup,
+    ActiveOverlay, BUILTIN_SLASH_COMMANDS, CodeHighlighter, SearchOverlayState, ToolCardState,
+    TranscriptEntry, TuiApp, TuiCommand, TuiRuntimeHooks, build_completion_popup, render_tool_card,
 };
 
 fn render_screen_text(app: &TuiApp, width: u16, height: u16) -> String {
@@ -1310,4 +1313,277 @@ fn keymap_reserved_ctrl_o_is_rejected_and_names_the_builtin_toggle() {
     assert!(err.contains("Raw/Filtered tool-output toggle"), "{err}");
     // The `Alt` variant stays available to plugins.
     assert!(KeymapSpec::parse("n", "<A-o>", "/review").is_ok());
+}
+
+fn todo_item(content: &str, status: TodoStatus, active_form: Option<&str>) -> TodoItem {
+    TodoItem {
+        content: content.to_string(),
+        status,
+        active_form: active_form.map(str::to_string),
+    }
+}
+
+fn todo_line_text(line: &ratatui::text::Line<'_>) -> String {
+    line.spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+fn todo_card_lines(todos: Vec<TodoItem>, collapsed: bool) -> Vec<String> {
+    let mut card = ToolCardState::new("call_todo", "todo_write", ToolOutput::TodoList { todos });
+    card.collapsed = collapsed;
+    render_tool_card(&card, false)
+        .iter()
+        .map(todo_line_text)
+        .collect()
+}
+
+fn todo_tool_card(call_id: &str, todos: Vec<TodoItem>) -> RolloutRecord {
+    RolloutRecord::ToolCard {
+        turn_id: "turn_1".to_string(),
+        call_id: call_id.to_string(),
+        tool_name: "todo_write".to_string(),
+        output: ToolOutput::TodoList { todos },
+    }
+}
+
+fn todo_item_completed(app: &mut TuiApp, todos: Vec<TodoItem>) {
+    app.apply_session_event(SessionEvent::ItemCompleted {
+        thread_id: app.session_id.clone(),
+        turn_id: "turn_1".to_string(),
+        item_id: "call_todo".to_string(),
+        text: "Todo list stored".to_string(),
+        tool_output: Some(ToolOutput::TodoList { todos }),
+    });
+}
+
+#[test]
+fn todo_card_renders_glyphs_active_form_and_completed_count() {
+    let todos = vec![
+        todo_item("Read the spec", TodoStatus::Completed, None),
+        todo_item("Write the code", TodoStatus::Completed, None),
+        todo_item(
+            "Write the tests",
+            TodoStatus::InProgress,
+            Some("Running tests"),
+        ),
+        todo_item("Commit", TodoStatus::Pending, None),
+    ];
+    let lines = todo_card_lines(todos, false);
+    assert_eq!(lines[0], "▾ [todo_write] Todos 2/4 completed");
+    let body = lines[1..].join("\n");
+    assert!(body.contains("☑ Read the spec"), "{body}");
+    assert!(body.contains("☑ Write the code"), "{body}");
+    assert!(body.contains("◉ Running tests"), "{body}");
+    assert!(body.contains("☐ Commit"), "{body}");
+
+    // An in-progress item without `activeForm` falls back to its content.
+    let lines = todo_card_lines(
+        vec![todo_item("Fallback content", TodoStatus::InProgress, None)],
+        false,
+    );
+    assert!(lines[1].contains("◉ Fallback content"), "{}", lines[1]);
+}
+
+#[test]
+fn todo_card_caps_lines_truncates_items_and_collapses() {
+    let mut todos: Vec<TodoItem> = (0..30)
+        .map(|i| todo_item(&format!("item {i}"), TodoStatus::Pending, None))
+        .collect();
+    todos[0].content = "x".repeat(150);
+    let lines = todo_card_lines(todos, false);
+    // Header + 20 capped item lines + "… N more" trailer.
+    assert_eq!(lines.len(), 1 + 20 + 1, "{lines:?}");
+    assert!(lines.last().unwrap().contains("… 10 more"), "{lines:?}");
+    // Each item line is cut to 100 characters plus the ellipsis.
+    let first = lines[1].trim_start_matches("  │ ☐ ");
+    assert!(first.ends_with('…'), "{first}");
+    assert_eq!(first.chars().count(), 101, "{first}");
+    assert!(
+        !lines.iter().any(|line| line.contains("item 20")),
+        "{lines:?}"
+    );
+
+    // Collapsing hides the item body but keeps the header.
+    let collapsed = todo_card_lines(vec![todo_item("only", TodoStatus::Pending, None)], true);
+    assert_eq!(collapsed.len(), 1, "{collapsed:?}");
+    assert!(collapsed[0].contains("Todos 0/1 completed"));
+}
+
+#[test]
+fn todo_card_empty_list_says_cleared() {
+    let lines = todo_card_lines(Vec::new(), false);
+    assert_eq!(lines, vec!["▾ [todo_write] Todos cleared".to_string()]);
+}
+
+#[test]
+fn todo_badge_empty_without_running_turn_or_active_item() {
+    let todos = vec![
+        todo_item("done", TodoStatus::Completed, None),
+        todo_item("later", TodoStatus::Pending, None),
+    ];
+    assert_eq!(todo_status_segment(&todos, false), "");
+    assert_eq!(todo_status_segment(&todos, true), "");
+}
+
+#[test]
+fn todo_badge_shows_active_form_while_running_and_cuts_long_labels() {
+    let active = vec![todo_item(
+        "Write the code",
+        TodoStatus::InProgress,
+        Some("Running tests"),
+    )];
+    assert_eq!(todo_status_segment(&active, true), " | ⦿ Running tests");
+
+    let fallback = vec![todo_item("Write the code", TodoStatus::InProgress, None)];
+    assert_eq!(todo_status_segment(&fallback, true), " | ⦿ Write the code");
+
+    let long = vec![todo_item(&"y".repeat(200), TodoStatus::InProgress, None)];
+    let segment = todo_status_segment(&long, true);
+    assert!(segment.ends_with('…'), "{segment}");
+    assert_eq!(segment.chars().count(), 81, "{segment}");
+}
+
+#[test]
+fn todo_badge_appears_on_status_row_only_while_the_turn_runs() {
+    let mut app = TuiApp::new("thr_todo", "openai/gpt-5.4-codex", PermissionMode::Build);
+    todo_item_completed(
+        &mut app,
+        vec![todo_item(
+            "Write the code",
+            TodoStatus::InProgress,
+            Some("Running tests"),
+        )],
+    );
+    let idle = render_screen_text(&app, 240, 28);
+    assert!(!idle.contains("⦿"), "{idle}");
+
+    app.apply_session_event(SessionEvent::TurnStarted {
+        thread_id: "thr_todo".to_string(),
+        turn_id: "turn_1".to_string(),
+    });
+    let running = render_screen_text(&app, 240, 28);
+    assert!(running.contains("⦿ Running tests"), "{running}");
+
+    app.apply_session_event(SessionEvent::TurnCompleted {
+        thread_id: "thr_todo".to_string(),
+        turn_id: "turn_1".to_string(),
+        status: "completed".to_string(),
+        error: None,
+    });
+    let finished = render_screen_text(&app, 240, 28);
+    assert!(!finished.contains("⦿"), "{finished}");
+}
+
+#[test]
+fn todo_resume_shows_latest_stored_list() {
+    let records = vec![
+        todo_tool_card(
+            "call_1",
+            vec![todo_item("old step", TodoStatus::Pending, None)],
+        ),
+        todo_tool_card(
+            "call_2",
+            vec![todo_item(
+                "new step",
+                TodoStatus::InProgress,
+                Some("Doing new"),
+            )],
+        ),
+    ];
+    let mut app = TuiApp::new("thr_todo", "openai/gpt-5.4-codex", PermissionMode::Build);
+    app.load_main_rollout("thr_resumed", "openai/gpt-5.4-codex", &records);
+    let todos = app.current_todos();
+    assert_eq!(todos.len(), 1);
+    assert_eq!(todos[0].content, "new step");
+    assert_eq!(todos[0].active_form.as_deref(), Some("Doing new"));
+    assert!(
+        render_screen_text(&app, 120, 28).contains("[todo_write] Todos 0/1 completed"),
+        "resumed card must be visible"
+    );
+}
+
+#[test]
+fn todo_fork_inherits_the_pre_fork_list() {
+    let records = [
+        todo_tool_card(
+            "call_1",
+            vec![todo_item("fork point", TodoStatus::Pending, None)],
+        ),
+        todo_tool_card(
+            "call_2",
+            vec![todo_item("after fork", TodoStatus::Pending, None)],
+        ),
+    ];
+    let mut app = TuiApp::new("thr_todo", "openai/gpt-5.4-codex", PermissionMode::Build);
+    // A fork slices the rollout through the fork point: only the first card remains.
+    app.load_main_rollout("thr_fork", "openai/gpt-5.4-codex", &records[..1]);
+    let todos = app.current_todos();
+    assert_eq!(todos.len(), 1);
+    assert_eq!(todos[0].content, "fork point");
+}
+
+#[test]
+fn todo_session_switch_replaces_the_derived_list() {
+    let mut app = TuiApp::new("thr_todo", "openai/gpt-5.4-codex", PermissionMode::Build);
+    app.load_main_rollout(
+        "thr_one",
+        "openai/gpt-5.4-codex",
+        &[todo_tool_card(
+            "call_1",
+            vec![todo_item("first session", TodoStatus::Pending, None)],
+        )],
+    );
+    assert_eq!(app.current_todos()[0].content, "first session");
+
+    app.load_main_rollout("thr_two", "openai/gpt-5.4-codex", &[]);
+    assert!(app.current_todos().is_empty());
+    assert!(!render_screen_text(&app, 120, 28).contains("[todo_write]"));
+}
+
+#[test]
+fn todo_revert_rewinds_to_the_last_list_before_the_reverted_turn() {
+    let records = vec![
+        todo_tool_card(
+            "call_1",
+            vec![todo_item("before revert", TodoStatus::Pending, None)],
+        ),
+        todo_tool_card(
+            "call_2",
+            vec![todo_item("reverted turn", TodoStatus::Pending, None)],
+        ),
+    ];
+    let mut app = TuiApp::new("thr_todo", "openai/gpt-5.4-codex", PermissionMode::Build);
+    app.load_main_rollout("thr_revert", "openai/gpt-5.4-codex", &records);
+    assert_eq!(app.current_todos()[0].content, "reverted turn");
+
+    // Revert truncates the rollout at the turn boundary, so the panel re-derives the list.
+    app.load_main_rollout("thr_revert", "openai/gpt-5.4-codex", &records[..1]);
+    let todos = app.current_todos();
+    assert_eq!(todos.len(), 1);
+    assert_eq!(todos[0].content, "before revert");
+}
+
+#[test]
+fn todo_reminder_steering_event_renders_as_a_banner() {
+    let mut app = TuiApp::new("thr_todo", "openai/gpt-5.4-codex", PermissionMode::Build);
+    app.apply_session_event(SessionEvent::SteeringInjected {
+        thread_id: "thr_todo".to_string(),
+        turn_id: "turn_1".to_string(),
+        reason: "todo_reminder".to_string(),
+        message: "The todo list still has 2 open item(s), and `todo_write` did not update it"
+            .to_string(),
+    });
+    let screen = render_screen_text(&app, 160, 28);
+    assert!(screen.contains("[todo_reminder]"), "{screen}");
+    assert!(screen.contains("still has 2 open item(s)"), "{screen}");
+    assert_eq!(
+        last_banner(&app),
+        Some("The todo list still has 2 open item(s), and `todo_write` did not update it")
+    );
+    assert!(
+        !screen.contains("[task]"),
+        "reminder must not be labelled a task"
+    );
 }

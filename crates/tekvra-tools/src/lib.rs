@@ -53,8 +53,9 @@ pub use pty::{
     PtyCommandRequest, PtyCompletionNotice, PtySessionManager, build_sanitized_shell_env,
 };
 pub use registry::{
-    ApprovalCallback, NativeToolRegistry, QuestionCallback, SessionMcpAuthorizer,
-    ToolExecutionContext, build_tool_definitions_for_model, run_permission_ladder,
+    ApprovalCallback, MAX_TODO_ACTIVE_FORM_CHARS, MAX_TODO_CONTENT_CHARS, MAX_TODO_ITEMS,
+    NativeToolRegistry, QuestionCallback, SessionMcpAuthorizer, ToolExecutionContext,
+    build_tool_definitions_for_model, run_permission_ladder, validate_todo_list,
 };
 pub use web_and_code::{
     McpCallAuthorizer, McpElicitationHook, McpGateway, McpProgressHook, McpPromptArgument,

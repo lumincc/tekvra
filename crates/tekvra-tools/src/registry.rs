@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tekvra_config::AgentSettings;
-use tekvra_protocol::{ApprovalPrompt, ApprovalResolution, ToolOutput};
+use tekvra_protocol::{ApprovalPrompt, ApprovalResolution, TodoItem, TodoStatus, ToolOutput};
 use tekvra_providers::{ModelCapabilities, ToolDefinition};
 use tekvra_storage::{StateIndex, WorkspaceSnapshotStore};
 
@@ -27,6 +27,13 @@ use crate::permissions::{PermissionDecision, PermissionEvaluator, ToolAction};
 use crate::pty::{PtyCommandRequest, PtySessionManager};
 use crate::web_and_code::{McpCallAuthorizer, McpGateway, MontyCodeSandbox, SafeWebFetcher};
 use crate::web_search::{DEFAULT_WEBSEARCH_BASE_URL, WebSearcher};
+
+/// Maximum number of items accepted by one `todo_write` call.
+pub const MAX_TODO_ITEMS: usize = 50;
+/// Maximum character count of one `todo_write` item `content`.
+pub const MAX_TODO_CONTENT_CHARS: usize = 200;
+/// Maximum character count of one `todo_write` item `activeForm`.
+pub const MAX_TODO_ACTIVE_FORM_CHARS: usize = 80;
 
 /// Host callback invoked when a tool call requires interactive user approval (`ApprovalPrompt`).
 #[async_trait]
@@ -78,6 +85,8 @@ pub struct ToolExecutionContext {
     pub memory_store: Option<Arc<MemoryStore>>,
     /// Latest session plan Markdown updated via `plan`.
     pub plan_markdown: Arc<Mutex<String>>,
+    /// Latest session todo list stored via `todo_write` (replace-all).
+    pub todos: Arc<Mutex<Vec<TodoItem>>>,
 }
 
 /// Builds the prompt-cache-stable LLM [`ToolDefinition`] roster for `model`.
@@ -323,6 +332,28 @@ pub fn build_tool_definitions_for_model(model: &ModelCapabilities) -> Vec<ToolDe
                 "type": "object",
                 "properties": { "markdown": { "type": "string" } },
                 "required": ["markdown"]
+            }),
+        ),
+        (
+            "todo_write",
+            "Replace the session todo list with the complete list of steps. Every call replaces the previous list, so always send all items; `[]` clears it. Accepts at most 50 items with at most one `in_progress`; at most 200 characters per `content` and 80 per `activeForm`. The result is a short count summary, never an echo of the list.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "todos": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": { "type": "string" },
+                                "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] },
+                                "activeForm": { "type": "string" }
+                            },
+                            "required": ["content", "status"]
+                        }
+                    }
+                },
+                "required": ["todos"]
             }),
         ),
         (
@@ -607,6 +638,18 @@ impl NativeToolRegistry {
                 Ok(ToolOutput::Plan {
                     markdown: markdown.to_string(),
                 })
+            }
+            "todo_write" => {
+                let todos = validate_todo_list(args)?;
+                self.authorize(ctx, call_id, ToolAction::UpdateTodo).await?;
+                {
+                    let mut stored = ctx
+                        .todos
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *stored = todos.clone();
+                }
+                Ok(ToolOutput::TodoList { todos })
             }
             "question" => {
                 let qs: Vec<String> = args
@@ -1079,4 +1122,103 @@ fn req_str<'a>(args: &'a Value, field: &str) -> Result<&'a str, ToolsError> {
     args.get(field)
         .and_then(Value::as_str)
         .ok_or_else(|| ToolsError::invalid(format!("missing required string argument `{field}`")))
+}
+
+/// Parses and validates the complete `todo_write` argument object.
+///
+/// `content` and `activeForm` are trimmed, an empty `activeForm` becomes absent,
+/// and unknown item fields are ignored. Limits count Unicode scalar values.
+///
+/// # Errors
+/// Returns [`ToolsError::InvalidInput`] naming the offending item index when the
+/// list is malformed (see the `todo_write` contract).
+pub fn validate_todo_list(args: &Value) -> Result<Vec<TodoItem>, ToolsError> {
+    let items = args
+        .get("todos")
+        .ok_or_else(|| ToolsError::invalid("`todo_write` requires a `todos` array"))?
+        .as_array()
+        .ok_or_else(|| ToolsError::invalid("`todo_write` `todos` must be an array"))?;
+    if items.len() > MAX_TODO_ITEMS {
+        return Err(ToolsError::invalid(format!(
+            "`todo_write` accepts at most {MAX_TODO_ITEMS} items; received {}",
+            items.len()
+        )));
+    }
+
+    let mut todos = Vec::with_capacity(items.len());
+    let mut in_progress: Option<usize> = None;
+    for (index, item) in items.iter().enumerate() {
+        let item = item.as_object().ok_or_else(|| {
+            ToolsError::invalid(format!("`todo_write` item {index} must be an object"))
+        })?;
+
+        let content = item
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                ToolsError::invalid(format!(
+                    "`todo_write` item {index} requires a string `content`"
+                ))
+            })?
+            .trim();
+        if content.is_empty() {
+            return Err(ToolsError::invalid(format!(
+                "`todo_write` item {index} `content` must not be blank"
+            )));
+        }
+        if content.chars().count() > MAX_TODO_CONTENT_CHARS {
+            return Err(ToolsError::invalid(format!(
+                "`todo_write` item {index} `content` exceeds {MAX_TODO_CONTENT_CHARS} characters"
+            )));
+        }
+
+        let status = match item.get("status").and_then(Value::as_str) {
+            Some("pending") => TodoStatus::Pending,
+            Some("in_progress") => TodoStatus::InProgress,
+            Some("completed") => TodoStatus::Completed,
+            Some(other) => {
+                return Err(ToolsError::invalid(format!(
+                    "`todo_write` item {index} has unknown `status` `{other}`; expected `pending`, `in_progress`, or `completed`"
+                )));
+            }
+            None => {
+                return Err(ToolsError::invalid(format!(
+                    "`todo_write` item {index} requires a string `status`"
+                )));
+            }
+        };
+        if status == TodoStatus::InProgress {
+            if let Some(previous) = in_progress {
+                return Err(ToolsError::invalid(format!(
+                    "`todo_write` allows at most one `in_progress` item, but items {previous} and {index} both are"
+                )));
+            }
+            in_progress = Some(index);
+        }
+
+        let active_form = match item.get("activeForm") {
+            None => None,
+            Some(value) => {
+                let form = value.as_str().ok_or_else(|| {
+                    ToolsError::invalid(format!(
+                        "`todo_write` item {index} `activeForm` must be a string"
+                    ))
+                })?;
+                let form = form.trim();
+                if form.chars().count() > MAX_TODO_ACTIVE_FORM_CHARS {
+                    return Err(ToolsError::invalid(format!(
+                        "`todo_write` item {index} `activeForm` exceeds {MAX_TODO_ACTIVE_FORM_CHARS} characters"
+                    )));
+                }
+                (!form.is_empty()).then(|| form.to_string())
+            }
+        };
+
+        todos.push(TodoItem {
+            content: content.to_string(),
+            status,
+            active_form,
+        });
+    }
+    Ok(todos)
 }

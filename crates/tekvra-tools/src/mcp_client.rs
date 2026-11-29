@@ -228,7 +228,7 @@ struct InboundRouter {
     catalog_dirty: Arc<AtomicBool>,
     /// Progress token → tool name of each in-flight `tools/call`.
     tracked_calls: TrackedCalls,
-    progress_tx: mpsc::UnboundedSender<ProgressUpdate>,
+    progress_tx: mpsc::UnboundedSender<ProgressMessage>,
 }
 
 impl InboundRouter {
@@ -243,12 +243,14 @@ impl InboundRouter {
             if let Some(update) = parse_progress_notification(msg)
                 && let Some(tool) = self.tool_for_token(update.token)
             {
-                let _ = self.progress_tx.send(ProgressUpdate {
-                    tool,
-                    progress: update.progress,
-                    total: update.total,
-                    message: update.message,
-                });
+                let _ = self
+                    .progress_tx
+                    .send(ProgressMessage::Update(ProgressUpdate {
+                        tool,
+                        progress: update.progress,
+                        total: update.total,
+                        message: update.message,
+                    }));
             }
             return;
         }
@@ -342,6 +344,23 @@ impl InboundRouter {
             .get(&token)
             .cloned()
     }
+
+    /// Delivers any coalesced progress held for `tool` before returning, so a call's final
+    /// value is on the hook by the time `call_tool` returns.
+    async fn flush_progress(&self, tool: &str) {
+        let (done_tx, done_rx) = oneshot::channel();
+        if self
+            .progress_tx
+            .send(ProgressMessage::Flush {
+                tool: tool.to_string(),
+                done: done_tx,
+            })
+            .is_err()
+        {
+            return;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(1), done_rx).await;
+    }
 }
 
 /// Progress token → tool name of each in-flight `tools/call`. Tokens are JSON-RPC ids skipped
@@ -366,6 +385,16 @@ struct ProgressUpdate {
     progress: f64,
     total: Option<f64>,
     message: Option<String>,
+}
+
+/// Everything the progress forwarder receives: an update to coalesce, or a request to deliver
+/// the latest held value for one tool immediately (the call-completion flush).
+enum ProgressMessage {
+    Update(ProgressUpdate),
+    Flush {
+        tool: String,
+        done: oneshot::Sender<()>,
+    },
 }
 
 /// One `notifications/progress` frame as sent by the server.
@@ -404,7 +433,7 @@ fn parse_progress_notification(msg: &Value) -> Option<ParsedProgress> {
 /// Per-transport forwarder for one server: coalesces progress updates to at most one hook
 /// delivery per call per [`PROGRESS_MIN_INTERVAL`] while always delivering the latest value.
 async fn forward_progress(
-    mut rx: mpsc::UnboundedReceiver<ProgressUpdate>,
+    mut rx: mpsc::UnboundedReceiver<ProgressMessage>,
     server_name: String,
     hooks: SharedMcpHooks,
 ) {
@@ -413,15 +442,27 @@ async fn forward_progress(
     let mut flush_at: Option<Instant> = None;
     loop {
         tokio::select! {
-            update = rx.recv() => {
-                let Some(update) = update else { break };
-                let now = Instant::now();
-                if due(now, last_sent.get(&update.tool)) {
-                    deliver_progress(&server_name, &hooks, &update);
-                    last_sent.insert(update.tool.clone(), now);
-                } else {
-                    held.insert(update.tool.clone(), update);
-                    flush_at = next_flush(&held, &last_sent);
+            message = rx.recv() => {
+                let Some(message) = message else { break };
+                match message {
+                    ProgressMessage::Update(update) => {
+                        let now = Instant::now();
+                        if due(now, last_sent.get(&update.tool)) {
+                            deliver_progress(&server_name, &hooks, &update);
+                            last_sent.insert(update.tool.clone(), now);
+                        } else {
+                            held.insert(update.tool.clone(), update);
+                            flush_at = next_flush(&held, &last_sent);
+                        }
+                    }
+                    ProgressMessage::Flush { tool, done } => {
+                        if let Some(update) = held.remove(&tool) {
+                            deliver_progress(&server_name, &hooks, &update);
+                            last_sent.insert(tool, Instant::now());
+                        }
+                        flush_at = next_flush(&held, &last_sent);
+                        let _ = done.send(());
+                    }
                 }
             }
             _ = tokio::time::sleep_until(flush_at.unwrap_or_else(Instant::now)), if flush_at.is_some() => {
@@ -2507,6 +2548,9 @@ impl McpGateway for ConfiguredMcpGateway {
             message: format!("MCP tool call `{server}/{tool}` timed out"),
         })??;
         drop(_tracked);
+        // The last progress value may still be coalesced; deliver it before the caller sees
+        // the result so "the final value always arrives" holds at call completion.
+        transport.router().flush_progress(tool).await;
 
         if transport.take_catalog_dirty() {
             let _ = self.refresh_server_catalog(server).await;

@@ -3,9 +3,26 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use tekvra_protocol::ToolOutput;
+use tekvra_protocol::tools::TodoStatus;
 
 use crate::highlight::highlight_unified_diff;
 use crate::markdown::render_markdown_lines;
+
+/// Maximum number of item lines rendered inside a `todo_write` card.
+pub const TODO_CARD_MAX_LINES: usize = 20;
+/// Maximum characters of a single item line rendered inside a `todo_write` card.
+pub const TODO_CARD_TEXT_CHARS: usize = 100;
+
+/// Truncates `text` to at most `max` characters, appending `…` when cut.
+#[must_use]
+pub fn truncate_chars(text: &str, max: usize) -> String {
+    let mut chars = text.chars();
+    let mut out: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
 
 /// Interactive display state for a single native tool card in the transcript.
 #[derive(Debug, Clone)]
@@ -170,6 +187,67 @@ pub fn render_tool_card(card: &ToolCardState, selected: bool) -> Vec<Line<'stati
                         Span::styled("  │ ".to_string(), Style::default().fg(border_color)),
                     );
                     lines.push(ml);
+                }
+            }
+        }
+        ToolOutput::TodoList { todos } => {
+            let completed = todos
+                .iter()
+                .filter(|t| t.status == TodoStatus::Completed)
+                .count();
+            let header = if todos.is_empty() {
+                format!("{fold_glyph} [todo_write] Todos cleared")
+            } else {
+                format!(
+                    "{fold_glyph} [todo_write] Todos {completed}/{} completed",
+                    todos.len()
+                )
+            };
+            lines.push(Line::from(Span::styled(
+                header,
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            if !card.collapsed {
+                for item in todos.iter().take(TODO_CARD_MAX_LINES) {
+                    let (glyph, style) = match item.status {
+                        TodoStatus::Completed => (
+                            "☑",
+                            Style::default()
+                                .fg(Color::DarkGray)
+                                .add_modifier(Modifier::DIM),
+                        ),
+                        TodoStatus::InProgress => (
+                            "◉",
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        TodoStatus::Pending => ("☐", Style::default().fg(Color::Gray)),
+                    };
+                    let text = match item.status {
+                        TodoStatus::InProgress => item
+                            .active_form
+                            .as_deref()
+                            .filter(|form| !form.is_empty())
+                            .unwrap_or(&item.content),
+                        TodoStatus::Completed | TodoStatus::Pending => &item.content,
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled("  │ ".to_string(), Style::default().fg(border_color)),
+                        Span::styled(format!("{glyph} "), style),
+                        Span::styled(truncate_chars(text, TODO_CARD_TEXT_CHARS), style),
+                    ]));
+                }
+                if todos.len() > TODO_CARD_MAX_LINES {
+                    lines.push(Line::from(vec![
+                        Span::styled("  │ ".to_string(), Style::default().fg(border_color)),
+                        Span::styled(
+                            format!("… {} more", todos.len() - TODO_CARD_MAX_LINES),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ]));
                 }
             }
         }

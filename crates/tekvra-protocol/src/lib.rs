@@ -14,6 +14,6 @@ pub use session::{
     InputDeliveryMode, InputImage, RevertScope, SessionCommand, SessionEvent, TokenUsage,
 };
 pub use tools::{
-    FileChangeKind, FileDiffEntry, ReviewFinding, SearchMatch, SymbolOutline, ToolOutput,
-    WebSearchResult,
+    FileChangeKind, FileDiffEntry, ReviewFinding, SearchMatch, SymbolOutline, TodoItem, TodoStatus,
+    ToolOutput, WebSearchResult,
 };

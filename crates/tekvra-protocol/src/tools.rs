@@ -85,6 +85,31 @@ pub struct ReviewFinding {
     pub body: String,
 }
 
+/// Lifecycle state of one `todo_write` list item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    /// Not started yet.
+    Pending,
+    /// Currently being worked on (at most one item per list).
+    InProgress,
+    /// Finished.
+    Completed,
+}
+
+/// One item of the session todo list stored by `todo_write`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoItem {
+    /// Imperative description of the work.
+    pub content: String,
+    /// Current lifecycle state.
+    pub status: TodoStatus,
+    /// Present-continuous label shown while the item is in progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_form: Option<String>,
+}
+
 /// Structured native Rust tool output rendered directly without Lua round-trips.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -151,6 +176,11 @@ pub enum ToolOutput {
     Plan {
         /// Markdown plan text.
         markdown: String,
+    },
+    /// Full session todo list stored by `todo_write` (the call replaces the whole list).
+    TodoList {
+        /// Stored items in caller order.
+        todos: Vec<TodoItem>,
     },
     /// Structured user question prompt and answers.
     Question {
@@ -291,6 +321,18 @@ impl ToolOutput {
                 out
             }
             Self::Plan { markdown } => markdown.clone(),
+            Self::TodoList { todos } if todos.is_empty() => "Todo list cleared.".to_string(),
+            Self::TodoList { todos } => {
+                let count =
+                    |status: TodoStatus| todos.iter().filter(|t| t.status == status).count();
+                format!(
+                    "Todo list stored: {} ({} completed, {} in_progress, {} pending).",
+                    todos.len(),
+                    count(TodoStatus::Completed),
+                    count(TodoStatus::InProgress),
+                    count(TodoStatus::Pending)
+                )
+            }
             Self::Question { questions } => questions
                 .iter()
                 .map(|(q, a)| format!("Q: {q}\nA: {a}"))

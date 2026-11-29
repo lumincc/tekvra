@@ -271,6 +271,7 @@ pub async fn run_code_review(
         lsp_manager: None,
         memory_store: None,
         plan_markdown: Arc::new(Mutex::new(String::new())),
+        todos: Arc::new(Mutex::new(Vec::new())),
     };
 
     // Expose only read-only workspace inspection tools during `/review`
