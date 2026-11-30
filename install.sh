@@ -4,7 +4,7 @@
 # `tekvra` binary into $TEKVRA_INSTALL_PREFIX/bin.
 #
 # Configuration (environment variables):
-#   TEKVRA_VERSION         release tag to install (default: v0.1.0)
+#   TEKVRA_VERSION         release tag to install (default: v0.1.1)
 #   TEKVRA_INSTALL_PREFIX  install prefix (default: ~/.local; binary lands in PREFIX/bin)
 #   TEKVRA_DOWNLOAD_PREFIX base URL for release assets; supports file:// for local
 #                          smoke tests (default: the GitHub release download URL)
@@ -13,7 +13,7 @@
 # the target directory when the computed digest does not match SHA256SUMS.txt.
 set -euo pipefail
 
-TEKVRA_VERSION="${TEKVRA_VERSION:-v0.1.0}"
+TEKVRA_VERSION="${TEKVRA_VERSION:-v0.1.1}"
 TEKVRA_INSTALL_PREFIX="${TEKVRA_INSTALL_PREFIX:-$HOME/.local}"
 TEKVRA_DOWNLOAD_PREFIX="${TEKVRA_DOWNLOAD_PREFIX:-https://github.com/lumincc/tekvra/releases/download}"
 

@@ -17,7 +17,7 @@ members = [
 exclude = [".tmp"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Tekvra Contributors"]
@@ -31,16 +31,16 @@ unsafe_code = "forbid"
 dbg_macro = "warn"
 
 [workspace.dependencies]
-tekvra-protocol = { version = "0.1.0", path = "crates/tekvra-protocol" }
-tekvra-config = { version = "0.1.0", path = "crates/tekvra-config" }
-tekvra-storage = { version = "0.1.0", path = "crates/tekvra-storage" }
-tekvra-providers = { version = "0.1.0", path = "crates/tekvra-providers" }
-tekvra-tools = { version = "0.1.0", path = "crates/tekvra-tools" }
-tekvra-lua = { version = "0.1.0", path = "crates/tekvra-lua" }
-tekvra-core = { version = "0.1.0", path = "crates/tekvra-core" }
-tekvra-tui = { version = "0.1.0", path = "crates/tekvra-tui" }
-tekvra-app-server = { version = "0.1.0", path = "crates/tekvra-app-server" }
-tekvra-acp = { version = "0.1.0", path = "crates/tekvra-acp" }
+tekvra-protocol = { version = "0.1.1", path = "crates/tekvra-protocol" }
+tekvra-config = { version = "0.1.1", path = "crates/tekvra-config" }
+tekvra-storage = { version = "0.1.1", path = "crates/tekvra-storage" }
+tekvra-providers = { version = "0.1.1", path = "crates/tekvra-providers" }
+tekvra-tools = { version = "0.1.1", path = "crates/tekvra-tools" }
+tekvra-lua = { version = "0.1.1", path = "crates/tekvra-lua" }
+tekvra-core = { version = "0.1.1", path = "crates/tekvra-core" }
+tekvra-tui = { version = "0.1.1", path = "crates/tekvra-tui" }
+tekvra-app-server = { version = "0.1.1", path = "crates/tekvra-app-server" }
+tekvra-acp = { version = "0.1.1", path = "crates/tekvra-acp" }
 
 anyhow = "1"
 async-trait = "0.1"

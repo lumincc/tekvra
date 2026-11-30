@@ -33,7 +33,7 @@ CHECKLIST_BODY = """## 2b. Cutting a Release
 2. Run `python3 scripts/ci_verify_packaging.py --verify-tag vX.Y.Z`.
 3. Run `python3 scripts/ci_gate.py local`.
 4. `git push origin main`, then `git push origin vX.Y.Z`.
-5. Watch `validate`, `verify-ci`, `build`, `publish`.
+5. Watch `validate`, `verify-ci`, `build`, `build-native`, `publish`.
 6. Verify `SHA256SUMS.txt`, then set the body with `--release-notes`.
 """
 
@@ -271,6 +271,18 @@ class ReleaseDocsTests(unittest.TestCase):
         self.assertIn("docs/ci-cd.md", message)
         self.assertIn("publish", message)
 
+    def test_missing_native_build_job_in_checklist_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            checklist = _full_checklist().replace("`build-native`", "")
+            root = _write_root(Path(tmp), _full_readme(), checklist, CHANGELOG_FULL)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+                verifier.verify_release_docs(root)
+        self.assertEqual(ctx.exception.code, 1)
+        message = stderr.getvalue()
+        self.assertIn("docs/ci-cd.md", message)
+        self.assertIn("build-native", message)
+
     def test_missing_checklist_item_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             checklist = _full_checklist().replace("--release-notes", "")
@@ -289,6 +301,38 @@ class ReleaseDocsTests(unittest.TestCase):
         self.assertIn('"### Install"', stderr.getvalue())
 
 
+def _package_root(tmp: Path) -> Path:
+    (tmp / "THIRD_PARTY_LICENSES").mkdir(parents=True)
+    (tmp / "THIRD_PARTY_LICENSES" / "Example.txt").write_text("example\n", encoding="utf-8")
+    for name in ("README.md", "CHANGELOG.md", "LICENSE", "NOTICE.md"):
+        (tmp / name).write_text(f"{name}\n", encoding="utf-8")
+    return tmp
+
+
+class PackageReleaseTests(unittest.TestCase):
+    """The .sha256 sidecar must be LF-only on every platform (Windows text mode writes CRLF)."""
+
+    SIDECAR_TARGETS = ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu")
+
+    def test_checksum_sidecar_is_lf_only_for_every_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _package_root(Path(tmp) / "root")
+            binary = Path(tmp) / "binary"
+            binary.write_bytes(b"not-a-real-binary\n")
+            out_dir = Path(tmp) / "dist"
+            for target in self.SIDECAR_TARGETS:
+                with self.subTest(target=target):
+                    archive = verifier.package_release(root, "v9.9.9", target, binary, out_dir)
+                    sidecar = out_dir / f"{archive.name}.sha256"
+                    raw = sidecar.read_bytes()
+                    self.assertNotIn(b"\r", raw)
+                    self.assertTrue(raw.endswith(b"\n"))
+                    self.assertFalse(raw.endswith(b"\n\n"))
+                    self.assertEqual(
+                        raw, f"{verifier.sha256_file(archive)}  {archive.name}\n".encode("utf-8")
+                    )
+
+
 class RealRepositoryTests(unittest.TestCase):
     def test_repository_passes_all_release_checks(self) -> None:
         root = verifier.repo_root()
@@ -300,6 +344,12 @@ class RealRepositoryTests(unittest.TestCase):
         self.assertTrue(notes.strip(), f"release notes for {version} must not be empty")
         self.assertIn("### ", notes)
         self.assertNotIn("## [", notes)
+
+    def test_release_workflow_names_every_required_job(self) -> None:
+        release_yml = verifier.repo_root() / ".github" / "workflows" / "release.yml"
+        text = release_yml.read_text(encoding="utf-8")
+        for job in verifier.REQUIRED_RELEASE_JOBS:
+            self.assertIn(f"\n  {job}", text, f"release.yml must keep the `{job[:-1]}` job")
 
 
 if __name__ == "__main__":

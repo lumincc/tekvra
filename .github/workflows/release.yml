@@ -1,6 +1,6 @@
 # Release workflow:
-#   git tag v0.1.0
-#   git push origin v0.1.0
+#   git tag v0.1.1
+#   git push origin v0.1.1
 name: Release
 
 on:
@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       version_tag:
-        description: "Tag string to validate & package in dry-run mode (e.g. v0.1.0)"
+        description: "Tag string to validate & package in dry-run mode (e.g. v0.1.1)"
         required: true
-        default: "v0.1.0"
+        default: "v0.1.1"
         type: string
 
 permissions:
@@ -74,16 +74,97 @@ jobs:
       - validate
       - verify-ci
     runs-on: ${{ matrix.runner }}
+    # The Linux archives are compiled inside manylinux 2.28 (glibc 2.28) so the
+    # published binaries start on RHEL 8, Debian 11, Ubuntu 20.04, and newer.
+    container: ${{ matrix.container }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
+            container: quay.io/pypa/manylinux_2_28_x86_64
             native_smoke: true
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
+            container: quay.io/pypa/manylinux_2_28_aarch64
             native_smoke: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.99.0"
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build release-lto tekvra binary
+        run: cargo build --locked --profile release-lto --bin tekvra --target "${{ matrix.target }}"
+      - name: Smoke-test native release binary
+        if: matrix.native_smoke
+        run: |
+          EXT=""
+          if [[ "${{ matrix.target }}" == *"windows"* ]]; then
+            EXT=".exe"
+          fi
+          BIN="target/${{ matrix.target }}/release-lto/tekvra${EXT}"
+          EXPECTED_VER="tekvra ${{ needs.validate.outputs.tag }}"
+          EXPECTED_VER="${EXPECTED_VER/tekvra v/tekvra }"
+          ACTUAL_VER="$("${BIN}" --version | tr -d '\r')"
+          test "${ACTUAL_VER}" = "${EXPECTED_VER}"
+          "${BIN}" --help >/dev/null
+          "${BIN}" exec --help >/dev/null
+          "${BIN}" resume --help >/dev/null
+          "${BIN}" app-server --help >/dev/null
+      - name: Package archive & SHA-256 checksum
+        run: |
+          EXT=""
+          if [[ "${{ matrix.target }}" == *"windows"* ]]; then
+            EXT=".exe"
+          fi
+          BIN="target/${{ matrix.target }}/release-lto/tekvra${EXT}"
+          # The packager needs tomllib (Python 3.11+). Windows Git Bash resolves
+          # `python3` to the Microsoft Store alias stub, and manylinux images
+          # leave the old system python3 first on PATH, so probe every candidate
+          # for the module itself and take the first one that imports it.
+          PYTHON_BIN=""
+          for candidate in python3 python /opt/python/cp3*/bin/python3; do
+            if command -v "${candidate}" >/dev/null 2>&1 && "${candidate}" -c 'import tomllib' >/dev/null 2>&1; then
+              PYTHON_BIN="$(command -v "${candidate}")"
+              break
+            fi
+          done
+          if [ -z "${PYTHON_BIN}" ]; then
+            echo "no working Python 3.11+ interpreter found (one that imports tomllib)" >&2
+            exit 1
+          fi
+          "${PYTHON_BIN}" scripts/ci_verify_packaging.py \
+            --package-release \
+            --version "${{ needs.validate.outputs.tag }}" \
+            --target "${{ matrix.target }}" \
+            --binary "${BIN}" \
+            --out-dir dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  build-native:
+    name: Build (${{ matrix.target }})
+    needs:
+      - validate
+      - verify-ci
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           - target: x86_64-apple-darwin
             runner: macos-latest
             native_smoke: false
@@ -135,18 +216,19 @@ jobs:
             EXT=".exe"
           fi
           BIN="target/${{ matrix.target }}/release-lto/tekvra${EXT}"
-          # Windows Git Bash resolves `python3` to the Microsoft Store alias
-          # stub, which exits non-zero; probe both names and reject any
-          # candidate whose `--version` fails before invoking the packager.
+          # The packager needs tomllib (Python 3.11+). Windows Git Bash resolves
+          # `python3` to the Microsoft Store alias stub, and manylinux images
+          # leave the old system python3 first on PATH, so probe every candidate
+          # for the module itself and take the first one that imports it.
           PYTHON_BIN=""
-          for candidate in python3 python; do
-            if command -v "${candidate}" >/dev/null 2>&1 && "${candidate}" --version >/dev/null 2>&1; then
+          for candidate in python3 python /opt/python/cp3*/bin/python3; do
+            if command -v "${candidate}" >/dev/null 2>&1 && "${candidate}" -c 'import tomllib' >/dev/null 2>&1; then
               PYTHON_BIN="$(command -v "${candidate}")"
               break
             fi
           done
           if [ -z "${PYTHON_BIN}" ]; then
-            echo "no working Python 3 interpreter found (python3 or python)" >&2
+            echo "no working Python 3.11+ interpreter found (one that imports tomllib)" >&2
             exit 1
           fi
           "${PYTHON_BIN}" scripts/ci_verify_packaging.py \
@@ -167,6 +249,7 @@ jobs:
     needs:
       - validate
       - build
+      - build-native
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -178,7 +261,9 @@ jobs:
       - name: Assemble unified SHA256SUMS.txt & verify archives
         working-directory: artifacts
         run: |
-          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          # Windows-built sidecars once carried CRLF (text-mode writes); strip
+          # CR so the manifest verifies with sha256sum on coreutils older than 9.
+          cat *.sha256 | tr -d '\r' | sort -k2 > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           ls -lh
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3

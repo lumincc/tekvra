@@ -61,16 +61,18 @@ Built on a unified `tokio` + `reqwest` (`rustls` + `aws-lc-rs`) async foundation
 
 ### Install a prebuilt release
 
-Every `v*` tag publishes checksum-verified archives for six platforms under `https://github.com/lumincc/tekvra/releases/download/<tag>/`. Replace `v0.1.0` in the names below with the tag you want:
+Every `v*` tag publishes checksum-verified archives for six platforms under `https://github.com/lumincc/tekvra/releases/download/<tag>/`. Replace `v0.1.1` in the names below with the tag you want:
 
 | Platform | Archive |
 | --- | --- |
-| Linux x64 | `tekvra-v0.1.0-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux arm64 | `tekvra-v0.1.0-aarch64-unknown-linux-gnu.tar.gz` |
-| macOS Intel | `tekvra-v0.1.0-x86_64-apple-darwin.tar.gz` |
-| macOS Apple Silicon | `tekvra-v0.1.0-aarch64-apple-darwin.tar.gz` |
-| Windows x64 | `tekvra-v0.1.0-x86_64-pc-windows-msvc.zip` |
-| Windows ARM64 | `tekvra-v0.1.0-aarch64-pc-windows-msvc.zip` |
+| Linux x64 | `tekvra-v0.1.1-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux arm64 | `tekvra-v0.1.1-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS Intel | `tekvra-v0.1.1-x86_64-apple-darwin.tar.gz` |
+| macOS Apple Silicon | `tekvra-v0.1.1-aarch64-apple-darwin.tar.gz` |
+| Windows x64 | `tekvra-v0.1.1-x86_64-pc-windows-msvc.zip` |
+| Windows ARM64 | `tekvra-v0.1.1-aarch64-pc-windows-msvc.zip` |
+
+The Linux archives are built against glibc 2.28, so they run on RHEL 8, Debian 11, Ubuntu 20.04, and newer. (The `v0.1.0` Linux archives needed glibc 2.38.)
 
 Each archive has a `<archive>.sha256` sidecar, and every release also carries one unified `SHA256SUMS.txt`. An archive unpacks to `tekvra-<tag>-<target>/` containing the `tekvra` binary (`tekvra.exe` on Windows), `README.md`, `CHANGELOG.md`, `LICENSE`, `NOTICE.md`, `THIRD_PARTY_LICENSES/`, and `docs/`.
 
@@ -78,21 +80,21 @@ Each archive has a `<archive>.sha256` sidecar, and every release also carries on
 
 ```bash
 # Linux / macOS (installs to ~/.local/bin/tekvra)
-curl -fsSL https://raw.githubusercontent.com/lumincc/tekvra/v0.1.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/lumincc/tekvra/v0.1.1/install.sh | bash
 ```
 
 ```powershell
 # Windows (installs to %LOCALAPPDATA%\Programs\tekvra\bin)
-Invoke-WebRequest https://raw.githubusercontent.com/lumincc/tekvra/v0.1.0/install.ps1 -OutFile install.ps1
+Invoke-WebRequest https://raw.githubusercontent.com/lumincc/tekvra/v0.1.1/install.ps1 -OutFile install.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-Both scripts accept `TEKVRA_VERSION` (default `v0.1.0`), `TEKVRA_INSTALL_PREFIX` (the binary lands in `PREFIX/bin`), and — on Windows — `TEKVRA_FORCE_TARGET` (override the detected Rust target triple). For another release, fetch the scripts at that tag and set `TEKVRA_VERSION`, e.g. `TEKVRA_VERSION=v0.2.0 bash install.sh`.
+Both scripts accept `TEKVRA_VERSION` (default `v0.1.1`), `TEKVRA_INSTALL_PREFIX` (the binary lands in `PREFIX/bin`), and — on Windows — `TEKVRA_FORCE_TARGET` (override the detected Rust target triple). For another release, fetch the scripts at that tag and set `TEKVRA_VERSION`, e.g. `TEKVRA_VERSION=v0.2.0 bash install.sh`.
 
 **Or download and verify by hand.** Pick the archive and triple for your platform from the table, then:
 
 ```bash
-tag=v0.1.0
+tag=v0.1.1
 target=x86_64-unknown-linux-gnu   # or another triple from the table
 archive=tekvra-$tag-$target.tar.gz
 base=https://github.com/lumincc/tekvra/releases/download/$tag

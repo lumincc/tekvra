@@ -3,7 +3,7 @@
 # installs the tekvra.exe binary into the install prefix bin directory.
 #
 # Configuration (environment variables):
-#   TEKVRA_VERSION         release tag to install (default: v0.1.0)
+#   TEKVRA_VERSION         release tag to install (default: v0.1.1)
 #   TEKVRA_INSTALL_PREFIX  install prefix (default: $env:LOCALAPPDATA\Programs\tekvra)
 #   TEKVRA_DOWNLOAD_PREFIX base URL for release assets (default: the GitHub release download URL)
 #   TEKVRA_FORCE_TARGET    override the detected Rust target triple (e.g. force
@@ -13,7 +13,7 @@
 # the target directory when the computed digest does not match SHA256SUMS.txt.
 $ErrorActionPreference = "Stop"
 
-$TekvraVersion = if ($env:TEKVRA_VERSION) { $env:TEKVRA_VERSION } else { "v0.1.0" }
+$TekvraVersion = if ($env:TEKVRA_VERSION) { $env:TEKVRA_VERSION } else { "v0.1.1" }
 $TekvraInstallPrefix = if ($env:TEKVRA_INSTALL_PREFIX) {
     $env:TEKVRA_INSTALL_PREFIX
 } else {

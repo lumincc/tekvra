@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-11-30
+
+Patch release: the Linux archives now run on glibc 2.28 and newer, and the checksum files verify with every `sha256sum`.
+
+### Fixed
+
+- The `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` archives are built inside `manylinux_2_28` containers (glibc 2.28), so `tekvra` starts on RHEL 8, Debian 11, Ubuntu 20.04, and newer. The `v0.1.0` Linux archives were compiled on Ubuntu 24.04 (glibc 2.39) and failed on older distributions with `version 'GLIBC_2.38' not found`; affected users install `v0.1.1` or build from source.
+- Every `.sha256` sidecar and the unified `SHA256SUMS.txt` end in LF on every platform. The two Windows entries of the `v0.1.0` manifest carried CRLF (the Windows build wrote them in text mode), so `sha256sum -c SHA256SUMS.txt` reported `No such file or directory` for the Windows archives on coreutils older than 9; `tr -d '\r' < SHA256SUMS.txt | sha256sum -c -` verifies the `v0.1.0` manifest, and both installers were unaffected.
+
 ## [0.1.0] - 2026-11-30
 
 First tagged release: a checksum-verified prebuilt `tekvra` binary with a fullscreen TUI, a native tool suite, multi-provider routing, an MCP client for the 2025-era and 2026-07-28 protocol revisions, headless `exec`, and the Codex v2 `app-server` and `acp` protocols.
@@ -83,5 +92,6 @@ First tagged release: a checksum-verified prebuilt `tekvra` binary with a fullsc
 - Updated the bundled SQLite dependency to clear RUSTSEC-2026-0459.
 - `tekvra.net.get` performs a real SSRF-safe fetch, enforces the plugin's `net` grant on the requested host and on every redirect hop, caps bodies at 64 KiB and the call at 15 seconds, and surfaces denials as Luau runtime errors without crashing the host.
 
-[Unreleased]: https://github.com/lumincc/tekvra/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/lumincc/tekvra/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/lumincc/tekvra/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/lumincc/tekvra/releases/tag/v0.1.0

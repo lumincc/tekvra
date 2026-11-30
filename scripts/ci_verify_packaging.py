@@ -23,7 +23,7 @@ REQUIRED_TARGETS = (
 )
 
 REQUIRED_CI_JOBS = ("fmt:", "lint:", "test:", "windows:", "deny:", "ci-gate:")
-REQUIRED_RELEASE_JOBS = ("validate:", "verify-ci:", "build:", "publish:")
+REQUIRED_RELEASE_JOBS = ("validate:", "verify-ci:", "build:", "build-native:", "publish:")
 REQUIRED_CHECKLIST_ITEMS = (
     "CHANGELOG.md",
     "--verify-tag",
@@ -443,7 +443,9 @@ def package_release(
 
     digest = sha256_file(archive_path)
     checksum_path = out_dir / f"{archive_path.name}.sha256"
-    checksum_path.write_text(f"{digest}  {archive_path.name}\n", encoding="utf-8")
+    # Bytes, not text: Windows text mode would write "\r\n", and sha256sum from
+    # coreutils older than 9 then reads the "\r" as part of the file name.
+    checksum_path.write_bytes(f"{digest}  {archive_path.name}\n".encode("utf-8"))
     print(f"packaged {archive_path} (sha256={digest})")
     return archive_path
 
