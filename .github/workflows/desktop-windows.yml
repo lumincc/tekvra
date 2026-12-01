@@ -4,8 +4,13 @@
 # The crate is not a root workspace member and is not in the release pipeline; this
 # workflow serves the phase-2 native-window gate (desktop-shell-phase2-protocol-gaps,
 # task 8.1) and phase-3 platform planning. Windows renders through WebView2, so the
-# Linux WebKitGTK go/no-go does not transfer; this build + smoke launch is the first
-# Windows evidence.
+# Linux WebKitGTK go/no-go does not transfer; this build + installed-app smoke launch is
+# the first Windows evidence.
+#
+# The installer ships the real backend as a Tauri sidecar (`bundle.externalBin`:
+# `tekvra.exe` beside the shell), so the installed app needs no `TEKVRA_BIN`. The scripted
+# replay backend is uploaded separately for the scripted demo (`TEKVRA_BIN` overrides the
+# sidecar).
 name: desktop-windows
 
 on:
@@ -25,7 +30,7 @@ jobs:
   build:
     name: Windows x86_64 installers
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     defaults:
       run:
         shell: bash
@@ -39,7 +44,10 @@ jobs:
           toolchain: "1.99.0"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: crates/tekvra-desktop
+          # Both workspaces: the root (real backend sidecar) and the desktop crate.
+          workspaces: |
+            .
+            crates/tekvra-desktop
           key: desktop-windows-x86_64
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -51,6 +59,19 @@ jobs:
       # the same suite the Linux CI would run if the crate were admitted.
       - name: Headless tests (no shell feature)
         run: cargo test --locked --no-default-features
+
+      # The sidecar is the real backend, built from the root workspace (same lockfile the
+      # release pipeline uses, `release` profile so the probe stays quick).
+      - name: Build the real backend for the sidecar (root workspace)
+        working-directory: .
+        run: cargo build --locked --release --bin tekvra --target x86_64-pc-windows-msvc
+
+      # `bundle.externalBin` expects `binaries/tekvra-<target-triple>.exe` at build time.
+      - name: Stage the sidecar
+        run: |
+          mkdir -p binaries
+          cp ../../target/x86_64-pc-windows-msvc/release/tekvra.exe binaries/tekvra-x86_64-pc-windows-msvc.exe
+          ls -la binaries/
 
       - name: Install tauri-cli
         run: cargo install tauri-cli --version 2.13.0 --locked
@@ -64,26 +85,34 @@ jobs:
       - name: Build Windows installers
         run: cargo tauri build --ci --target x86_64-pc-windows-msvc -- --locked
 
-      - name: Build replay backend for the smoke launch
+      - name: Build replay backend for the scripted demo
         run: cargo build --locked --release --bin app-server-replay --target x86_64-pc-windows-msvc
 
-      # Hosted Windows runners run in an interactive session with WebView2 preinstalled,
-      # so the shell can create its window. The backend is the scripted replay binary.
-      - name: Smoke-launch the shell (WebView2 window + backend child)
+      # Hosted Windows runners run in an interactive session with WebView2 preinstalled.
+      # Silent-install the NSIS package (per-user, no UAC) and launch the *installed* shell
+      # with no TEKVRA_BIN: it must find the sidecar next to itself and spawn it headless.
+      - name: "Smoke: silent install, launch without TEKVRA_BIN, expect the sidecar"
         shell: pwsh
         run: |
-          $target = "target/x86_64-pc-windows-msvc/release"
-          $env:TEKVRA_BIN = (Resolve-Path "$target/app-server-replay.exe").Path
-          $shell = Start-Process -PassThru "$target/tekvra-desktop.exe"
-          Start-Sleep -Seconds 20
+          $installer = Get-ChildItem "target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          Write-Host "installing $($installer.Name) silently"
+          Start-Process -Wait -FilePath $installer.FullName -ArgumentList "/S"
+          $app = Join-Path $env:LOCALAPPDATA "Tekvra Desktop PoC/tekvra-desktop.exe"
+          if (-not (Test-Path $app)) { throw "installed shell not found at $app" }
+          Get-ChildItem (Split-Path $app) | Select-Object Name, Length | Format-Table -AutoSize | Out-String | Write-Host
+          Remove-Item Env:TEKVRA_BIN -ErrorAction SilentlyContinue
+          $shell = Start-Process -PassThru $app
+          Start-Sleep -Seconds 25
           $shell.Refresh()
           if ($shell.HasExited) { throw "tekvra-desktop exited early with code $($shell.ExitCode)" }
           Write-Host "window title: '$($shell.MainWindowTitle)'"
           Write-Host "webview2 processes: $((Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Measure-Object).Count)"
-          $backend = Get-Process app-server-replay -ErrorAction SilentlyContinue
-          Write-Host "backend child running: $([bool]$backend)"
+          $sidecar = Get-Process tekvra -ErrorAction SilentlyContinue
+          Write-Host "sidecar backend running: $([bool]$sidecar)"
+          if ($sidecar) { $sidecar | ForEach-Object { Write-Host "  $($_.Path)" } }
           Stop-Process -Id $shell.Id -Force
-          $backend | Stop-Process -Force -ErrorAction SilentlyContinue
+          $sidecar | Stop-Process -Force -ErrorAction SilentlyContinue
+          if (-not $sidecar) { throw "sidecar backend was not launched: resolve_binary missed it" }
 
       - name: Upload installers and replay backend
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -101,12 +130,9 @@ jobs:
           {
             echo "## Windows build artifacts"
             echo
-            echo 'Artifact `tekvra-desktop-windows-x86_64`: NSIS `.exe` installer, WiX `.msi`, and `app-server-replay.exe` (scripted backend).'
+            echo 'Artifact `tekvra-desktop-windows-x86_64`: NSIS `.exe` installer, WiX `.msi` (both ship the real `tekvra.exe` backend as a sidecar), and `app-server-replay.exe` (scripted demo backend).'
             echo
-            echo 'The shell needs a backend binary. Set `TEKVRA_BIN` to a `tekvra.exe` (e.g. from the v0.1.1 release zip) or to the bundled `app-server-replay.exe`:'
-            echo '```powershell'
-            echo '$env:TEKVRA_BIN = "C:\path\app-server-replay.exe"'
-            echo '& "C:\Program Files\Tekvra Desktop PoC\tekvra-desktop.exe"'
-            echo '```'
-            echo 'Without `TEKVRA_BIN` the shell shows a startup error: the PoC'"'"'s crate-relative fallback is POSIX-only.'
+            echo 'Install and launch from the Start menu: no `TEKVRA_BIN` needed. The backend is `%LOCALAPPDATA%\Tekvra Desktop PoC\tekvra.exe`; model/provider configuration lives in the backend'"'"'s own config (`%USERPROFILE%\.config\tekvra\`, see docs/providers.md) — the PoC shell has no settings UI.'
+            echo
+            echo 'For the scripted demo instead: `setx TEKVRA_BIN <path>\app-server-replay.exe` (overrides the sidecar), optional `REPLAY_ELICIT=1`.'
           } >> "$GITHUB_STEP_SUMMARY"

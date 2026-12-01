@@ -296,9 +296,10 @@ impl Drop for Host {
     }
 }
 
-/// Resolves the backend executable in the documented order (design P-D3):
-/// `TEKVRA_BIN`, then `target/release/tekvra` relative to the current directory,
-/// then relative to this binary's location, then `PATH`.
+/// Resolves the backend executable in the documented order (design P-D3, extended for
+/// the installer): `TEKVRA_BIN`, then the `tekvra[.exe]` sidecar shipped beside this
+/// executable by the installer, then `target/release/tekvra[.exe]` relative to the
+/// current directory and to the crate, then `PATH`.
 pub fn resolve_binary() -> Result<std::path::PathBuf, HostError> {
     if let Some(path) = std::env::var_os("TEKVRA_BIN") {
         let path = std::path::PathBuf::from(path);
@@ -312,23 +313,33 @@ pub fn resolve_binary() -> Result<std::path::PathBuf, HostError> {
         };
     }
 
-    let mut candidates: Vec<std::path::PathBuf> =
-        vec![std::path::PathBuf::from("target/release/tekvra")];
+    // The sidecar shipped beside the shell by the installer (`bundle.externalBin`), then
+    // the crate-relative dev layout, then PATH. Windows candidates carry the `.exe` suffix.
+    let exe_name = format!("tekvra{}", std::env::consts::EXE_SUFFIX);
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(&exe_name));
+    }
+    candidates.push(std::path::Path::new("target/release").join(&exe_name));
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.ancestors().nth(3)
     {
-        candidates.push(dir.join("target/release/tekvra"));
+        candidates.push(dir.join("target/release").join(&exe_name));
     }
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            candidates.push(dir.join("tekvra"));
+            candidates.push(dir.join(&exe_name));
         }
     }
     candidates
         .into_iter()
         .find(|path| path.is_file())
         .ok_or_else(|| {
-            HostError::Resolve("no candidate: TEKVRA_BIN, target/release/tekvra, PATH".to_owned())
+            HostError::Resolve(format!(
+                "no candidate: TEKVRA_BIN, {exe_name} beside the executable, target/release/{exe_name}, PATH"
+            ))
         })
 }
 
