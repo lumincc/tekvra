@@ -1,0 +1,112 @@
+# Probe workflow: Windows build of the archived desktop PoC shell (crates/tekvra-desktop,
+# its own Cargo workspace) so the installers can be downloaded and tried by hand.
+#
+# The crate is not a root workspace member and is not in the release pipeline; this
+# workflow serves the phase-2 native-window gate (desktop-shell-phase2-protocol-gaps,
+# task 8.1) and phase-3 platform planning. Windows renders through WebView2, so the
+# Linux WebKitGTK go/no-go does not transfer; this build + smoke launch is the first
+# Windows evidence.
+name: desktop-windows
+
+on:
+  push:
+    branches:
+      - "ci/probe/**"
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows x86_64 installers
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: crates/tekvra-desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.99.0"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: crates/tekvra-desktop
+          key: desktop-windows-x86_64
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/tekvra-desktop/ui/package-lock.json
+
+      # Headless half (replay backend, host layer, bridge) without the webview feature;
+      # the same suite the Linux CI would run if the crate were admitted.
+      - name: Headless tests (no shell feature)
+        run: cargo test --locked --no-default-features
+
+      - name: Install tauri-cli
+        run: cargo install tauri-cli --version 2.13.0 --locked
+
+      - name: Install frontend dependencies
+        working-directory: crates/tekvra-desktop/ui
+        run: npm ci
+
+      # `beforeBuildCommand` (`npm run build`, cwd ui/) runs inside this step; WiX and
+      # NSIS are downloaded by tauri-cli on first use.
+      - name: Build Windows installers
+        run: cargo tauri build --ci --target x86_64-pc-windows-msvc -- --locked
+
+      - name: Build replay backend for the smoke launch
+        run: cargo build --locked --release --bin app-server-replay --target x86_64-pc-windows-msvc
+
+      # Hosted Windows runners run in an interactive session with WebView2 preinstalled,
+      # so the shell can create its window. The backend is the scripted replay binary.
+      - name: Smoke-launch the shell (WebView2 window + backend child)
+        shell: pwsh
+        run: |
+          $target = "target/x86_64-pc-windows-msvc/release"
+          $env:TEKVRA_BIN = (Resolve-Path "$target/app-server-replay.exe").Path
+          $shell = Start-Process -PassThru "$target/tekvra-desktop.exe"
+          Start-Sleep -Seconds 20
+          $shell.Refresh()
+          if ($shell.HasExited) { throw "tekvra-desktop exited early with code $($shell.ExitCode)" }
+          Write-Host "window title: '$($shell.MainWindowTitle)'"
+          Write-Host "webview2 processes: $((Get-Process msedgewebview2 -ErrorAction SilentlyContinue | Measure-Object).Count)"
+          $backend = Get-Process app-server-replay -ErrorAction SilentlyContinue
+          Write-Host "backend child running: $([bool]$backend)"
+          Stop-Process -Id $shell.Id -Force
+          $backend | Stop-Process -Force -ErrorAction SilentlyContinue
+
+      - name: Upload installers and replay backend
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: tekvra-desktop-windows-x86_64
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            crates/tekvra-desktop/target/x86_64-pc-windows-msvc/release/bundle/nsis/*
+            crates/tekvra-desktop/target/x86_64-pc-windows-msvc/release/bundle/msi/*
+            crates/tekvra-desktop/target/x86_64-pc-windows-msvc/release/app-server-replay.exe
+
+      - name: Download notes
+        run: |
+          {
+            echo "## Windows build artifacts"
+            echo
+            echo 'Artifact `tekvra-desktop-windows-x86_64`: NSIS `.exe` installer, WiX `.msi`, and `app-server-replay.exe` (scripted backend).'
+            echo
+            echo 'The shell needs a backend binary. Set `TEKVRA_BIN` to a `tekvra.exe` (e.g. from the v0.1.1 release zip) or to the bundled `app-server-replay.exe`:'
+            echo '```powershell'
+            echo '$env:TEKVRA_BIN = "C:\path\app-server-replay.exe"'
+            echo '& "C:\Program Files\Tekvra Desktop PoC\tekvra-desktop.exe"'
+            echo '```'
+            echo 'Without `TEKVRA_BIN` the shell shows a startup error: the PoC'"'"'s crate-relative fallback is POSIX-only.'
+          } >> "$GITHUB_STEP_SUMMARY"

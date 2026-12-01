@@ -1,0 +1,689 @@
+//! Scripted stdio JSON-RPC backend: replays a fixed recorded session over the same
+//! wire surface as `tekvra app-server --listen stdio://` (design P-D5).
+//!
+//! Environment knobs (documented in docs/desktop-poc.md §2):
+//! - `REPLAY_DELAY_MS` (default 25): delay before the first delta of a turn.
+//! - `REPLAY_DELTA_DELAY_MS` (default 5): delay between consecutive deltas.
+//! - `REPLAY_LONG=1`: long-run mode (500 assistant deltas, 40 command output deltas).
+//! - `REPLAY_ELICIT=1`: adds a scripted `mcpServer/elicitation/request` step.
+
+#![forbid(unsafe_code)]
+#![deny(clippy::dbg_macro)]
+
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+const THREAD_ID: &str = "thr_replay";
+const MODEL_SPEC: &str = "replay/tekvra-sim";
+const MODEL_NAME: &str = "tekvra-sim";
+const REPLAY_CWD: &str = "/tmp/tekvra-replay-cwd";
+const DIFF_TEXT: &str = "--- a/src/replay_demo.rs\n+++ b/src/replay_demo.rs\n@@ -1,3 +1,4 @@\n fn main() {\n-    println!(\"before\");\n+    println!(\"after\");\n+    replay_line_added_by_poc();\n }\n";
+const COMMAND_LINE: &str = "echo replay-command";
+const WARNING_SUMMARY: &str = "Tekvra enforces Bash AST decomposition and tool consent rather than an OS kernel process sandbox.";
+
+/// Mutable shared state between the reader loop and turn threads.
+struct ReplayState {
+    out: mpsc::Sender<String>,
+    pending: Mutex<HashMap<String, mpsc::SyncSender<Value>>>,
+    initialized: AtomicBool,
+    interrupt: AtomicBool,
+    turn_running: AtomicBool,
+    srv_req_counter: AtomicU64,
+    turn_counter: AtomicU64,
+    thread_json: Mutex<Value>,
+}
+
+fn main() {
+    let (out_tx, out_rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let stdout = std::io::stdout();
+        let mut lock = stdout.lock();
+        for line in out_rx {
+            if writeln!(lock, "{line}").is_err() {
+                break;
+            }
+            let _ = lock.flush();
+        }
+    });
+
+    let state = Arc::new(ReplayState {
+        out: out_tx,
+        pending: Mutex::new(HashMap::new()),
+        initialized: AtomicBool::new(false),
+        interrupt: AtomicBool::new(false),
+        turn_running: AtomicBool::new(false),
+        srv_req_counter: AtomicU64::new(0),
+        turn_counter: AtomicU64::new(0),
+        thread_json: Mutex::new(thread_json(0)),
+    });
+
+    let stdin = std::io::stdin();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
+            send(
+                &state.out,
+                error_body(json!({ "id": 0 }), -32700, "Parse error"),
+            );
+            continue;
+        };
+        handle_frame(&state, frame);
+    }
+    // EOF: nothing to do; the writer thread drains and the process exits.
+}
+
+fn handle_frame(state: &Arc<ReplayState>, frame: Value) {
+    let method = frame
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let id = frame.get("id").cloned();
+
+    match (method, id) {
+        // Notification ("initialized").
+        (Some(_), None) => {
+            if frame.get("method").and_then(Value::as_str) == Some("initialized") {
+                state.initialized.store(true, Ordering::SeqCst);
+            }
+        }
+        // Client response to a server-initiated request.
+        (None, Some(id)) => {
+            let key = json_id_key(&id);
+            if let Some(key) = key
+                && let Some(tx) = state.pending.lock().unwrap().remove(&key)
+            {
+                let _ = tx.send(frame.get("result").cloned().unwrap_or(Value::Null));
+            }
+        }
+        // Client request.
+        (Some(method), Some(id)) => handle_request(state, method, id, frame.get("params").cloned()),
+        (None, None) => {}
+    }
+}
+
+fn handle_request(state: &Arc<ReplayState>, method: String, id: Value, params: Option<Value>) {
+    if method == "initialize" {
+        state.initialized.store(true, Ordering::SeqCst);
+        send(
+            &state.out,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "codexHome": "/tmp/tekvra-replay-home",
+                    "platformFamily": "unix",
+                    "platformOs": "linux",
+                    "userAgent": "tekvra-replay/0.1.0",
+                }
+            }),
+        );
+        return;
+    }
+
+    if !state.initialized.load(Ordering::SeqCst) {
+        send(
+            &state.out,
+            error_body(
+                json!({ "id": id }),
+                -32600,
+                "Not initialized: call `initialize` before invoking domain methods",
+            ),
+        );
+        return;
+    }
+
+    let params = params.unwrap_or_else(|| json!({}));
+    let result = match method.as_str() {
+        "thread/start" => Ok(thread_start(state, &params)),
+        "thread/list" => Ok(json!({ "data": [state.thread_json.lock().unwrap().clone()] })),
+        "thread/resume" => thread_resume(state, &params),
+        "model/list" => Ok(model_list()),
+        "turn/start" => turn_start(state, &params),
+        "turn/interrupt" => {
+            state.interrupt.store(true, Ordering::SeqCst);
+            Ok(json!({}))
+        }
+        other => Err((-32601, format!("unknown method `{other}`"))),
+    };
+
+    match result {
+        Ok(result) => send(
+            &state.out,
+            json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        ),
+        Err((code, message)) => send(&state.out, error_body(json!({ "id": id }), code, &message)),
+    }
+}
+
+fn thread_start(state: &Arc<ReplayState>, params: &Value) -> Value {
+    let sandbox = params
+        .get("sandbox")
+        .and_then(Value::as_str)
+        .unwrap_or("workspace-write")
+        .to_owned();
+    let approval_policy = params
+        .get("approvalPolicy")
+        .cloned()
+        .unwrap_or_else(|| json!("on-request"));
+    let model = params
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or(MODEL_SPEC)
+        .rsplit('/')
+        .next()
+        .unwrap_or(MODEL_NAME)
+        .to_owned();
+
+    let thread = {
+        let mut stored = state.thread_json.lock().unwrap();
+        *stored = thread_json(now_secs());
+        stored.clone()
+    };
+
+    send(
+        &state.out,
+        json!({ "jsonrpc": "2.0", "method": "thread/started", "params": { "thread": thread } }),
+    );
+    if sandbox != "danger-full-access" {
+        send(
+            &state.out,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "configWarning",
+                "params": {
+                    "summary": WARNING_SUMMARY,
+                    "details": format!("Mapped requested sandbox policy ({sandbox}) onto Tekvra permission mode (Build)."),
+                }
+            }),
+        );
+    }
+
+    json!({
+        "approvalPolicy": approval_policy,
+        "approvalsReviewer": "user",
+        "cwd": REPLAY_CWD,
+        "model": model,
+        "modelProvider": "replay",
+        "sandbox": { "type": sandbox },
+        "thread": thread,
+    })
+}
+
+fn thread_resume(state: &Arc<ReplayState>, params: &Value) -> Result<Value, (i64, String)> {
+    let thread_id = params
+        .get("threadId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (-32602, "missing `threadId`".to_owned()))?;
+    if thread_id != THREAD_ID {
+        return Err((-32602, format!("unknown thread `{thread_id}`")));
+    }
+    Ok(json!({
+        "approvalPolicy": "on-request",
+        "approvalsReviewer": "user",
+        "cwd": REPLAY_CWD,
+        "model": MODEL_NAME,
+        "modelProvider": "replay",
+        "sandbox": { "type": "workspace-write" },
+        "thread": state.thread_json.lock().unwrap().clone(),
+    }))
+}
+
+fn model_list() -> Value {
+    json!({
+        "data": [{
+            "id": MODEL_SPEC,
+            "model": MODEL_NAME,
+            "displayName": "Replay / tekvra-sim",
+            "description": "Scripted replay model",
+            "defaultReasoningEffort": "medium",
+            "supportedReasoningEfforts": [
+                { "reasoningEffort": "medium", "description": "medium reasoning effort" }
+            ],
+            "hidden": false,
+            "isDefault": true,
+        }]
+    })
+}
+
+fn turn_start(state: &Arc<ReplayState>, params: &Value) -> Result<Value, (i64, String)> {
+    let _thread_id = params
+        .get("threadId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (-32602, "missing `threadId`".to_owned()))?;
+    let input = params
+        .get("input")
+        .and_then(Value::as_array)
+        .ok_or_else(|| (-32602, "missing `input`".to_owned()))?;
+    let user_text = input
+        .first()
+        .and_then(|i| i.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    if state.turn_running.swap(true, Ordering::SeqCst) {
+        return Err((-32602, "a turn is already running".to_owned()));
+    }
+    state.interrupt.store(false, Ordering::SeqCst);
+    let turn_no = state.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+    let turn_id = format!("turn_replay_{turn_no}");
+    let user_item_id = format!("item_u{turn_no}");
+
+    let turn_stub = json!({
+        "id": turn_id,
+        "items": [{
+            "type": "userMessage",
+            "id": user_item_id,
+            "content": [{ "type": "text", "text": user_text, "textElements": [] }],
+        }],
+        "status": "inProgress",
+        "error": null,
+    });
+
+    let st = Arc::clone(state);
+    let turn_id_clone = turn_id.clone();
+    let user_text_clone = user_text.clone();
+    std::thread::spawn(move || {
+        run_turn(&st, &turn_id_clone, turn_no, &user_text_clone);
+        st.turn_running.store(false, Ordering::SeqCst);
+    });
+
+    Ok(json!({ "turn": turn_stub }))
+}
+
+/// Runs the scripted turn sequence; the exact order is the fixed input documented in
+/// docs/desktop-poc.md §2 and asserted by tests/replay_server.rs. Completed items are
+/// archived into the stored thread so `thread/resume` restores them.
+fn run_turn(state: &Arc<ReplayState>, turn_id: &str, turn_no: u64, user_text: &str) {
+    let send = |v: Value| send(&state.out, v);
+    let notif = |method: &str, params: Value| {
+        send(json!({ "jsonrpc": "2.0", "method": method, "params": params }))
+    };
+    let item_started = |item: Value| {
+        notif(
+            "item/started",
+            json!({ "threadId": THREAD_ID, "turnId": turn_id, "item": item, "startedAtMs": now_ms() }),
+        );
+    };
+    let items: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![json!({
+        "type": "userMessage",
+        "id": format!("item_u{turn_no}"),
+        "content": [{ "type": "text", "text": user_text, "textElements": [] }],
+    })]));
+    let items_c = Arc::clone(&items);
+    let item_completed = move |item: Value| {
+        items_c.lock().unwrap().push(item.clone());
+        notif(
+            "item/completed",
+            json!({ "threadId": THREAD_ID, "turnId": turn_id, "item": item, "completedAtMs": now_ms() }),
+        );
+    };
+
+    notif(
+        "turn/started",
+        json!({ "threadId": THREAD_ID, "turn": { "id": turn_id, "items": [], "status": "inProgress" } }),
+    );
+    if interrupted(state, turn_id) {
+        archive_turn(state, turn_id, &items, "interrupted");
+        return;
+    }
+    sleep_ms(env_u64("REPLAY_DELAY_MS", 25));
+
+    // 1. Reasoning: item/started -> 3 summary deltas -> item/completed.
+    let r_id = format!("item_r{turn_no}");
+    item_started(json!({ "type": "reasoning", "id": r_id, "summary": [], "content": [] }));
+    let reasoning_chunks = [
+        "Work out the reply outline.",
+        "Check the scripted flow.",
+        "Draft the final text.",
+    ];
+    for chunk in reasoning_chunks {
+        sleep_ms(env_u64("REPLAY_DELTA_DELAY_MS", 5));
+        if interrupted(state, turn_id) {
+            archive_turn(state, turn_id, &items, "interrupted");
+            return;
+        }
+        notif(
+            "item/reasoning/summaryTextDelta",
+            json!({ "threadId": THREAD_ID, "turnId": turn_id, "itemId": r_id, "summaryIndex": 0, "delta": chunk }),
+        );
+    }
+    item_completed(
+        json!({ "type": "reasoning", "id": r_id, "summary": [reasoning_chunks.concat()], "content": [] }),
+    );
+
+    // 2. Assistant message: item/started -> deltas -> item/completed.
+    let a_id = format!("item_a{turn_no}");
+    item_started(json!({ "type": "agentMessage", "id": a_id, "text": "" }));
+    let long = std::env::var("REPLAY_LONG").is_ok_and(|v| v == "1");
+    let base = "This reply is streamed by the replay server in fixed protocol order. ";
+    let (text, chunk_count) = if long {
+        (base.repeat(100), 500usize)
+    } else {
+        (base.to_owned(), 12usize)
+    };
+    for i in 0..chunk_count {
+        sleep_ms(env_u64("REPLAY_DELTA_DELAY_MS", 5));
+        if interrupted(state, turn_id) {
+            archive_turn(state, turn_id, &items, "interrupted");
+            return;
+        }
+        let start = text.len() * i / chunk_count;
+        let end = text.len() * (i + 1) / chunk_count;
+        notif(
+            "item/agentMessage/delta",
+            json!({ "threadId": THREAD_ID, "turnId": turn_id, "itemId": a_id, "delta": &text[start..end] }),
+        );
+    }
+    item_completed(json!({ "type": "agentMessage", "id": a_id, "text": text }));
+
+    // 3. Command execution with an approval gate.
+    let c_id = format!("item_c{turn_no}");
+    item_started(json!({
+        "type": "commandExecution", "id": c_id, "command": "", "cwd": REPLAY_CWD,
+        "commandActions": [], "status": "inProgress",
+    }));
+    let decision = ask_client(
+        state,
+        "item/commandExecution/requestApproval",
+        json!({
+            "threadId": THREAD_ID, "turnId": turn_id, "itemId": c_id, "startedAtMs": now_ms(),
+            "approvalId": format!("appr_c{turn_no}"),
+            "command": COMMAND_LINE, "cwd": REPLAY_CWD,
+            "reason": "Tool `shell` requires approval",
+        }),
+    );
+    if interrupted(state, turn_id) {
+        archive_turn(state, turn_id, &items, "interrupted");
+        return;
+    }
+    let decision = decision
+        .get("decision")
+        .and_then(Value::as_str)
+        .unwrap_or("decline")
+        .to_owned();
+    if decision == "accept" || decision == "acceptForSession" {
+        let out_count = if long { 40 } else { 8 };
+        let mut aggregated = String::new();
+        for i in 1..=out_count {
+            sleep_ms(env_u64("REPLAY_DELTA_DELAY_MS", 5));
+            if interrupted(state, turn_id) {
+                return;
+            }
+            let line = format!("line {i} of replay output\n");
+            aggregated.push_str(&line);
+            notif(
+                "item/commandExecution/outputDelta",
+                json!({ "threadId": THREAD_ID, "turnId": turn_id, "itemId": c_id, "delta": line }),
+            );
+        }
+        item_completed(json!({
+            "type": "commandExecution", "id": c_id, "command": COMMAND_LINE, "cwd": REPLAY_CWD,
+            "commandActions": [], "status": "completed",
+            "aggregatedOutput": aggregated, "exitCode": 0,
+        }));
+    } else {
+        item_completed(json!({
+            "type": "commandExecution", "id": c_id, "command": COMMAND_LINE, "cwd": REPLAY_CWD,
+            "commandActions": [], "status": "declined",
+        }));
+    }
+
+    // 4. File change with an approval gate, then a turn-level diff update.
+    let f_id = format!("item_f{turn_no}");
+    item_started(
+        json!({ "type": "fileChange", "id": f_id, "changes": [], "status": "inProgress" }),
+    );
+    let decision = ask_client(
+        state,
+        "item/fileChange/requestApproval",
+        json!({
+            "threadId": THREAD_ID, "turnId": turn_id, "itemId": f_id, "startedAtMs": now_ms(),
+            "reason": "Apply scripted edit", "grantRoot": REPLAY_CWD,
+        }),
+    );
+    if interrupted(state, turn_id) {
+        archive_turn(state, turn_id, &items, "interrupted");
+        return;
+    }
+    let decision = decision
+        .get("decision")
+        .and_then(Value::as_str)
+        .unwrap_or("decline")
+        .to_owned();
+    if decision == "accept" || decision == "acceptForSession" {
+        notif(
+            "turn/diff/updated",
+            json!({ "threadId": THREAD_ID, "turnId": turn_id, "diff": DIFF_TEXT }),
+        );
+        item_completed(json!({
+            "type": "fileChange", "id": f_id,
+            "changes": [{ "path": "src/replay_demo.rs", "diff": DIFF_TEXT, "kind": { "type": "update" } }],
+            "status": "completed",
+        }));
+    } else {
+        item_completed(
+            json!({ "type": "fileChange", "id": f_id, "changes": [], "status": "declined" }),
+        );
+    }
+
+    // 5. Blocking user input.
+    let q_id = format!("item_q{turn_no}");
+    let reply = ask_client(
+        state,
+        "item/tool/requestUserInput",
+        json!({
+            "threadId": THREAD_ID, "turnId": turn_id, "itemId": q_id, "isBlocking": true,
+            "questions": [
+                { "id": "q1", "header": "q1", "question": "Which flavor for the replay demo?" },
+                { "id": "q2", "header": "q2", "question": "Optional note?" },
+            ],
+        }),
+    );
+    if interrupted(state, turn_id) {
+        archive_turn(state, turn_id, &items, "interrupted");
+        return;
+    }
+    let mut answer_parts: Vec<String> = Vec::new();
+    if let Some(answers) = reply.get("answers").and_then(Value::as_object) {
+        for (qid, val) in answers {
+            let list = val
+                .get("answers")
+                .and_then(Value::as_array)
+                .or_else(|| val.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            answer_parts.push(format!("{qid}={list}"));
+        }
+    }
+    item_completed(json!({
+        "type": "agentMessage", "id": q_id,
+        "text": format!("Replay answers: {}", answer_parts.join("; ")),
+    }));
+
+    // 6. Optional MCP elicitation + progress notifications.
+    if std::env::var("REPLAY_ELICIT").is_ok_and(|v| v == "1") {
+        let e_id = format!("item_e{turn_no}");
+        notif(
+            "mcp/progress",
+            json!({ "threadId": THREAD_ID, "turnId": turn_id, "server": "replay-mcp", "tool": "long_job", "progress": 1, "total": 2, "message": "indexing" }),
+        );
+        let _reply = ask_client(
+            state,
+            "mcpServer/elicitation/request",
+            json!({ "serverName": "replay-mcp", "threadId": THREAD_ID, "turnId": turn_id }),
+        );
+        if interrupted(state, turn_id) {
+            archive_turn(state, turn_id, &items, "interrupted");
+            return;
+        }
+        notif(
+            "mcp/progress",
+            json!({ "threadId": THREAD_ID, "turnId": turn_id, "server": "replay-mcp", "tool": "long_job", "progress": 2, "total": 2, "message": null }),
+        );
+        item_completed(
+            json!({ "type": "agentMessage", "id": e_id, "text": "Elicitation answered." }),
+        );
+    }
+
+    // 7. Token usage updates (mid-turn and final).
+    for n in [1u64, 2u64] {
+        let breakdown = usage_breakdown(n);
+        notif(
+            "thread/tokenUsage/updated",
+            json!({
+                "threadId": THREAD_ID, "turnId": turn_id,
+                "tokenUsage": {
+                    "last": breakdown.clone(),
+                    "total": breakdown,
+                    "remainingBudget": null,
+                }
+            }),
+        );
+    }
+
+    // 8. Completion.
+    archive_turn(state, turn_id, &items, "completed");
+    notif(
+        "turn/completed",
+        json!({ "threadId": THREAD_ID, "turn": { "id": turn_id, "items": [], "status": "completed", "error": null } }),
+    );
+}
+
+/// Archives the finished turn (items and status) into the stored thread for `thread/resume`.
+fn archive_turn(
+    state: &Arc<ReplayState>,
+    turn_id: &str,
+    items: &Arc<Mutex<Vec<Value>>>,
+    status: &str,
+) {
+    let mut stored = state.thread_json.lock().unwrap();
+    if let Some(turns) = stored["turns"].as_array_mut() {
+        turns.push(json!({
+            "id": turn_id,
+            "items": items.lock().unwrap().clone(),
+            "status": status,
+            "error": null,
+        }));
+    }
+}
+
+/// Emits an interrupted `turn/completed` if the flag is set; returns whether the turn should stop.
+fn interrupted(state: &Arc<ReplayState>, turn_id: &str) -> bool {
+    if !state.interrupt.load(Ordering::SeqCst) {
+        return false;
+    }
+    send(
+        &state.out,
+        json!({
+            "jsonrpc": "2.0", "method": "turn/completed",
+            "params": { "threadId": THREAD_ID, "turn": { "id": turn_id, "items": [], "status": "interrupted", "error": null } }
+        }),
+    );
+    true
+}
+
+/// Sends a server-initiated request and blocks until the client's correlated response.
+fn ask_client(state: &Arc<ReplayState>, method: &str, params: Value) -> Value {
+    let n = state.srv_req_counter.fetch_add(1, Ordering::SeqCst) + 1;
+    let id = format!("srv_req_{n}");
+    let (tx, rx) = mpsc::sync_channel::<Value>(1);
+    state.pending.lock().unwrap().insert(id.clone(), tx);
+    send(
+        &state.out,
+        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+    );
+    rx.recv().unwrap_or(Value::Null)
+}
+
+fn usage_breakdown(n: u64) -> Value {
+    let (input, cached, output, reasoning) = if n == 1 {
+        (120u64, 0u64, 310u64, 40u64)
+    } else {
+        (450u64, 120u64, 980u64, 150u64)
+    };
+    json!({
+        "inputTokens": input, "cachedInputTokens": cached,
+        "outputTokens": output, "reasoningOutputTokens": reasoning,
+        "totalTokens": input + cached + output + reasoning,
+    })
+}
+
+fn thread_json(now: i64) -> Value {
+    json!({
+        "id": THREAD_ID,
+        "sessionId": THREAD_ID,
+        "projectId": "replay-project",
+        "cliVersion": "0.1.1",
+        "createdAt": now,
+        "updatedAt": now,
+        "cwd": REPLAY_CWD,
+        "ephemeral": false,
+        "modelProvider": "replay",
+        "preview": "Scripted replay thread",
+        "source": "appServer",
+        "status": { "type": "idle" },
+        "turns": [],
+    })
+}
+
+/// Canonical key for a JSON-RPC id (raw string for `"id": "srv_req_1"`, decimal text for numbers).
+fn json_id_key(id: &Value) -> Option<String> {
+    match id {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn error_body(mut frame: Value, code: i64, message: &str) -> Value {
+    frame["error"] = json!({ "code": code, "message": message });
+    frame["jsonrpc"] = json!("2.0");
+    frame
+}
+
+fn send(out: &mpsc::Sender<String>, value: Value) {
+    let _ = out.send(serde_json::to_string(&value).unwrap_or_default());
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+fn env_u64(key: &str, default: u64) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn sleep_ms(ms: u64) {
+    if ms > 0 {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}

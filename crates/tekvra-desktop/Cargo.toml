@@ -1,0 +1,28 @@
+[package]
+name = "tekvra-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Tekvra desktop-shell proof of concept (throwaway; openspec change desktop-shell-poc-tauri-app-server)"
+# Two binaries share the package; the Tauri shell is the default for `cargo run`/`tauri dev`.
+default-run = "tekvra-desktop"
+
+# Standalone workspace by design (design P-D1): this crate must never join the root
+# workspace, its lockfile, or the release pipeline.
+[workspace]
+
+[features]
+default = ["shell"]
+# `shell` compiles the Tauri window. The replay binary and the host protocol layer build
+# without it, so headless tests run on machines without WebKitGTK (design P-D8).
+shell = ["dep:tauri", "dep:tauri-build"]
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", optional = true , features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2.13.0", optional = true , features = [] }
+tungstenite = "0.30.0"
