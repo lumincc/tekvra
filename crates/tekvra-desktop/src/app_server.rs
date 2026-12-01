@@ -128,15 +128,24 @@ impl Host {
             Some(path) => path,
             None => resolve_binary()?,
         };
-        let mut child = Command::new(binary)
+        let mut command = Command::new(binary);
+        command
             .arg("app-server")
             .arg("--listen")
             .arg("stdio://")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(HostError::Spawn)?;
+            .stderr(Stdio::inherit());
+        // A console-subsystem backend spawned by a GUI-shell process opens a visible
+        // console window on Windows; closing that window kills the backend and, with
+        // it, the shell (fail-closed). CREATE_NO_WINDOW keeps the backend headless.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command.spawn().map_err(HostError::Spawn)?;
 
         let stdin = child.stdin.take().expect("child stdin");
         let stdout = child.stdout.take().expect("child stdout");
