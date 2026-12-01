@@ -8,6 +8,7 @@ import { Composer } from "./composer";
 import { Dialogs } from "./dialogs";
 import { el } from "./dom";
 import { RpcClient } from "./rpc";
+import { Settings } from "./settings";
 import { Sidebar } from "./sidebar";
 import { StatusBar } from "./statusbar";
 import { Transcript } from "./transcript";
@@ -23,8 +24,11 @@ const transcriptEl = el("div", { class: "transcript", id: "transcript" });
 const statusEl = el("footer", { class: "statusbar", id: "statusbar" });
 const composerEl = el("footer", { class: "composer", id: "composer" });
 const overlay = el("div", { class: "dialog-overlay hidden", id: "dialog-overlay" });
+// Client-initiated modals (settings, workspace) stack above the server-request dialogs
+// so opening one never clobbers a pending approval or question.
+const clientOverlay = el("div", { class: "dialog-overlay hidden", id: "client-overlay" });
 const main = el("main", { class: "main" }, transcriptEl, statusEl, composerEl);
-app.replaceChildren(sidebarEl, main, overlay);
+app.replaceChildren(sidebarEl, main, overlay, clientOverlay);
 
 const rpc = new RpcClient();
 const transcript = new Transcript(transcriptEl);
@@ -33,6 +37,14 @@ const dialogs = new Dialogs(overlay, rpc);
 
 let activeThreadId: string | null = null;
 let workspaceCwd: string | null = null;
+let threadApprovalPolicy: string | Record<string, unknown> | null = null;
+let threadModel: { model: string; provider: string } | null = null;
+
+/** Status-bar model cell: the per-thread override over the thread's default model. */
+function refreshModelCell(): void {
+  status.setModel(threadModel?.model ?? "", threadModel?.provider ?? "");
+  status.setModelOverride(composer.nextModelOverride());
+}
 
 /** Resolved by `applyConnection`; `waitConnected` awaits the next outcome. */
 let connectedWaiters: Array<(ok: boolean) => void> = [];
@@ -92,12 +104,16 @@ const sidebar = new Sidebar(sidebarEl, rpc, {
     activeThreadId = thread.id;
     transcript.restoreThread(thread);
     showWorkspace(result.cwd);
-    status.setModel(result.model, result.modelProvider);
+    threadModel = { model: result.model, provider: result.modelProvider };
+    threadApprovalPolicy = result.approvalPolicy;
+    refreshModelCell();
     status.setMode(result.approvalPolicy);
     composer.focus();
   },
   onNewThreadSelected: () => {
     activeThreadId = null;
+    threadApprovalPolicy = null;
+    threadModel = null;
     status.setModel("—", "—");
     status.setMode("—");
     composer.focus();
@@ -131,9 +147,30 @@ const workspace = new Workspace(
     waitConnected,
     onError: showError,
   },
-  overlay,
+  clientOverlay,
+);
+// Settings (design D5): every field writes through the protocol; per-thread overrides
+// go straight to the composer (`turn/start { model }`) and the loaded thread.
+const settings = new Settings(
+  {
+    rpc,
+    activeThreadId: () => activeThreadId,
+    currentModelOverride: () => composer.nextModelOverride(),
+    currentApprovalPolicy: () => threadApprovalPolicy,
+    onModelOverride: (model) => {
+      composer.setNextModel(model);
+      refreshModelCell();
+    },
+    onApprovalPolicy: (policy) => {
+      threadApprovalPolicy = policy;
+      status.setMode(policy);
+    },
+    onError: showError,
+  },
+  clientOverlay,
 );
 status.setWorkspaceClickHandler(() => workspace.open(workspaceCwd));
+status.setSettingsClickHandler(() => void settings.open());
 
 async function send(text: string): Promise<void> {
   if (!status.canSend()) {
@@ -149,7 +186,9 @@ async function send(text: string): Promise<void> {
       activeThreadId = start.thread.id;
       sidebar.setActiveThread(start.thread);
       showWorkspace(start.cwd);
-      status.setModel(start.model, start.modelProvider);
+      threadModel = { model: start.model, provider: start.modelProvider };
+      threadApprovalPolicy = start.approvalPolicy;
+      refreshModelCell();
       status.setMode(start.approvalPolicy);
     }
     const params: Record<string, unknown> = {

@@ -156,6 +156,12 @@ fn handle_request(state: &Arc<ReplayState>, method: String, id: Value, params: O
             state.interrupt.store(true, Ordering::SeqCst);
             Ok(json!({}))
         }
+        "thread/approvalPolicy/set" => Ok(json!({
+            "approvalPolicy": params
+                .get("approvalPolicy")
+                .cloned()
+                .unwrap_or_else(|| json!("on-request")),
+        })),
         // Task 6.2 parity: trust and config surfaces the workspace picker drives.
         "project/trust/read" => Ok(json!({
             "trusted": true,

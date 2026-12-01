@@ -367,7 +367,7 @@ button {
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 10;
+  z-index: 40;
 }
 .dialog {
   background: var(--bg-panel);
@@ -565,4 +565,64 @@ button {
   margin: 0;
   font-size: 13px;
   word-break: break-all;
+}
+
+/* Settings dialog (design D5). */
+.settings-gear {
+  background: transparent;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: 13px;
+  padding: 2px 6px;
+}
+.settings-gear:hover {
+  color: var(--text);
+}
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.settings-section h3 {
+  margin: 0;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-dim);
+}
+.settings-input {
+  width: 100%;
+  background: #0d1117;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 12px;
+}
+.settings-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.settings-row .settings-input {
+  flex: 1;
+  width: auto;
+}
+.settings-login {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.settings-login a {
+  color: var(--text);
+  word-break: break-all;
+}
+
+/* Client modals stack above pending server-request dialogs. */
+#client-overlay {
+  z-index: 60;
 }

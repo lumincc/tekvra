@@ -20,8 +20,12 @@ export class StatusBar {
   private readonly mode: HTMLElement;
   private readonly workspace: HTMLElement;
   private readonly usage: HTMLElement;
+  private readonly gear: HTMLButtonElement;
   private state: ConnectionEvent["state"] = "connecting";
+  private modelProvider = "";
+  private modelOverride: string | null = null;
   private onWorkspaceClick: () => void = () => undefined;
+  private onSettingsClick: () => void = () => undefined;
 
   constructor(root: HTMLElement, rpc: RpcClient) {
     this.connText = el("span", { class: "conn-text" }, "connecting");
@@ -45,7 +49,14 @@ export class StatusBar {
       },
     }, "workspace —");
     this.usage = el("span", { class: "status-cell usage" }, "usage —");
-    root.replaceChildren(this.conn, this.workspace, this.model, this.mode, this.usage);
+    this.gear = el("button", {
+      class: "settings-gear",
+      type: "button",
+      title: "Settings",
+      "aria-label": "Settings",
+      onclick: () => this.onSettingsClick(),
+    }, "⚙") as HTMLButtonElement;
+    root.replaceChildren(this.conn, this.workspace, this.model, this.mode, this.usage, this.gear);
   }
 
   /** The composer may send only while a backend is connected. */
@@ -56,6 +67,11 @@ export class StatusBar {
   /** Registers the handler that opens the workspace dialog (set by main once built). */
   setWorkspaceClickHandler(handler: () => void): void {
     this.onWorkspaceClick = handler;
+  }
+
+  /** Registers the handler that opens the settings dialog (set by main once built). */
+  setSettingsClickHandler(handler: () => void): void {
+    this.onSettingsClick = handler;
   }
 
   isDisconnected(): boolean {
@@ -74,7 +90,25 @@ export class StatusBar {
   }
 
   setModel(model: string, provider: string): void {
-    this.model.textContent = `${provider}/${model}`;
+    this.modelProvider = `${provider}/${model}`;
+    this.refreshModelCell();
+  }
+
+  /**
+   * Shows the per-thread override over the thread's default model; the override rides
+   * the next `turn/start { model }`.
+   */
+  setModelOverride(override: string | null): void {
+    this.modelOverride = override;
+    this.refreshModelCell();
+  }
+
+  private refreshModelCell(): void {
+    const active = this.modelOverride ?? this.modelProvider;
+    this.model.textContent = active === "" ? "model —" : `model ${active}`;
+    this.model.title = this.modelOverride
+      ? `active model ${this.modelOverride} (per-thread override; settings: gear)`
+      : "active model (settings: gear)";
   }
 
   setMode(policy: string | Record<string, unknown>): void {
