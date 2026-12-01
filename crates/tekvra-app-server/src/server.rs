@@ -33,12 +33,12 @@ use tekvra_protocol::{
     SessionCommand, SessionEvent, ToolOutput,
 };
 use tekvra_providers::{
-    CredentialStore, LoopbackOAuthListener, ModelRouter, OAuthProviderEndpoints, ProviderDriver,
-    ProviderRegistry, SecretToken, StoredOAuthAccount, ToolDefinition, build_oauth_http_client,
-    exchange_oauth_token, generate_pkce_pair,
+    CredentialStore, LoopbackOAuthListener, MessagePart, MessageRole, ModelRouter,
+    OAuthProviderEndpoints, ProviderDriver, ProviderRegistry, SecretToken, StoredOAuthAccount,
+    ToolDefinition, build_oauth_http_client, exchange_oauth_token, generate_pkce_pair,
 };
 use tekvra_storage::{
-    RolloutLog, SessionSummary, StateIndex, StorageError, WorkspaceSnapshotStore,
+    RolloutLog, RolloutRecord, SessionSummary, StateIndex, StorageError, WorkspaceSnapshotStore,
     snapshots::resolve_turn_id,
 };
 use tekvra_tools::{
@@ -381,6 +381,13 @@ impl JsonRpcConnection {
         let snap = handle.state_snapshot();
         let (provider_id, raw_model) = split_model_spec(&snap.active_model);
         let now_secs = Timestamp::now().as_second();
+        // A resumed session echoes its stored rollout history so the client can
+        // restore the transcript before the next turn appends (a fresh thread has
+        // no rollout file yet and stays empty).
+        let history_turns =
+            RolloutLog::read_records_readonly(&self.config_paths().state_dir, handle.session_id())
+                .map(|records| history_turns_from_records(&records))
+                .unwrap_or_default();
 
         let codex_thread = CodexThread {
             id: handle.session_id().to_string(),
@@ -395,7 +402,7 @@ impl JsonRpcConnection {
             preview: String::new(),
             source: "appServer".to_string(),
             status: CodexThreadStatus::Idle,
-            turns: Vec::new(),
+            turns: history_turns,
             forked_from_id: None,
             name: None,
         };
@@ -484,11 +491,19 @@ impl JsonRpcConnection {
             effective_reviewer,
             sandbox_mode,
             sandbox_policy,
-            thread,
+            mut thread,
             provider_id,
             raw_model,
         )) = loaded
         {
+            // The loaded entry's thread snapshot predates later turns; the rollout log is
+            // the same source `thread/read` uses, so a resume always restores the full
+            // transcript (task 6.6).
+            if let Ok(records) =
+                RolloutLog::read_records_readonly(&self.config_paths().state_dir, &thread_id)
+            {
+                thread.turns = history_turns_from_records(&records);
+            }
             if override_requested {
                 self.apply_thread_policy(
                     &handle,
@@ -730,24 +745,33 @@ impl JsonRpcConnection {
 
     fn rpc_thread_read(&self, params: Value) -> Result<Value, (i64, String)> {
         let thread_id = req_str(&params, "threadId")?;
-        if let Some(loaded) = self
+        let loaded_thread = self
             .state
             .loaded
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&thread_id)
-        {
-            return Ok(json!({ "thread": loaded.thread }));
-        }
-        let summary = self
-            .state
-            .state_index
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_session(&thread_id)
-            .map_err(|e| (-32603, e.to_string()))?
-            .ok_or_else(|| (-32602, format!("unknown thread `{thread_id}`")))?;
-        Ok(json!({ "thread": summary_to_codex_thread(summary) }))
+            .map(|entry| entry.thread.clone());
+        let mut thread = match loaded_thread {
+            Some(thread) => thread,
+            None => {
+                let summary = self
+                    .state
+                    .state_index
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_session(&thread_id)
+                    .map_err(|e| (-32603, e.to_string()))?
+                    .ok_or_else(|| (-32602, format!("unknown thread `{thread_id}`")))?;
+                summary_to_codex_thread(summary)
+            }
+        };
+        // Loaded or not, the rollout log is the transcript's source of truth (task 6.6).
+        thread.turns =
+            RolloutLog::read_records_readonly(&self.config_paths().state_dir, &thread_id)
+                .map(|records| history_turns_from_records(&records))
+                .unwrap_or_default();
+        Ok(json!({ "thread": thread }))
     }
 
     fn rpc_thread_archive(&self, params: Value, archive: bool) -> Result<Value, (i64, String)> {
@@ -2203,6 +2227,16 @@ impl JsonRpcConnection {
             .ok_or_else(|| (-32602, format!("thread `{thread_id}` is not loaded")))
     }
 
+    /// The state directory the loaded configuration points at (rollouts, state index).
+    fn config_paths(&self) -> tekvra_config::ConfigPaths {
+        self.state
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .paths
+            .clone()
+    }
+
     async fn spawn_loaded_session(
         &self,
         session_id: Option<String>,
@@ -2851,6 +2885,84 @@ fn completed_thread_item(
             text: text.to_string(),
         },
     }
+}
+
+/// Rebuilds `CodexThread.turns` from a session's rollout records so `thread/resume` and
+/// `thread/read` hand back the restored history (messages, tool cards, and turn status)
+/// the session actor itself replayed into its frame. Records outside a turn are skipped.
+fn history_turns_from_records(records: &[RolloutRecord]) -> Vec<CodexTurn> {
+    let mut turns: Vec<CodexTurn> = Vec::new();
+    let mut item_seq = 0usize;
+    for record in records {
+        match record {
+            RolloutRecord::TurnStarted { turn_id, .. } => turns.push(CodexTurn {
+                id: turn_id.clone(),
+                items: Vec::new(),
+                status: CodexTurnStatus::InProgress,
+                error: None,
+            }),
+            RolloutRecord::Message { turn_id, message } => {
+                let Some(turn) = turns.iter_mut().find(|t| &t.id == turn_id) else {
+                    continue;
+                };
+                for part in &message.parts {
+                    let item = match (message.role, part) {
+                        (MessageRole::User, MessagePart::Text { text, .. }) => {
+                            item_seq += 1;
+                            CodexThreadItem::UserMessage {
+                                id: format!("hist_u{item_seq}"),
+                                content: vec![tekvra_protocol::codex_v2::CodexUserInput::Text {
+                                    text: text.clone(),
+                                    text_elements: Vec::new(),
+                                }],
+                            }
+                        }
+                        (MessageRole::Assistant, MessagePart::Text { text, .. }) => {
+                            item_seq += 1;
+                            CodexThreadItem::AgentMessage {
+                                id: format!("hist_a{item_seq}"),
+                                text: text.clone(),
+                            }
+                        }
+                        _ => continue,
+                    };
+                    turn.items.push(item);
+                }
+            }
+            RolloutRecord::ToolCard {
+                turn_id,
+                call_id,
+                output,
+                ..
+            } => {
+                let Some(turn) = turns.iter_mut().find(|t| &t.id == turn_id) else {
+                    continue;
+                };
+                let text = match output {
+                    ToolOutput::Terminal {
+                        filtered_output, ..
+                    } => filtered_output.clone(),
+                    _ => String::new(),
+                };
+                turn.items
+                    .push(completed_thread_item(call_id, &text, Some(output)));
+            }
+            RolloutRecord::TurnCompleted {
+                turn_id, status, ..
+            } => {
+                if let Some(turn) = turns.iter_mut().find(|t| &t.id == turn_id) {
+                    turn.status = match status.as_str() {
+                        "completed" => CodexTurnStatus::Completed,
+                        "failed" => CodexTurnStatus::Failed,
+                        "interrupted" => CodexTurnStatus::Interrupted,
+                        _ => CodexTurnStatus::Completed,
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    turns
 }
 
 fn req_str(params: &Value, key: &str) -> Result<String, (i64, String)> {

@@ -2875,6 +2875,95 @@ fn rollout_header(records: &[RolloutRecord]) -> RolloutHeader {
     }
 }
 
+/// Task 6.6: `thread/resume` and `thread/read` both hand back the stored rollout
+/// history, so a client restores the transcript before the next turn appends.
+#[tokio::test]
+async fn thread_resume_and_read_restore_stored_history() {
+    let env = spec_env();
+    let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+    let (srv_r, srv_w) = tokio::io::split(server_stream);
+    let state = env.state.clone();
+    tokio::spawn(async move {
+        let _ = serve_read_write(srv_r, srv_w, state).await;
+    });
+    let (read_half, mut writer) = tokio::io::split(client_stream);
+    let mut lines = BufReader::new(read_half).lines();
+
+    send_json(
+        &mut writer,
+        json!({ "id": 1, "method": "initialize", "params": { "clientInfo": { "name": "resume-spec", "version": "0" } } }),
+    )
+    .await;
+    let init = next_json(&mut lines).await;
+    assert!(init.get("result").is_some(), "{init}");
+    send_json(&mut writer, json!({ "method": "initialized" })).await;
+
+    let thread_id = start_thread(&mut writer, &mut lines).await;
+    run_turn(&mut writer, &mut lines, 3, &thread_id, "stored prompt").await;
+
+    // Resuming the LOADED thread restores the history from the rollout log.
+    send_json(
+        &mut writer,
+        json!({ "id": 4, "method": "thread/resume", "params": { "threadId": thread_id } }),
+    )
+    .await;
+    let resumed = loop {
+        let msg = next_json(&mut lines).await;
+        if msg["id"] == json!(4) {
+            break msg;
+        }
+    };
+    let turns = resumed["result"]["thread"]["turns"]
+        .as_array()
+        .unwrap_or_else(|| panic!("turns missing: {resumed}"));
+    assert_eq!(turns.len(), 1, "{resumed}");
+    let items = turns[0]["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("items missing: {resumed}"));
+    assert!(
+        items.iter().any(|item| item["type"] == json!("userMessage")
+            && item["content"][0]["text"] == json!("stored prompt")),
+        "resume lost the stored user message: {resumed}"
+    );
+
+    // `thread/read` answers the same history for an unloaded thread.
+    send_json(
+        &mut writer,
+        json!({ "id": 5, "method": "thread/read", "params": { "threadId": thread_id } }),
+    )
+    .await;
+    let read = loop {
+        let msg = next_json(&mut lines).await;
+        if msg["id"] == json!(5) {
+            break msg;
+        }
+    };
+    let read_items = read["result"]["thread"]["turns"][0]["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("read lost the history: {read}"));
+    assert!(
+        read_items
+            .iter()
+            .any(|item| item["type"] == json!("userMessage")
+                && item["content"][0]["text"] == json!("stored prompt")),
+        "read lost the stored user message: {read}"
+    );
+    let unknown = {
+        send_json(
+            &mut writer,
+            json!({ "id": 6, "method": "thread/read", "params": { "threadId": "thr_missing" } }),
+        )
+        .await;
+        loop {
+            let msg = next_json(&mut lines).await;
+            if msg["id"] == json!(6) {
+                break msg;
+            }
+        }
+    };
+    assert_eq!(unknown["error"]["code"], json!(-32602), "{unknown}");
+}
+
 #[tokio::test]
 async fn thread_fork_at_turn_copies_only_kept_turns() {
     let env = spec_env();

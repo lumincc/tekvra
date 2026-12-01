@@ -101,7 +101,7 @@ function showError(message: string): void {
   });
 }
 
-const sidebar = new Sidebar(sidebarEl, rpc, {
+const sidebar = new Sidebar(sidebarEl, rpc, clientOverlay, {
   onThreadResumed: (thread, result) => {
     activeThreadId = thread.id;
     transcript.restoreThread(thread);
@@ -114,6 +114,9 @@ const sidebar = new Sidebar(sidebarEl, rpc, {
   },
   onNewThreadSelected: () => {
     activeThreadId = null;
+    // A fresh thread starts with a clean transcript; the old thread's items
+    // must not bleed into the next send.
+    transcript.reset();
     threadApprovalPolicy = null;
     threadModel = null;
     status.setModel("—", "—");

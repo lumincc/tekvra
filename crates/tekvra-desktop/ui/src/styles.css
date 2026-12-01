@@ -801,3 +801,36 @@ button {
   flex-direction: column;
   gap: 10px;
 }
+.thread-line {
+  align-items: center;
+  display: flex;
+  gap: 6px;
+}
+.thread-line .thread-title {
+  flex: 1;
+  min-width: 0;
+}
+.thread-actions {
+  display: none;
+  gap: 2px;
+  flex: none;
+}
+.thread-item:hover .thread-actions,
+.thread-item.active .thread-actions {
+  display: flex;
+}
+.thread-action {
+  background: transparent;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  padding: 0 3px;
+}
+.thread-action:hover {
+  color: var(--text);
+}
+.thread-action.danger:hover {
+  color: var(--danger);
+}

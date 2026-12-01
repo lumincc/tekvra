@@ -43,7 +43,10 @@ export function confirmModal(overlay: HTMLElement, title: string, message: strin
   return new Promise((resolve) => {
     const modal = openModal(overlay, title, { onClose: () => resolve(false) });
     const done = (value: boolean) => {
-      modal.close();
+      // Clear the overlay directly: `modal.close()` runs `onClose`, which would
+      // resolve `false` before the answer is recorded.
+      overlay.replaceChildren();
+      overlay.classList.add("hidden");
       resolve(value);
     };
     modal.body.append(
@@ -89,7 +92,10 @@ export function promptModal(
     }
     const submitValue = (): void => {
       const values = inputs.map((input) => input.value.trim());
-      modal.close();
+      // Close through the overlay directly: `modal.close()` runs `onClose`, which
+      // would settle the promise with null before the values land.
+      overlay.replaceChildren();
+      overlay.classList.add("hidden");
       resolve(values);
     };
     form.addEventListener("submit", (event) => {
