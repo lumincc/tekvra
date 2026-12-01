@@ -834,3 +834,121 @@ button {
 .thread-action.danger:hover {
   color: var(--danger);
 }
+
+/* Markdown transcript (task 6.7) */
+.markdown p {
+  margin: 0 0 8px;
+}
+.markdown p:last-child,
+.markdown ul:last-child,
+.markdown ol:last-child,
+.markdown pre:last-child {
+  margin-bottom: 0;
+}
+.markdown h1,
+.markdown h2,
+.markdown h3,
+.markdown h4 {
+  font-size: 1em;
+  margin: 12px 0 6px;
+}
+.markdown ul,
+.markdown ol {
+  margin: 0 0 8px;
+  padding-left: 20px;
+}
+.markdown li {
+  margin: 2px 0;
+}
+.markdown code {
+  background: #0d1117;
+  border-radius: 4px;
+  font-family: ui-monospace, monospace;
+  font-size: 0.92em;
+  padding: 1px 4px;
+}
+.markdown pre code {
+  background: transparent;
+  padding: 0;
+}
+.markdown a {
+  color: var(--accent);
+}
+.markdown table {
+  border-collapse: collapse;
+  margin: 8px 0;
+}
+.markdown th,
+.markdown td {
+  border: 1px solid var(--border);
+  padding: 4px 8px;
+  text-align: left;
+}
+.markdown blockquote {
+  border-left: 3px solid var(--border);
+  color: var(--text-dim);
+  margin: 8px 0;
+  padding-left: 10px;
+}
+.codeblock code.hljs {
+  display: block;
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-built_in {
+  color: #ff7b72;
+}
+.hljs-string,
+.hljs-attr {
+  color: #a5d6ff;
+}
+.hljs-number,
+.hljs-literal {
+  color: #79c0ff;
+}
+.hljs-comment,
+.hljs-quote {
+  color: #8b949e;
+  font-style: italic;
+}
+.hljs-title,
+.hljs-function .hljs-title,
+.hljs-section {
+  color: #d2a8ff;
+}
+.hljs-type,
+.hljs-class .hljs-title {
+  color: #ffa657;
+}
+.hljs-variable,
+.hljs-template-variable {
+  color: #ffa657;
+}
+.hljs-addition {
+  background: #12261e;
+  color: var(--ok);
+}
+.hljs-deletion {
+  background: #2d1214;
+  color: var(--danger);
+}
+.todo-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.todo-row {
+  align-items: baseline;
+  display: flex;
+  gap: 8px;
+  font-size: 13px;
+}
+.todo-text {
+  word-break: break-word;
+}
+.transcript-spacer {
+  flex: none;
+}

@@ -3,14 +3,18 @@
 // plan cards, warnings, progress lines — batched through requestAnimationFrame.
 
 import { TextSink, el, textNode } from "./dom";
+import { renderMarkdownDocument } from "./markdown";
 import type {
   CommandExecutionItem,
+  DynamicToolCallItem,
   FileChangeItem,
   InboundMsg,
   ThreadItem,
 } from "./types";
 
 const SCROLL_NEAR_BOTTOM = 90;
+/** Turns kept mounted; older turns sit in `detached` and remount on scroll-up. */
+const WINDOW_TURNS = 60;
 
 interface Card {
   root: HTMLElement;
@@ -30,24 +34,6 @@ interface TurnView {
   cards: Map<string, Card>;
   diffCard?: HTMLElement;
   diffBody?: HTMLElement;
-}
-
-/** Markdown-lite (design P-D6): paragraphs and fenced code blocks only. */
-function renderMarkdownLite(text: string): HTMLElement {
-  const container = el("div", { class: "markdown-lite" });
-  const parts = text.split(/```/);
-  parts.forEach((part, index) => {
-    if (index % 2 === 1) {
-      const code = part.replace(/^[a-zA-Z0-9_-]*\n/, "");
-      container.append(el("pre", { class: "codeblock" }, el("code", {}, code.trimEnd())));
-      return;
-    }
-    for (const paragraph of part.split(/\n{2,}/)) {
-      const trimmed = paragraph.trim();
-      if (trimmed) container.append(el("p", {}, trimmed));
-    }
-  });
-  return container;
 }
 
 /** Renders a unified diff as colored lines (single column, +/- coloring). */
@@ -73,8 +59,13 @@ export class Transcript {
   private turns = new Map<string, TurnView>();
   private currentTurn: TurnView | null = null;
   private turnCounter = 0;
+  /** Turns scrolled out of the mounted window, oldest first, with their heights. */
+  private detached: Array<{ view: TurnView; height: number }> = [];
+  private spacerTop: HTMLElement | null = null;
 
-  constructor(private readonly root: HTMLElement) {}
+  constructor(private readonly root: HTMLElement) {
+    this.root.addEventListener("scroll", () => this.onScroll());
+  }
 
   /** Adds the locally composed user message (the turn/start result is not re-rendered). */
   addUserMessage(text: string): void {
@@ -191,6 +182,8 @@ export class Transcript {
     this.turns.clear();
     this.currentTurn = null;
     this.turnCounter = 0;
+    this.detached = [];
+    this.spacerTop = null;
     this.root.replaceChildren();
   }
 
@@ -220,6 +213,7 @@ export class Transcript {
         this.finalizeCard(card, item);
       }
     }
+    this.trimWindow();
     this.autoscroll();
   }
 
@@ -230,8 +224,11 @@ export class Transcript {
         break;
       }
       case "agentMessage": {
-        const rendered = renderMarkdownLite(item.text);
+        // Replace the streaming text node with rendered Markdown in place.
+        const rendered = el("div", { class: "markdown" });
+        rendered.append(renderMarkdownDocument(item.text));
         card.messageText?.replaceWith(rendered);
+        card.messageText = rendered;
         break;
       }
       case "commandExecution": {
@@ -261,9 +258,29 @@ export class Transcript {
         if (card.messageText) card.messageText.textContent = item.text;
         break;
       }
+      case "dynamicToolCall": {
+        this.finalizeTodoCard(card, item as DynamicToolCallItem);
+        break;
+      }
       default:
         break;
     }
+  }
+
+  /** Renders `todo_write`'s list with a status chip per entry, replacing any prior list. */
+  private finalizeTodoCard(card: Card, item: DynamicToolCallItem): void {
+    if (!card.messageText) return;
+    const todos = item.arguments?.todos ?? [];
+    card.messageText.replaceChildren(
+      ...todos.map((todo) =>
+        el(
+          "div",
+          { class: "todo-row" },
+          el("span", { class: `chip chip-${todo.status}` }, todo.status),
+          el("span", { class: "todo-text" }, todo.content),
+        ),
+      ),
+    );
   }
 
   private createCard(item: ThreadItem): Card {
@@ -319,6 +336,18 @@ export class Transcript {
           planBody,
         );
         return { root, kind: item.type, messageText: planBody };
+      }
+      case "dynamicToolCall": {
+        // `todo_write` results arrive as a Codex dynamicToolCall whose arguments
+        // carry the whole list (task 6.7).
+        const body = el("div", { class: "todo-body" });
+        const root = el(
+          "div",
+          { class: "card todo" },
+          el("div", { class: "card-label" }, (item as DynamicToolCallItem).tool),
+          body,
+        );
+        return { root, kind: item.type, messageText: body };
       }
       case "userMessage":
       default: {
@@ -437,6 +466,8 @@ export class Transcript {
     this.turns.set(id, view);
     this.currentTurn = view;
     this.root.append(root);
+    // Cheap guard: only measure when the mounted count actually exceeds the window.
+    if (this.root.childElementCount > WINDOW_TURNS + 2) this.trimWindow();
     return view;
   }
 
@@ -444,6 +475,61 @@ export class Transcript {
     const distance = this.root.scrollHeight - this.root.scrollTop - this.root.clientHeight;
     if (distance < SCROLL_NEAR_BOTTOM) {
       this.root.scrollTop = this.root.scrollHeight;
+    }
+  }
+
+  /**
+   * Keeps at most [`WINDOW_TURNS`] turns mounted (task 6.7): older turns move to
+   * `detached` with their measured height behind a top spacer, so scroll position and
+   * the composer stay responsive on long threads. Scrolling back to the top remounts
+   * them in reverse order.
+   */
+  private trimWindow(): void {
+    const mounted = Array.from(this.turns.values()).filter((view) => view.root.isConnected);
+    const excess = mounted.length - WINDOW_TURNS;
+    if (excess <= 0) return;
+    for (const view of mounted.slice(0, excess)) {
+      const height = view.root.offsetHeight;
+      view.root.remove();
+      this.detached.unshift({ view, height });
+    }
+    this.ensureSpacer();
+  }
+
+  private ensureSpacer(): void {
+    const total = this.detached.reduce((sum, entry) => sum + entry.height, 0);
+    if (total === 0) {
+      this.spacerTop?.remove();
+      this.spacerTop = null;
+      return;
+    }
+    if (!this.spacerTop) {
+      this.spacerTop = el("div", { class: "transcript-spacer" });
+      this.root.prepend(this.spacerTop);
+    }
+    this.spacerTop.style.height = `${total}px`;
+  }
+
+  /** Remounts one detached turn (oldest first, as the user scrolls up). */
+  private popDetached(): void {
+    const entry = this.detached.shift();
+    if (!entry) return;
+    const previousTop = this.root.scrollTop;
+    const spacerHeight = entry.height;
+    // Newest detached turn goes first among the restored ones.
+    const firstMounted = this.spacerTop?.nextElementSibling;
+    if (firstMounted) this.root.insertBefore(entry.view.root, firstMounted);
+    else this.root.append(entry.view.root);
+    this.root.scrollTop = previousTop + spacerHeight - entry.height;
+    this.ensureSpacer();
+  }
+
+  private onScroll(): void {
+    if (!this.spacerTop) return;
+    if (this.root.scrollTop > 40) return;
+    // Near the top: remount a batch so the user can keep scrolling into history.
+    for (let index = 0; index < 10 && this.detached.length > 0; index++) {
+      this.popDetached();
     }
   }
 }

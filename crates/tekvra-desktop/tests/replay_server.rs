@@ -232,8 +232,8 @@ fn turn_interrupt_reports_interrupted() {
 }
 
 #[test]
-fn long_run_mode_streams_500_deltas() {
-    let mut client = TestClient::spawn(&[("REPLAY_LONG", "1")]);
+fn long_run_mode_streams_5000_deltas() {
+    let mut client = TestClient::spawn(&[("REPLAY_LONG", "1"), ("REPLAY_DELTA_DELAY_MS", "0")]);
     client.handshake();
     client.request("thread/start", json!({ "sandbox": "danger-full-access" }));
     client.wait_notification("thread/started");
@@ -243,8 +243,8 @@ fn long_run_mode_streams_500_deltas() {
     run_turn_to_completion(&mut client, "acceptForSession", "acceptForSession");
     let frames = client.frames();
     assert!(
-        count_notifications(&frames, "item/agentMessage/delta") >= 500,
-        "long-run mode should stream >= 500 assistant deltas"
+        count_notifications(&frames, "item/agentMessage/delta") >= 5000,
+        "long-run mode should stream >= 5000 assistant deltas"
     );
 }
 

@@ -463,10 +463,20 @@ fn run_turn(state: &Arc<ReplayState>, turn_id: &str, turn_no: u64, user_text: &s
     item_started(json!({ "type": "agentMessage", "id": a_id, "text": "" }));
     let long = std::env::var("REPLAY_LONG").is_ok_and(|v| v == "1");
     let base = "This reply is streamed by the replay server in fixed protocol order. ";
+    let markdown_reply = format!(
+        "## Replay summary\n\n\
+         The scripted turn covers these surfaces:\n\n\
+         - streamed assistant text\n\
+         - an approved command\n\
+         - a file change\n\n\
+         ```rust\nfn main() {{\n    println!(\"highlighted\");\n}}\n```\n\n\
+         {base}"
+    );
     let (text, chunk_count) = if long {
-        (base.repeat(100), 500usize)
+        // Task 6.7's long-stream scenario: five thousand assistant deltas.
+        (base.repeat(1000), 5000usize)
     } else {
-        (base.to_owned(), 12usize)
+        (markdown_reply, 20usize)
     };
     for i in 0..chunk_count {
         sleep_ms(env_u64("REPLAY_DELTA_DELAY_MS", 5));
@@ -573,7 +583,24 @@ fn run_turn(state: &Arc<ReplayState>, turn_id: &str, turn_no: u64, user_text: &s
         );
     }
 
-    // 5. Blocking user input.
+    // 5. Todos as a Codex-native dynamicToolCall (`todo_write`), started then completed.
+    let t_id = format!("item_t{turn_no}");
+    item_started(json!({
+        "type": "dynamicToolCall", "id": t_id, "tool": "todo_write",
+        "arguments": { "todos": [] }, "status": "inProgress",
+    }));
+    item_completed(json!({
+        "type": "dynamicToolCall", "id": t_id, "tool": "todo_write",
+        "status": "completed", "success": true,
+        "arguments": { "todos": [
+            { "content": "Stream the assistant message", "status": "completed" },
+            { "content": "Run the approved command", "status": "completed" },
+            { "content": "Apply the scripted edit", "status": "inProgress" },
+            { "content": "Ask the user a question", "status": "pending" },
+        ] },
+    }));
+
+    // 6. Blocking user input.
     let q_id = format!("item_q{turn_no}");
     let reply = ask_client(
         state,

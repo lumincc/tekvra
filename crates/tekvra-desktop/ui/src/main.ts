@@ -255,5 +255,8 @@ void (async () => {
   await sidebar.refresh();
   await workspace.refresh();
   composer.focus();
+  // Headless checklist hook: the windowed-rendering scenario drives the same
+  // notification path the backend uses.
+  (window as unknown as Record<string, unknown>).__transcript = transcript;
   (window as unknown as Record<string, unknown>).__booted = true;
 })();
