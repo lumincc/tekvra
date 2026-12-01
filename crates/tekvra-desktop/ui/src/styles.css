@@ -626,3 +626,80 @@ button {
 #client-overlay {
   z-index: 60;
 }
+
+/* Queue panel (task 6.4). */
+.queue-button {
+  background: transparent;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  padding: 2px 6px;
+}
+.queue-button:hover {
+  color: var(--text);
+}
+.queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.queue-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.queue-row.held {
+  opacity: 0.7;
+}
+.queue-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--text-dim);
+}
+.queue-text {
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.queue-text.held {
+  text-decoration: line-through;
+}
+.queue-actions {
+  display: flex;
+  gap: 6px;
+}
+.queue-actions button {
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  cursor: pointer;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+.queue-actions button:hover {
+  border-color: var(--text-dim);
+}
+.queue-actions button.danger {
+  color: #f85149;
+}
+.queue-edit {
+  display: flex;
+  gap: 6px;
+}
+.queue-edit-input {
+  flex: 1;
+  background: #0d1117;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 12px;
+}

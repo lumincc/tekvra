@@ -21,11 +21,13 @@ export class StatusBar {
   private readonly workspace: HTMLElement;
   private readonly usage: HTMLElement;
   private readonly gear: HTMLButtonElement;
+  private readonly queueButton: HTMLButtonElement;
   private state: ConnectionEvent["state"] = "connecting";
   private modelProvider = "";
   private modelOverride: string | null = null;
   private onWorkspaceClick: () => void = () => undefined;
   private onSettingsClick: () => void = () => undefined;
+  private onQueueClick: () => void = () => undefined;
 
   constructor(root: HTMLElement, rpc: RpcClient) {
     this.connText = el("span", { class: "conn-text" }, "connecting");
@@ -56,7 +58,24 @@ export class StatusBar {
       "aria-label": "Settings",
       onclick: () => this.onSettingsClick(),
     }, "⚙") as HTMLButtonElement;
-    root.replaceChildren(this.conn, this.workspace, this.model, this.mode, this.usage, this.gear);
+    this.queueButton = el("button", {
+      class: "queue-button",
+      type: "button",
+      title: "Queued prompts (sent while a turn runs)",
+      "aria-label": "Queue",
+      onclick: () => this.onQueueClick(),
+    }, "queue 0") as HTMLButtonElement;
+    root.replaceChildren(this.conn, this.workspace, this.model, this.mode, this.usage, this.queueButton, this.gear);
+  }
+
+  /** Reflects the live queue size from `turn/queue/updated` snapshots. */
+  setQueueCount(count: number): void {
+    this.queueButton.textContent = `queue ${count}`;
+  }
+
+  /** Registers the handler that opens the queue panel (set by main once built). */
+  setQueueClickHandler(handler: () => void): void {
+    this.onQueueClick = handler;
   }
 
   /** The composer may send only while a backend is connected. */

@@ -39,6 +39,10 @@ struct ReplayState {
     thread_json: Mutex<Value>,
     /// `desktop.recent_workspaces` persisted through `config/value/write` (task 6.2).
     recent_workspaces: Mutex<Vec<String>>,
+    /// Mid-turn submissions waiting for the next turn boundary (task 6.4).
+    queue: Mutex<Vec<Value>>,
+    queue_counter: AtomicU64,
+    pending_counter: AtomicU64,
 }
 
 fn main() {
@@ -64,6 +68,9 @@ fn main() {
         turn_counter: AtomicU64::new(0),
         thread_json: Mutex::new(thread_json(0, REPLAY_CWD)),
         recent_workspaces: Mutex::new(Vec::new()),
+        queue: Mutex::new(Vec::new()),
+        queue_counter: AtomicU64::new(0),
+        pending_counter: AtomicU64::new(0),
     });
 
     let stdin = std::io::stdin();
@@ -156,6 +163,8 @@ fn handle_request(state: &Arc<ReplayState>, method: String, id: Value, params: O
             state.interrupt.store(true, Ordering::SeqCst);
             Ok(json!({}))
         }
+        "turn/queue/list" => Ok(json!({ "data": state.queue.lock().unwrap().clone() })),
+        "turn/queue/edit" => turn_queue_edit(state, &params),
         "thread/approvalPolicy/set" => Ok(json!({
             "approvalPolicy": params
                 .get("approvalPolicy")
@@ -335,8 +344,30 @@ fn turn_start(state: &Arc<ReplayState>, params: &Value) -> Result<Value, (i64, S
         .unwrap_or_default()
         .to_owned();
 
+    let turn_stub = json!({
+        "id": format!(
+            "turn_pending_{}",
+            state.pending_counter.fetch_add(1, Ordering::SeqCst) + 1
+        ),
+        "items": [],
+        "status": "queued",
+        "error": null,
+    });
     if state.turn_running.swap(true, Ordering::SeqCst) {
-        return Err((-32602, "a turn is already running".to_owned()));
+        // Mid-turn submission: the prompt queues for the next turn boundary (task 6.4).
+        let n = state.queue_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let entry =
+            json!({ "id": format!("q_{n}"), "text": user_text, "mode": "build", "held": false });
+        let items = {
+            let mut q = state.queue.lock().unwrap();
+            q.push(entry);
+            q.clone()
+        };
+        send(
+            &state.out,
+            json!({ "jsonrpc": "2.0", "method": "turn/queue/updated", "params": { "threadId": THREAD_ID, "items": items, "change": "changed" } }),
+        );
+        return Ok(json!({ "turn": turn_stub }));
     }
     state.interrupt.store(false, Ordering::SeqCst);
     let turn_no = state.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
@@ -360,6 +391,7 @@ fn turn_start(state: &Arc<ReplayState>, params: &Value) -> Result<Value, (i64, S
     std::thread::spawn(move || {
         run_turn(&st, &turn_id_clone, turn_no, &user_text_clone);
         st.turn_running.store(false, Ordering::SeqCst);
+        drain_queue(&st);
     });
 
     Ok(json!({ "turn": turn_stub }))
@@ -686,6 +718,141 @@ fn usage_breakdown(n: u64) -> Value {
         "outputTokens": output, "reasoningOutputTokens": reasoning,
         "totalTokens": input + cached + output + reasoning,
     })
+}
+
+/// Runs the first non-held queued prompt as the next turn, repeating until the queue
+/// holds only held prompts or empties (task 6.4). Runs on the turn thread.
+fn drain_queue(state: &Arc<ReplayState>) {
+    loop {
+        let next = {
+            let mut q = state.queue.lock().unwrap();
+            let idx = q.iter().position(|p| !p["held"].as_bool().unwrap_or(false));
+            idx.map(|i| q.remove(i))
+        };
+        let Some(entry) = next else {
+            return;
+        };
+        let text = entry["text"].as_str().unwrap_or_default().to_owned();
+        queue_updated(state, "changed", &json!({ "sent": { "text": text } }));
+        state.turn_running.store(true, Ordering::SeqCst);
+        state.interrupt.store(false, Ordering::SeqCst);
+        let turn_no = state.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        run_turn(state, &format!("turn_replay_{turn_no}"), turn_no, &text);
+        state.turn_running.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Publishes a `turn/queue/updated` snapshot with the given change marker.
+fn queue_updated(state: &Arc<ReplayState>, change: &str, extra: &Value) {
+    let items = state.queue.lock().unwrap().clone();
+    let mut params = json!({ "threadId": THREAD_ID, "items": items, "change": change });
+    if extra != &json!("changed") {
+        params["change"] = extra.clone();
+    }
+    send(
+        &state.out,
+        json!({ "jsonrpc": "2.0", "method": "turn/queue/updated", "params": params }),
+    );
+}
+
+fn queue_index(queue: &[Value], id: Option<&str>) -> Result<usize, (i64, String)> {
+    let id = id.ok_or_else(|| (-32602, "Invalid params: missing `edit.id`".to_owned()))?;
+    queue
+        .iter()
+        .position(|p| p["id"].as_str() == Some(id))
+        .ok_or_else(|| (-32602, format!("unknown queued prompt `{id}`")))
+}
+
+/// `turn/queue/edit`: one queue mutation per call; an unknown id is `-32602` and leaves
+/// the queue unchanged.
+fn turn_queue_edit(state: &Arc<ReplayState>, params: &Value) -> Result<Value, (i64, String)> {
+    let edit = params
+        .get("edit")
+        .cloned()
+        .ok_or_else(|| (-32602, "Invalid params: missing `edit`".to_owned()))?;
+    let action = edit
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| (-32602, "Invalid params: missing `edit.action`".to_owned()))?
+        .to_owned();
+    let id = edit.get("id").and_then(Value::as_str).map(str::to_owned);
+
+    let mut start_now: Option<String> = None;
+    let mut change_marker = "changed";
+    {
+        let mut q = state.queue.lock().unwrap();
+        match action.as_str() {
+            "edit" => {
+                let idx = queue_index(&q, id.as_deref())?;
+                let text = edit
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| (-32602, "Invalid params: missing `edit.text`".to_owned()))?;
+                q[idx]["text"] = json!(text);
+            }
+            "move" => {
+                let idx = queue_index(&q, id.as_deref())?;
+                let pos = edit
+                    .get("position")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| (-32602, "Invalid params: missing `edit.position`".to_owned()))?
+                    as usize;
+                let item = q.remove(idx);
+                let pos = pos.min(q.len());
+                q.insert(pos, item);
+            }
+            "remove" => {
+                let idx = queue_index(&q, id.as_deref())?;
+                q.remove(idx);
+            }
+            "set_held" => {
+                let idx = queue_index(&q, id.as_deref())?;
+                let held = edit
+                    .get("held")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| (-32602, "Invalid params: missing `edit.held`".to_owned()))?;
+                q[idx]["held"] = json!(held);
+                if held {
+                    change_marker = "held";
+                }
+            }
+            "release_held" => {
+                for prompt in q.iter_mut() {
+                    prompt["held"] = json!(false);
+                }
+            }
+            "send_now" => {
+                let idx = queue_index(&q, id.as_deref())?;
+                let item = q.remove(idx);
+                let text = item["text"].as_str().unwrap_or_default().to_owned();
+                if state.turn_running.load(Ordering::SeqCst) {
+                    // Still running: the prompt becomes the next to drain.
+                    q.insert(0, json!({ "id": item["id"], "text": text, "mode": item["mode"], "held": false }));
+                } else {
+                    start_now = Some(text);
+                }
+            }
+            other => {
+                return Err((-32602, format!("unknown queue action `{other}`")));
+            }
+        }
+    }
+    if let Some(text) = start_now {
+        queue_updated(state, change_marker, &json!({ "sent": { "text": text } }));
+        state.turn_running.store(true, Ordering::SeqCst);
+        state.interrupt.store(false, Ordering::SeqCst);
+        let turn_no = state.turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let st = Arc::clone(state);
+        let turn_id = format!("turn_replay_{turn_no}");
+        std::thread::spawn(move || {
+            run_turn(&st, &turn_id, turn_no, &text);
+            st.turn_running.store(false, Ordering::SeqCst);
+            drain_queue(&st);
+        });
+        return Ok(json!({}));
+    }
+    queue_updated(state, change_marker, &json!("changed"));
+    Ok(json!({}))
 }
 
 fn thread_json(now: i64, cwd: &str) -> Value {

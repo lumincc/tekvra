@@ -7,6 +7,7 @@
 import { Composer } from "./composer";
 import { Dialogs } from "./dialogs";
 import { el } from "./dom";
+import { QueuePanel } from "./queue";
 import { RpcClient } from "./rpc";
 import { Settings } from "./settings";
 import { Sidebar } from "./sidebar";
@@ -149,6 +150,10 @@ const workspace = new Workspace(
   },
   clientOverlay,
 );
+// Queue panel (task 6.4): live over turn/queue/*; the status bar mirrors the count.
+const queuePanel = new QueuePanel({ rpc, onError: showError }, clientOverlay);
+status.setQueueClickHandler(() => queuePanel.open());
+
 // Settings (design D5): every field writes through the protocol; per-thread overrides
 // go straight to the composer (`turn/start { model }`) and the loaded thread.
 const settings = new Settings(
@@ -229,6 +234,10 @@ rpc.addListener((msg: InboundMsg) => {
   }
   if (msg.method === "turn/completed") {
     composer.setRunning(false);
+  }
+  if (msg.method === "turn/queue/updated") {
+    const params = (msg.params ?? {}) as { items?: unknown[] };
+    status.setQueueCount(params.items?.length ?? 0);
   }
 });
 

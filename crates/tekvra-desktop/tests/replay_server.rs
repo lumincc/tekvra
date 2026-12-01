@@ -259,3 +259,124 @@ fn domain_method_before_initialize_fails() {
     let last = frame.last().unwrap();
     assert_eq!(last["error"]["code"], -32600);
 }
+
+/// Task 6.4: a mid-turn submission queues (turn/queue/updated), an unknown prompt id is
+/// `-32602` with the queue unchanged, and a held prompt never drains at the boundary.
+#[test]
+fn mid_turn_submission_queues_and_unknown_edit_is_refused() {
+    let mut client = TestClient::spawn(&[]);
+    client.handshake();
+    client.request("thread/start", json!({ "sandbox": "danger-full-access" }));
+    client.wait_notification("thread/started");
+
+    // Turn 1 starts and suspends at its command-approval gate (unanswered).
+    client.request(
+        "turn/start",
+        json!({ "threadId": "thr_replay", "input": [{ "type": "text", "text": "first" }] }),
+    );
+    let gate_frames = client.wait_until(
+        &is_server_request("item/commandExecution/requestApproval"),
+        TURN_TIMEOUT,
+    );
+    let command_gate_id = gate_frames.last().unwrap()["id"].clone();
+
+    // A mid-turn submission queues instead of running.
+    client.request(
+        "turn/start",
+        json!({ "threadId": "thr_replay", "input": [{ "type": "text", "text": "second" }] }),
+    );
+    let updated = client.wait_until(&is_notification("turn/queue/updated"), TURN_TIMEOUT);
+    let last = updated.last().unwrap();
+    assert_eq!(last["params"]["items"][0]["text"], "second");
+    assert_eq!(last["params"]["items"][0]["held"], false);
+
+    // An unknown prompt id is -32602 and leaves the queue unchanged.
+    let edit_id = client.request(
+        "turn/queue/edit",
+        json!({ "edit": { "action": "remove", "id": "q_999" } }),
+    );
+    let err = client.wait_until(
+        &|f: &Value| f.get("id").and_then(Value::as_u64) == Some(edit_id),
+        TURN_TIMEOUT,
+    );
+    let last = err.last().unwrap();
+    assert_eq!(last["error"]["code"], -32602, "{last}");
+    assert!(
+        last["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("unknown queued prompt")),
+        "{last}"
+    );
+    let list_id = client.request("turn/queue/list", json!({}));
+    let listed = client.wait_until(
+        &|f: &Value| f.get("id").and_then(Value::as_u64) == Some(list_id),
+        TURN_TIMEOUT,
+    );
+    let last = listed.last().unwrap();
+    assert_eq!(
+        last["result"]["data"][0]["id"], "q_1",
+        "queue unchanged: {last}"
+    );
+    assert_eq!(last["result"]["data"].as_array().map(Vec::len), Some(1));
+
+    // Hold the queued prompt, then finish turn 1: the held prompt never drains.
+    client.request(
+        "turn/queue/edit",
+        json!({ "edit": { "action": "set_held", "id": "q_1", "held": true } }),
+    );
+    client.wait_until(
+        &|f: &Value| {
+            is_notification("turn/queue/updated")(f) && f["params"]["items"][0]["held"] == true
+        },
+        TURN_TIMEOUT,
+    );
+    client.respond(&command_gate_id, json!({ "decision": "accept" }));
+    let frames = client.wait_until(
+        &is_server_request("item/fileChange/requestApproval"),
+        TURN_TIMEOUT,
+    );
+    let req_id = frames.last().unwrap()["id"].clone();
+    client.respond(&req_id, json!({ "decision": "accept" }));
+    let frames = client.wait_until(
+        &is_server_request("item/tool/requestUserInput"),
+        TURN_TIMEOUT,
+    );
+    let params = frames.last().unwrap()["params"].clone();
+    let q1 = params["questions"][0]["id"].as_str().unwrap().to_owned();
+    let req_id = frames.last().unwrap()["id"].clone();
+    client.respond(&req_id, json!({ "answers": { q1: { "answers": [] } } }));
+
+    client.wait_until(
+        &|f: &Value| {
+            f.get("method").and_then(Value::as_str) == Some("turn/completed")
+                && f["params"]["turn"]["status"] == "completed"
+        },
+        TURN_TIMEOUT,
+    );
+    // Grace period past the drain boundary: a wrongly-drained turn would emit its
+    // own turn/completed within this window.
+    std::thread::sleep(Duration::from_millis(300));
+    let all_frames = client.frames();
+    let completed_turns: Vec<&Value> = all_frames
+        .iter()
+        .filter(|f| {
+            f.get("method").and_then(Value::as_str) == Some("turn/completed")
+                && f["params"]["turn"]["status"] == "completed"
+        })
+        .collect();
+    assert_eq!(
+        completed_turns.len(),
+        1,
+        "the held prompt never drains: {completed_turns:?}"
+    );
+    let queue_snapshots: Vec<&Value> = all_frames
+        .iter()
+        .filter(|f| is_notification("turn/queue/updated")(f))
+        .collect();
+    let last_snapshot = queue_snapshots.last().unwrap();
+    assert_eq!(
+        last_snapshot["params"]["items"][0]["id"], "q_1",
+        "held prompt stays"
+    );
+    assert_eq!(last_snapshot["params"]["items"][0]["held"], true);
+}
