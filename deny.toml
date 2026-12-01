@@ -23,6 +23,21 @@ allow = [
   "Python-2.0.1",
   "BlueOak-1.0.0",
 ]
+# MPL-2.0 is permitted only for these unmodified crates, all reached through the desktop
+# crate's Tauri stack. cssparser, cssparser-macros, selectors, and dtoa-short exist solely
+# as build-time tooling (tauri-build / tauri-codegen / tauri-macros -> tauri-utils
+# `html-manipulation`) and are never linked; option-ext is linked as a dependency of
+# dirs-sys. cargo-deny evaluates the whole lockfile and cannot express "not linked", so
+# scripts/ci_check_mpl_runtime.py enforces that only option-ext reaches a runtime graph.
+# NOTICE.md lists each component and its source. Versions are pinned exactly: a bump must
+# re-run the policy check on purpose.
+exceptions = [
+  { name = "cssparser", version = "=0.38.0", allow = ["MPL-2.0"] },
+  { name = "cssparser-macros", version = "=0.7.1", allow = ["MPL-2.0"] },
+  { name = "selectors", version = "=0.41.0", allow = ["MPL-2.0"] },
+  { name = "dtoa-short", version = "=0.3.5", allow = ["MPL-2.0"] },
+  { name = "option-ext", version = "=0.2.0", allow = ["MPL-2.0"] },
+]
 
 [bans]
 multiple-versions = "allow"

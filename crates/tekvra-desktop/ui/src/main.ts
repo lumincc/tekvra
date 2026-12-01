@@ -1,0 +1,203 @@
+// Bootstrap and wiring: layout, the inbound-frame fan-out, thread lifecycle
+// (thread/start on first message, turn/start per message), and startup-error display.
+// Connection state is host-owned (design D4): the boot query seeds it and every
+// later `connection` frame updates the indicator, the composer gate, and the
+// transcript's disconnected marker.
+
+import { Composer } from "./composer";
+import { Dialogs } from "./dialogs";
+import { el } from "./dom";
+import { RpcClient } from "./rpc";
+import { Sidebar } from "./sidebar";
+import { StatusBar } from "./statusbar";
+import { Transcript } from "./transcript";
+import { Workspace } from "./workspace";
+import type { ConnectionEvent, InboundMsg, ThreadStartResult } from "./types";
+
+const app = document.querySelector<HTMLDivElement>("#app");
+if (!app) throw new Error("#app missing");
+
+// Layout: sidebar | (transcript, status bar, composer) + dialog overlay.
+const sidebarEl = el("aside", { class: "sidebar", id: "sidebar" });
+const transcriptEl = el("div", { class: "transcript", id: "transcript" });
+const statusEl = el("footer", { class: "statusbar", id: "statusbar" });
+const composerEl = el("footer", { class: "composer", id: "composer" });
+const overlay = el("div", { class: "dialog-overlay hidden", id: "dialog-overlay" });
+const main = el("main", { class: "main" }, transcriptEl, statusEl, composerEl);
+app.replaceChildren(sidebarEl, main, overlay);
+
+const rpc = new RpcClient();
+const transcript = new Transcript(transcriptEl);
+const status = new StatusBar(statusEl, rpc);
+const dialogs = new Dialogs(overlay, rpc);
+
+let activeThreadId: string | null = null;
+let workspaceCwd: string | null = null;
+
+/** Resolved by `applyConnection`; `waitConnected` awaits the next outcome. */
+let connectedWaiters: Array<(ok: boolean) => void> = [];
+
+/** One place applies a connection event so the boot query and frames stay consistent. */
+function applyConnection(event: ConnectionEvent): void {
+  status.setConnection(event);
+  composer.setEnabled(event.state === "connected", event.cause);
+  if (event.state === "connected") {
+    for (const waiter of connectedWaiters.splice(0)) waiter(true);
+  } else if (event.state === "disconnected") {
+    for (const waiter of connectedWaiters.splice(0)) waiter(false);
+    composer.setRunning(false);
+    transcript.markDisconnected();
+    dialogs.closeAll();
+  }
+}
+
+/**
+ * Resolves with the NEXT connection outcome (`false` on disconnect or timeout).
+ * It never trusts the current state: a restart from a connected backend must wait
+ * for the fresh `connected` frame, or follow-up requests race the respawn.
+ */
+function waitConnected(timeoutMs = 30000): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const waiter = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => waiter(false), timeoutMs);
+    connectedWaiters.push(waiter);
+  });
+}
+
+/** The active workspace shows in the status bar and both window titles (design D5). */
+function showWorkspace(cwd: string): void {
+  workspaceCwd = cwd;
+  status.setWorkspace(cwd);
+  const title = `Tekvra — ${cwd}`;
+  document.title = title;
+  void rpc.setTitle(title);
+}
+
+function showError(message: string): void {
+  transcript.handle({
+    kind: "notification",
+    method: "turn/refused",
+    params: { reason: message },
+  });
+}
+
+const sidebar = new Sidebar(sidebarEl, rpc, {
+  onThreadResumed: (thread, result) => {
+    activeThreadId = thread.id;
+    transcript.restoreThread(thread);
+    showWorkspace(result.cwd);
+    status.setModel(result.model, result.modelProvider);
+    status.setMode(result.approvalPolicy);
+    composer.focus();
+  },
+  onNewThreadSelected: () => {
+    activeThreadId = null;
+    status.setModel("—", "—");
+    status.setMode("—");
+    composer.focus();
+  },
+  onError: showError,
+});
+
+const composer = new Composer(composerEl, rpc, {
+  activeThreadId: () => activeThreadId,
+  onSend: (text) => void send(text),
+  onError: showError,
+});
+
+// Workspace picking restarts the backend in the chosen folder (design D5); new threads
+// then run there and stored threads resume in their stored workspace.
+const workspace = new Workspace(
+  {
+    rpc,
+    onRestartStarted: () => {
+      activeThreadId = null;
+      transcript.reset();
+    },
+    onWorkspaceActive: (cwd) => {
+      activeThreadId = null;
+      showWorkspace(cwd);
+      status.setModel("—", "—");
+      status.setMode("—");
+      void sidebar.refresh();
+      composer.focus();
+    },
+    waitConnected,
+    onError: showError,
+  },
+  overlay,
+);
+status.setWorkspaceClickHandler(() => workspace.open(workspaceCwd));
+
+async function send(text: string): Promise<void> {
+  if (!status.canSend()) {
+    showError("backend is not connected; reconnect to send");
+    return;
+  }
+  transcript.addUserMessage(text);
+  try {
+    if (!activeThreadId) {
+      const params: Record<string, unknown> = { sandbox: "workspace-write" };
+      if (workspaceCwd) params.cwd = workspaceCwd;
+      const start = (await rpc.request("thread/start", params)) as ThreadStartResult;
+      activeThreadId = start.thread.id;
+      sidebar.setActiveThread(start.thread);
+      showWorkspace(start.cwd);
+      status.setModel(start.model, start.modelProvider);
+      status.setMode(start.approvalPolicy);
+    }
+    const params: Record<string, unknown> = {
+      threadId: activeThreadId,
+      input: [{ type: "text", text }],
+    };
+    const override = composer.nextModelOverride();
+    if (override) params.model = override;
+    await rpc.request("turn/start", params);
+  } catch (err) {
+    showError(String(err));
+  }
+}
+
+rpc.addListener((msg: InboundMsg) => {
+  if (msg.kind === "serverRequest") {
+    dialogs.handleServerRequest(msg);
+    return;
+  }
+  if (msg.kind === "connection") {
+    applyConnection({
+      kind: "connection",
+      state: msg.state ?? "disconnected",
+      cause: msg.cause,
+    });
+    return;
+  }
+
+  // Notification frame: the transcript renders protocol order; the status bar
+  // consumes usage separately.
+  transcript.handle(msg);
+  if (msg.method === "thread/tokenUsage/updated") {
+    const params = (msg.params ?? {}) as { tokenUsage?: Parameters<StatusBar["setUsage"]>[0] };
+    if (params.tokenUsage) status.setUsage(params.tokenUsage);
+  }
+  if (msg.method === "turn/started") {
+    composer.setRunning(true);
+  }
+  if (msg.method === "turn/completed") {
+    composer.setRunning(false);
+  }
+});
+
+void (async () => {
+  await rpc.initialized();
+  applyConnection(await rpc.connection());
+  await sidebar.refresh();
+  await workspace.refresh();
+  composer.focus();
+  (window as unknown as Record<string, unknown>).__booted = true;
+})();

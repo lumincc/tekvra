@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "PoC capability scope: Tauri core defaults only; the three app-server commands are registered by the Rust host.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

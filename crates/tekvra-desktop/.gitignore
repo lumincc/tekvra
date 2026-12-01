@@ -1,0 +1,7 @@
+/target
+/gen
+/ui/node_modules
+/ui/dist
+Cargo.lock.bak
+# Sidecar staged before `tauri build` (binaries/tekvra-<target-triple>[.exe]).
+/binaries

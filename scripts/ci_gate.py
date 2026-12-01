@@ -49,6 +49,8 @@ LOCAL_GATES: list[tuple[str, list[str]]] = [
     ("clippy", ["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"]),
     ("test", ["cargo", "test", "--locked", "--workspace", "--no-fail-fast"]),
     ("deny", ["cargo", "deny", "--offline", "--locked", "check", "licenses", "bans", "sources"]),
+    # deny.toml admits named MPL-2.0 crates; the runtime graph may carry only option-ext.
+    ("mpl-runtime", [sys.executable, os.path.join(ROOT, "scripts", "ci_check_mpl_runtime.py")]),
 ]
 
 

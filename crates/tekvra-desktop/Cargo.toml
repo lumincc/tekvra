@@ -1,0 +1,41 @@
+[package]
+name = "tekvra-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Tekvra desktop client: a native webview shell that drives the agent through app-server"
+# Two binaries share the package; the Tauri shell is the default for `cargo run`.
+default-run = "tekvra-desktop"
+
+[lints]
+workspace = true
+
+# No webview runtime by default: the root fmt/clippy/test/deny gates stay headless on every
+# machine and runner. The `shell` feature compiles the Tauri window and is enabled by the
+# desktop build workflow (`cargo tauri build -- --features shell`) and by
+# `cargo run --features shell` for local development.
+[features]
+default = []
+# `shell` compiles the Tauri window. The replay binary and the host protocol layer build
+# without it, so headless tests run on machines without WebKitGTK (design P-D8).
+shell = ["dep:tauri", "dep:tauri-build", "dep:rfd"]
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", optional = true , features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2.13.0", optional = true , features = [] }
+tungstenite = "0.30.0"
+# Native folder picker behind the `pick_folder` command (the bridge path takes a typed
+# path). `gtk3` shares the gtk-sys 0.19 that tauri 2.13 links; the default `xdg-portal`
+# feature would add the portal stack instead.
+rfd = { version = "0.18", optional = true, default-features = false, features = ["gtk3", "common-controls-v6"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,0 +1,100 @@
+// Status bar: connection state (from host events, design D4), workspace, model, approval
+// policy, and token usage. The reconnect action is the host's in-place restart.
+
+import { el } from "./dom";
+import type { RpcClient } from "./rpc";
+import type { ConnectionEvent, TokenUsage, UsageRead } from "./types";
+
+export type UsageLike = TokenUsage | UsageRead["usage"];
+
+/** A policy string, or a compact label for the granular object form. */
+export function policyLabel(policy: string | Record<string, unknown>): string {
+  return typeof policy === "string" ? policy : "granular";
+}
+
+export class StatusBar {
+  private readonly conn: HTMLElement;
+  private readonly connText: HTMLElement;
+  private readonly reconnect: HTMLButtonElement;
+  private readonly model: HTMLElement;
+  private readonly mode: HTMLElement;
+  private readonly workspace: HTMLElement;
+  private readonly usage: HTMLElement;
+  private state: ConnectionEvent["state"] = "connecting";
+  private onWorkspaceClick: () => void = () => undefined;
+
+  constructor(root: HTMLElement, rpc: RpcClient) {
+    this.connText = el("span", { class: "conn-text" }, "connecting");
+    this.reconnect = el("button", {
+      class: "reconnect hidden",
+      type: "button",
+      title: "Respawn the backend in place",
+      onclick: () => void rpc.restart().catch(() => undefined),
+    }, "Reconnect") as HTMLButtonElement;
+    this.conn = el("span", { class: "status-cell conn connecting" }, this.connText, this.reconnect);
+    this.model = el("span", { class: "status-cell model", title: "active model (settings: gear)" }, "model —");
+    this.mode = el("span", { class: "status-cell", title: "approval policy of the active thread" }, "mode —");
+    this.workspace = el("span", {
+      class: "status-cell workspace clickable",
+      role: "button",
+      tabindex: "0",
+      title: "backend working directory (click to choose)",
+      onclick: () => this.onWorkspaceClick(),
+      onkeydown: (event) => {
+        if ((event as KeyboardEvent).key === "Enter") this.onWorkspaceClick();
+      },
+    }, "workspace —");
+    this.usage = el("span", { class: "status-cell usage" }, "usage —");
+    root.replaceChildren(this.conn, this.workspace, this.model, this.mode, this.usage);
+  }
+
+  /** The composer may send only while a backend is connected. */
+  canSend(): boolean {
+    return this.state === "connected";
+  }
+
+  /** Registers the handler that opens the workspace dialog (set by main once built). */
+  setWorkspaceClickHandler(handler: () => void): void {
+    this.onWorkspaceClick = handler;
+  }
+
+  isDisconnected(): boolean {
+    return this.state === "disconnected";
+  }
+
+  setConnection(event: ConnectionEvent): void {
+    this.state = event.state;
+    this.connText.textContent = event.state;
+    this.conn.className = `status-cell conn ${event.state}`;
+    this.conn.title = event.cause ?? "";
+    if (event.state === "disconnected" && event.cause) {
+      this.connText.textContent = `disconnected: ${event.cause}`;
+    }
+    this.reconnect.classList.toggle("hidden", event.state !== "disconnected");
+  }
+
+  setModel(model: string, provider: string): void {
+    this.model.textContent = `${provider}/${model}`;
+  }
+
+  setMode(policy: string | Record<string, unknown>): void {
+    this.mode.textContent = `mode ${policyLabel(policy)}`;
+  }
+
+  setWorkspace(path: string | null): void {
+    this.workspace.textContent = path ? `workspace ${path}` : "workspace —";
+    this.workspace.title = path ?? "backend working directory";
+  }
+
+  setUsage(usage: UsageLike): void {
+    const total = "total" in usage ? usage.total : usage;
+    const budget = "remainingBudget" in usage && usage.remainingBudget
+      ? ` · budget $${usage.remainingBudget.remainingUsd.toFixed(2)}`
+      : "costUsd" in usage
+        ? ` · $${usage.costUsd.toFixed(4)}`
+        : "";
+    this.usage.textContent =
+      `tok ${total.totalTokens} (in ${total.inputTokens}, cached ${total.cachedInputTokens}, ` +
+      `out ${total.outputTokens}, reasoning ${total.reasoningOutputTokens})${budget}`;
+  }
+}

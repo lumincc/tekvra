@@ -1,0 +1,138 @@
+# Desktop client build: crates/tekvra-desktop (the Tauri shell) on the six release targets.
+# Every installer ships the backend built from this commit as a sidecar (`cargo build
+# --profile release-lto --bin tekvra` from the root workspace, staged as
+# binaries/tekvra-<target> for `bundle.externalBin`; design D3), and every target runs the
+# installed-app smoke: silent install, launch with no TEKVRA_BIN, assert the window, the
+# webview processes, and the headless sidecar child within the launch window (task 4.2).
+# release.yml runs the same steps for tagged releases.
+name: desktop
+
+on:
+  push:
+    branches:
+      - main
+      - "ci/probe/**"
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  build:
+    name: Desktop (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    fail-fast: false
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            platform: linux
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            platform: linux
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            platform: windows
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+            platform: windows
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+            platform: macos
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            platform: macos
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.99.0"
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: desktop-${{ matrix.target }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/tekvra-desktop/ui/package-lock.json
+
+      # WebKitGTK build dependencies for the shell, plus Xvfb/xwininfo for the smoke.
+      - name: Install Linux webview build and smoke dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
+            xvfb x11-utils
+
+      # The sidecar is the real backend from this commit with the release pipeline's profile.
+      - name: Build the backend sidecar (root workspace, release-lto)
+        run: cargo build --locked --profile release-lto --bin tekvra --target "${{ matrix.target }}"
+
+      # `bundle.externalBin` expects `binaries/tekvra-<target-triple>[.exe]` before any
+      # `--features shell` build; tauri-build refuses to run without it.
+      - name: Stage the sidecar
+        run: scripts/desktop_stage_sidecar.sh "${{ matrix.target }}"
+
+      # The headless suite (replay backend, host layer) plus the shell-feature checks
+      # (the window's explicit theme).
+      - name: Tests with the shell feature
+        run: cargo test --locked -p tekvra-desktop --features shell
+
+      - name: Install tauri-cli
+        run: cargo install tauri-cli --version 2.13.0 --locked
+
+      - name: Install frontend dependencies
+        working-directory: crates/tekvra-desktop/ui
+        run: npm ci
+
+      # `beforeBuildCommand` (`npm run build`, cwd ui/) runs inside this step.
+      - name: Build installers
+        working-directory: crates/tekvra-desktop
+        run: cargo tauri build --ci --target "${{ matrix.target }}" -- --features shell --locked
+
+      - name: Smoke (Linux: install the deb, launch under Xvfb)
+        if: matrix.platform == 'linux'
+        run: |
+          xvfb-run -a -s "-screen 0 1280x800x24" scripts/desktop_smoke_unix.sh linux \
+            "crates/tekvra-desktop/target/${{ matrix.target }}/release/bundle/deb" "Tekvra Desktop"
+
+      - name: Smoke (macOS: launch the installed .app)
+        if: matrix.platform == 'macos'
+        run: |
+          scripts/desktop_smoke_unix.sh macos \
+            "crates/tekvra-desktop/target/${{ matrix.target }}/release/bundle/macos" "Tekvra Desktop"
+
+      - name: Smoke (Windows: silent NSIS install, launch the installed app)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          scripts/desktop_smoke_windows.ps1 -BundleDir "crates/tekvra-desktop/target/${{ matrix.target }}/release/bundle/nsis"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: tekvra-desktop-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            crates/tekvra-desktop/target/${{ matrix.target }}/release/bundle/deb/*
+            crates/tekvra-desktop/target/${{ matrix.target }}/release/bundle/macos/*.dmg
+            crates/tekvra-desktop/target/${{ matrix.target }}/release/bundle/nsis/*
+            crates/tekvra-desktop/target/${{ matrix.target }}/release/bundle/msi/*

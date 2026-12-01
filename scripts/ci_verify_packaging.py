@@ -100,7 +100,7 @@ def verify_workspace_and_attribution(root: Path) -> str:
     return version
 
 
-WORKFLOW_FILES = ("ci.yml", "release.yml", "flake-watch.yml")
+WORKFLOW_FILES = ("ci.yml", "release.yml", "desktop.yml", "flake-watch.yml")
 PINNED_USE = re.compile(r"^\s*(?:-\s+)?uses:\s*(?P<ref>\S+)(?:\s+#\s*(?P<tag>\S+))?\s*$")
 COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
 ONE_LINE_MAPPING = re.compile(r"^\s*(?:-\s+)?[\w.-]+:\s+[\w.-]+:\s")

@@ -1,0 +1,122 @@
+[
+  {
+    "item": "boot: sidebar lists the replay thread",
+    "ok": true,
+    "detail": "Scripted replay thread"
+  },
+  {
+    "item": "boot: status bar connected",
+    "ok": true,
+    "detail": "connected"
+  },
+  {
+    "item": "send: user bubble appears",
+    "ok": true,
+    "detail": "hello pass1"
+  },
+  {
+    "item": "send: config warning card",
+    "ok": true,
+    "detail": "Tekvra enforces Bash AST decomposition and tool consent rather than an OS kernel process sandbox."
+  },
+  {
+    "item": "approval: command dialog appears",
+    "ok": true,
+    "detail": "Command approval"
+  },
+  {
+    "item": "approval: dialog carries command and reason",
+    "ok": true,
+    "detail": "subjectecho replay-commandcwd/tmp/tekvra-replay-cwdreasonTool `shell` requires a"
+  },
+  {
+    "item": "approval: output deltas streamed",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "item": "approval: command card completed",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "item": "file change: approval dialog appears",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "item": "file change: diff card renders additions",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "item": "file change: completed item carries path",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "item": "user input: dialog appears",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "item": "user input: answer card echoes answers",
+    "ok": true,
+    "detail": "Replay answers: q1=vanilla; q2="
+  },
+  {
+    "item": "send: status shows model",
+    "ok": true,
+    "detail": "replay/tekvra-sim"
+  },
+  {
+    "item": "elicitation: mcp progress note renders",
+    "ok": true,
+    "detail": "mcp replay-mcp/long_job: 1/2 indexing"
+  },
+  {
+    "item": "elicitation: dialog appears",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "item": "elicitation: answered card renders",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "item": "status: usage shown",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "item": "turn: completion chip",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "item": "interrupt: turn marked interrupted",
+    "ok": true,
+    "detail": ""
+  },
+  {
+    "item": "decline: command card declined",
+    "ok": true,
+    "detail": "has-declined"
+  },
+  {
+    "item": "decline: no turn diff rendered",
+    "ok": true,
+    "detail": "diff cards: 1"
+  },
+  {
+    "item": "decline: exactly one output stream (accepted turn only)",
+    "ok": true,
+    "detail": "outputs: 1"
+  },
+  {
+    "item": "sidebar: resumed thread restores history",
+    "ok": true,
+    "detail": ""
+  }
+]

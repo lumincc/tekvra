@@ -13,6 +13,7 @@ members = [
   "crates/tekvra-acp",
   "crates/tekvra-cli",
   "crates/tekvra-eval",
+  "crates/tekvra-desktop",
 ]
 exclude = [".tmp"]
 
