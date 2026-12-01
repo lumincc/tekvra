@@ -628,7 +628,8 @@ button {
 }
 
 /* Queue panel (task 6.4). */
-.queue-button {
+.queue-button,
+.inspect-button {
   background: transparent;
   border: none;
   color: var(--text-dim);
@@ -637,7 +638,8 @@ button {
   font-size: 11px;
   padding: 2px 6px;
 }
-.queue-button:hover {
+.queue-button:hover,
+.inspect-button:hover {
   color: var(--text);
 }
 .queue-list {
@@ -702,4 +704,100 @@ button {
   padding: 6px 8px;
   font: inherit;
   font-size: 12px;
+}
+
+/* Inspectors (task 6.5) */
+.inspector-dialog {
+  width: min(640px, 92vw);
+}
+.inspector-tabs {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.inspector-tab {
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text-dim);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  padding: 3px 10px;
+}
+.inspector-tab.active {
+  color: var(--text);
+  border-color: var(--accent);
+}
+.inspector-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.inspector-row {
+  display: flex;
+  gap: 10px;
+  font-size: 13px;
+}
+.inspector-row .row-label {
+  color: var(--text-dim);
+  flex: 0 0 150px;
+}
+.inspector-row .row-value {
+  word-break: break-all;
+}
+.inspector-textarea {
+  width: 100%;
+  min-height: 220px;
+  background: #0d1117;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  padding: 8px;
+  font: 12px/1.5 ui-monospace, monospace;
+  resize: vertical;
+}
+.inspector-head {
+  align-items: center;
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+}
+.skill-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+.skill-row {
+  align-items: baseline;
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+}
+.skill-scope {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text-dim);
+  flex: 0 0 42px;
+  font-size: 10px;
+  padding: 0 4px;
+  text-align: center;
+}
+.skill-name {
+  color: var(--accent);
+  flex: 0 0 160px;
+}
+.skill-desc {
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.inspector-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }

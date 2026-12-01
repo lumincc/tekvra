@@ -227,3 +227,25 @@ export interface ElicitationParams {
   threadId: string;
   turnId?: string | null;
 }
+
+/** `thread/goal/read` result; `thread/goal/set` echoes the requested condition. */
+export interface GoalState {
+  goal: string | null;
+}
+
+/** `memory/read` result. */
+export interface MemoryRead {
+  path: string;
+  content: string;
+}
+
+/** `memory/write` result. */
+export interface MemoryWrite {
+  path: string;
+  bytes: number;
+}
+
+/** `skills/list` result. */
+export interface SkillsList {
+  data: Array<{ cwd: string; errors: string[]; skills: SkillEntry[] }>;
+}

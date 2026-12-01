@@ -22,12 +22,14 @@ export class StatusBar {
   private readonly usage: HTMLElement;
   private readonly gear: HTMLButtonElement;
   private readonly queueButton: HTMLButtonElement;
+  private readonly inspectButton: HTMLButtonElement;
   private state: ConnectionEvent["state"] = "connecting";
   private modelProvider = "";
   private modelOverride: string | null = null;
   private onWorkspaceClick: () => void = () => undefined;
   private onSettingsClick: () => void = () => undefined;
   private onQueueClick: () => void = () => undefined;
+  private onInspectClick: () => void = () => undefined;
 
   constructor(root: HTMLElement, rpc: RpcClient) {
     this.connText = el("span", { class: "conn-text" }, "connecting");
@@ -65,7 +67,14 @@ export class StatusBar {
       "aria-label": "Queue",
       onclick: () => this.onQueueClick(),
     }, "queue 0") as HTMLButtonElement;
-    root.replaceChildren(this.conn, this.workspace, this.model, this.mode, this.usage, this.queueButton, this.gear);
+    this.inspectButton = el("button", {
+      class: "inspect-button",
+      type: "button",
+      title: "Inspectors: context, usage, goal, memory, skills",
+      "aria-label": "Inspectors",
+      onclick: () => this.onInspectClick(),
+    }, "inspect") as HTMLButtonElement;
+    root.replaceChildren(this.conn, this.workspace, this.model, this.mode, this.usage, this.queueButton, this.inspectButton, this.gear);
   }
 
   /** Reflects the live queue size from `turn/queue/updated` snapshots. */
@@ -76,6 +85,11 @@ export class StatusBar {
   /** Registers the handler that opens the queue panel (set by main once built). */
   setQueueClickHandler(handler: () => void): void {
     this.onQueueClick = handler;
+  }
+
+  /** Registers the handler that opens the inspectors dialog (set by main once built). */
+  setInspectClickHandler(handler: () => void): void {
+    this.onInspectClick = handler;
   }
 
   /** The composer may send only while a backend is connected. */

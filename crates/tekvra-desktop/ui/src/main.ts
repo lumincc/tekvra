@@ -7,6 +7,7 @@
 import { Composer } from "./composer";
 import { Dialogs } from "./dialogs";
 import { el } from "./dom";
+import { Inspectors } from "./inspectors";
 import { QueuePanel } from "./queue";
 import { RpcClient } from "./rpc";
 import { Settings } from "./settings";
@@ -153,6 +154,10 @@ const workspace = new Workspace(
 // Queue panel (task 6.4): live over turn/queue/*; the status bar mirrors the count.
 const queuePanel = new QueuePanel({ rpc, onError: showError }, clientOverlay);
 status.setQueueClickHandler(() => queuePanel.open());
+
+// Inspectors (task 6.5): context, usage, goal, memory, and skills views.
+const inspectors = new Inspectors({ rpc, activeThreadId: () => activeThreadId }, clientOverlay);
+status.setInspectClickHandler(() => inspectors.open());
 
 // Settings (design D5): every field writes through the protocol; per-thread overrides
 // go straight to the composer (`turn/start { model }`) and the loaded thread.
