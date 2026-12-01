@@ -349,6 +349,18 @@ pub enum CodexItemExecutionStatus {
     Declined,
 }
 
+/// Status for `dynamicToolCall` items in Codex v2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CodexDynamicToolCallStatus {
+    /// Currently executing.
+    InProgress,
+    /// Completed (see `success` for the outcome).
+    Completed,
+    /// Failed execution.
+    Failed,
+}
+
 /// File update entry inside a `fileChange` `ThreadItem`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -430,6 +442,23 @@ pub enum CodexThreadItem {
         changes: Vec<CodexFileUpdateChange>,
         /// Apply status.
         status: CodexItemExecutionStatus,
+    },
+    /// Codex-native carrier for a non-core tool call (`todo_write`, plugin tools):
+    /// the v2 `ThreadItem` schema has no per-tool variants, so the structured result
+    /// travels under `arguments` keyed by `tool`.
+    #[serde(rename_all = "camelCase")]
+    DynamicToolCall {
+        /// Item id.
+        id: String,
+        /// Tool name (e.g. `"todo_write"`).
+        tool: String,
+        /// Structured payload (for `todo_write`: `{ "todos": [TodoItem…] }`).
+        arguments: Value,
+        /// Execution status.
+        status: CodexDynamicToolCallStatus,
+        /// Outcome flag; omitted when unknown.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        success: Option<bool>,
     },
 }
 
@@ -587,4 +616,61 @@ pub struct ToolRequestUserInputParams {
     pub is_blocking: bool,
     /// Questions presented to the user.
     pub questions: Vec<ToolUserInputQuestion>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CodexDynamicToolCallStatus, CodexThreadItem};
+    use crate::tools::{TodoItem, TodoStatus};
+    use serde_json::json;
+
+    #[test]
+    fn dynamic_tool_call_serializes_todo_write_in_codex_shape() {
+        let item = CodexThreadItem::DynamicToolCall {
+            id: "item_1".to_string(),
+            tool: "todo_write".to_string(),
+            arguments: json!({ "todos": [
+                TodoItem {
+                    content: "Wire the queue".to_string(),
+                    status: TodoStatus::InProgress,
+                    active_form: Some("Wiring the queue".to_string()),
+                },
+                TodoItem {
+                    content: "Document it".to_string(),
+                    status: TodoStatus::Pending,
+                    active_form: None,
+                },
+            ] }),
+            status: CodexDynamicToolCallStatus::Completed,
+            success: Some(true),
+        };
+        assert_eq!(
+            serde_json::to_value(&item).expect("serialize"),
+            json!({
+                "type": "dynamicToolCall",
+                "id": "item_1",
+                "tool": "todo_write",
+                "arguments": { "todos": [
+                    { "content": "Wire the queue", "status": "in_progress", "activeForm": "Wiring the queue" },
+                    { "content": "Document it", "status": "pending" }
+                ] },
+                "status": "completed",
+                "success": true
+            })
+        );
+    }
+
+    #[test]
+    fn dynamic_tool_call_omits_absent_success() {
+        let item = CodexThreadItem::DynamicToolCall {
+            id: "item_2".to_string(),
+            tool: "todo_write".to_string(),
+            arguments: json!({ "todos": [] }),
+            status: CodexDynamicToolCallStatus::InProgress,
+            success: None,
+        };
+        let value = serde_json::to_value(&item).expect("serialize");
+        assert!(value.get("success").is_none(), "{value}");
+        assert_eq!(value["status"], "inProgress");
+    }
 }

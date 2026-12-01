@@ -21,16 +21,62 @@ When `--auth-token` is set on `ws://`, HTTP upgrade requests lacking `Authorizat
 
 Clients MUST send `initialize` (followed by `initialized`) before invoking domain methods:
 
-- **Lifecycle**: `thread/start`, `thread/resume`, `thread/fork`, `thread/list`, `thread/loaded/list`, `thread/read`, `thread/archive`, `thread/unarchive`, `thread/rollback`, `thread/compact/start` (queues `SessionCommand::Compact` on the loaded thread; forwarded compaction events report completion), `thread/name/set`
+- **Lifecycle**: `thread/start`, `thread/resume`, `thread/fork`, `thread/list`, `thread/loaded/list`, `thread/read`, `thread/archive`, `thread/unarchive`, `thread/rollback`, `thread/compact/start` (queues `SessionCommand::Compact` on the loaded thread; forwarded compaction events report completion), `thread/name/set`, `thread/context/read` (the `/context` overlay's inputs), `thread/usage/read` (cumulative tokens and cost), `thread/approvalPolicy/set` (the thread's stored policy), `thread/goal/set`, `thread/goal/read` (the evidence-gated goal) — see [Live queue, context, memory, goal, skills reload](#live-queue-context-memory-goal-skills-reload) and [Thread usage, approval policy, folder trust](#thread-usage-approval-policy-folder-trust)
 - **Forking at a turn**: `thread/fork { threadId, lastTurnId? }` copies the conversation through `lastTurnId` (a turn id or its 1-based number; omitted = the whole session) into a new parent-linked thread with the kept turns' snapshots; an unknown turn, an out-of-range number, or an unknown `threadId` is `-32602` with the cause in the message, never an empty thread.
-- **Turns & Review**: `turn/start`, `turn/steer` (mapped onto non-destructive `Guide` delivery), `turn/interrupt`, `review/start`; a `turn/start` sent while a turn runs is queued (bounded 32 prompts × 16 KiB), runs one prompt per turn boundary after the current turn, and is held after `turn/interrupt` until the host sends it again
+- **Turns & Review**: `turn/start`, `turn/steer` (mapped onto non-destructive `Guide` delivery), `turn/interrupt`, `turn/queue/list`, `turn/queue/edit` (the live message queue), `review/start`; a `turn/start` sent while a turn runs is queued (bounded 32 prompts × 16 KiB), runs one prompt per turn boundary after the current turn, and is held after `turn/interrupt` until the host sends it again
 - **Interactive PTY**: `command/exec`, `command/exec/write`, `command/exec/resize`, `command/exec/terminate`
-- **Discovery & Config**: `model/list`, `modelProvider/list`, `skills/list`, `mcpServerStatus/list` (per server: `authStatus` — `unsupported` for `stdio` servers, `bearerToken` for `bearer_token_env_var` servers, `oAuth` when `tekvra mcp login` credentials are stored, `notLoggedIn` when the server answered `401` without credentials; `tools` as a name-keyed map (each entry carries the server-declared, size-bounded `title`, `annotations`, and `outputSchema` when the server sent them; hints are display data only) plus `resources`, `resourceTemplates`, and `prompts` arrays filled from the live catalogs — `resources[]` = `{uri, name, description, mimeType, size}`, `resourceTemplates[]` = `{uriTemplate, name, description, mimeType}`, `prompts[]` = `{name, description, arguments}`; `[]` for tools-only servers), `config/read`, `config/value/write`, `config/batchWrite`, `account/read`, `account/login/start`, `account/logout`, `account/rateLimits/read` (live multi-account quota snapshot from the active driver: `rateLimits.primaryWindow.remainingRatio`/`usedPercent`, `spendControlReached`, and per-account `accounts[]` rows without tokens; deterministic test drivers report an empty pool), `fuzzyFileSearch`
+- **Discovery & Config**: `model/list`, `modelProvider/list`, `skills/list`, `skills/reload` (rediscovers a loaded thread's skill roster), `memory/read`, `memory/write` (the project `MEMORY.md`), `mcpServerStatus/list` (per server: `authStatus` — `unsupported` for `stdio` servers, `bearerToken` for `bearer_token_env_var` servers, `oAuth` when `tekvra mcp login` credentials are stored, `notLoggedIn` when the server answered `401` without credentials; `tools` as a name-keyed map (each entry carries the server-declared, size-bounded `title`, `annotations`, and `outputSchema` when the server sent them; hints are display data only) plus `resources`, `resourceTemplates`, and `prompts` arrays filled from the live catalogs — `resources[]` = `{uri, name, description, mimeType, size}`, `resourceTemplates[]` = `{uriTemplate, name, description, mimeType}`, `prompts[]` = `{name, description, arguments}`; `[]` for tools-only servers), `config/read`, `config/value/write`, `config/batchWrite` (both accept `file: "providers"` for `providers.toml`), `project/trust/read`, `project/trust/set` (folder trust), `account/read`, `account/login/start`, `account/logout`, `account/rateLimits/read` (live multi-account quota snapshot from the active driver: `rateLimits.primaryWindow.remainingRatio`/`usedPercent`, `spendControlReached`, and per-account `accounts[]` rows without tokens; deterministic test drivers report an empty pool), `fuzzyFileSearch`
 - **MCP sign-in**: `mcpServer/oauth/login` (params `{ name, scopes?, timeoutSecs? }`, default timeout 300 s) runs the OAuth flow against the running server and answers `{ authorizationUrl, loginId }` as soon as the URL exists — the connection keeps serving while the browser is open — then emits `mcpServer/oauthLogin/completed` `{ name, success, error, loginId }` on the calling connection; after `success: true`, `mcpServerStatus/list` reports `oAuth` with the server's tools. An unknown server, a failing discovery, or malformed params (`-32602`) fail the request with no notification; a denied sign-in reports `success: false` with `error` and changes nothing.
 
 ## Headless Runs
 
 The run-limit and tool-scope flags (`--max-turns`, `--allowed-tools`, `--disallowed-tools`) belong to `tekvra exec` and `resume`/`fork --prompt` (`--print` does not gain them); the app-server and `acp` protocol servers do not expose them — their clients bound turns themselves. The final `{"type":"result",…}` record is likewise a CLI-runner feature (see `docs/usage-and-cost.md`), not a protocol message.
+
+## Live queue, context, memory, goal, skills reload
+
+These methods give a desktop or IDE client the capabilities the terminal UI exposes through `/queue`, `/context`, `/memory`, `/goal`, and `/reload`. Every `threadId` parameter must name a loaded thread; otherwise the request fails with `-32602` (`thread `…` is not loaded`) and changes nothing.
+
+**Live message queue.** `turn/queue/list { threadId }` returns the session's queue in order:
+
+```json
+{ "data": [ { "id": "q_0193…", "text": "run the tests", "mode": "build", "held": false } ] }
+```
+
+`turn/queue/edit { threadId, edit }` applies exactly one mutation — the `tekvra_protocol::QueueEdit` shape: `{ "action": "edit", "id", "text" }`, `{ "action": "move", "id", "position" }` (zero-based, clamped to the bounds), `{ "action": "remove", "id" }`, `{ "action": "set_held", "id", "held" }`, `{ "action": "release_held" }`, or `{ "action": "send_now", "id" }` — and answers `{}`. A missing or malformed `edit`, an edit that targets a prompt id that is not queued, or an unloaded thread is `-32602` naming the problem; the handler checks the target id against the live queue before forwarding, so an unknown id never reaches the session. Every mutation, every enqueue, and every drain (a prompt leaving to run as the next turn) emits:
+
+```json
+{ "method": "turn/queue/updated", "params": { "threadId": "thr_…", "items": [ … ], "change": "changed" } }
+```
+
+`items` is always the full ordered queue after the change (`[]` once drained); `change` is `"changed"`, `"held"`, or `{ "sent": { "text": "…" } }` when a prompt started running.
+
+**Context-window composition.** `thread/context/read { threadId }` reports the three inputs of the `/context` overlay:
+
+```json
+{ "contextWindowTokens": 200000, "frame": { "generation": 0, "developerPrefixBytes": 171, "toolsBytes": 10105, "messageCount": 4 }, "compactionMaxTokens": null }
+```
+
+`contextWindowTokens` is the provider catalog's context window for the thread's active model (`null` when the provider is unknown); `frame` is the session's latest frame snapshot (`messageCount` is `0` until the first turn appends messages; `generation` increases on compaction/revert); `compactionMaxTokens` is the loaded session's compaction override (`null` means the window-fraction default applies).
+
+**Project memory.** `memory/read { cwd? }` and `memory/write { cwd?, content }` operate on the same `<state_dir>/memory/<project-slug>/MEMORY.md` file as `tekvra memory`; `cwd` defaults to the server's configured workspace exactly as `thread/start` does.
+
+```json
+{ "path": "/home/me/.tekvra/state/memory/home_me_proj/MEMORY.md", "content": "- 2026-11-30: prefers tabs\n" }
+```
+
+`memory/write` replaces the whole file under the 256 KiB cap that `--append` enforces and answers `{ "path", "bytes" }` (`bytes` counts what was written; a missing trailing newline is added so a later `--append` starts on its own line). Content over the cap is `-32602` and an unwritable target is `-32603`; in both cases the existing file is left unchanged. A missing file reads as `""`.
+
+**Evidence-gated goal.** `thread/goal/set { threadId, condition? }` forwards `SetGoal` to the session and answers `{ "goal": "all tests green" }` with the requested (trimmed) condition; omitting `condition` or sending `null` clears it. `thread/goal/read { threadId }` answers `{ "goal": null | "…" }` from the live session state — the runner applies the set asynchronously, so a read immediately after a set may briefly report the previous value. A non-string, non-null `condition` is `-32602`. The goal is per-process and not persisted across restarts, as in the TUI.
+
+**Skills reload.** `skills/reload { threadId }` is `/reload` for one thread: the session rediscovers skills against the current folder trust and injects the refreshed roster into its next turn, and the server's own roster copy is refreshed too, so a following `skills/list` reports a package added after the server started. It answers `{}`.
+
+**`todo_write` results.** A completed `todo_write` call is emitted as a Codex-native `dynamicToolCall` item (the v2 `ThreadItem` schema has no `todoList` variant, so a custom tag would break strict Codex clients):
+
+```json
+{ "method": "item/completed", "params": { "threadId": "thr_…", "turnId": "turn_…", "item": { "type": "dynamicToolCall", "id": "item_…", "tool": "todo_write", "arguments": { "todos": [ { "content": "Wire the queue", "status": "in_progress", "activeForm": "Wiring the queue" }, { "content": "Document it", "status": "pending" } ] }, "status": "completed", "success": true }, "completedAtMs": 1760000000000 } }
+```
+
+`arguments.todos` is the complete stored list (`status` is `pending`, `in_progress`, or `completed`; `activeForm` is present only while set). `item/started` for the same `id` is still the generic tool-call stub (`commandExecution` with an empty command and `status: "inProgress"`) because the core start event reports only `tool_call`; the item type flips at completion the way `fileChange` already does. No plain `agentMessage` is emitted for the call.
 
 ## Account Semantics
 
@@ -42,9 +88,49 @@ The run-limit and tool-scope flags (`--max-turns`, `--allowed-tools`, `--disallo
 
 ## Config Write Semantics
 
-`config/value/write` and `config/batchWrite` persist every TOML value type: JSON strings, booleans, integers, floats, arrays, and objects (written as inline tables, recursively). A batch applies all edits to one `tekvra.toml` document, validates the result through the config loader, and then replaces the file through a sibling temporary file and `rename`, so its comments and ordering survive and it keeps its permissions (`0600` for a newly created file). A `null`/unsupported value, a value the loader rejects, a batch item without `keyPath`, or an unknown `mergeStrategy` returns `-32602` naming the key and leaves the file unchanged; I/O failures return `-32603`, and `status` is never `"ok"` for a failed write. `mergeStrategy: "replace"` (the default when omitted) sets the value at `keyPath`; `"upsert"` merges an object value into the table already at `keyPath` (new keys win, existing keys stay) and otherwise behaves like `replace`.
+`config/value/write` and `config/batchWrite` persist every TOML value type: JSON strings, booleans, integers, floats, arrays, and objects (written as inline tables, recursively). Each edit may carry `file`: `"tekvra"` (the default when omitted) targets `tekvra.toml` and `"providers"` targets `providers.toml`, both in the global configuration directory; any other value is `-32602` and neither file is read. A `keyPath` is dotted table keys with optional `[n]` array indices — `providers.openai.accounts[0]` appends a `[[providers.openai.accounts]]` entry when the array is missing or holds fewer elements, `providers.openai.accounts[0].api_key` sets a key inside the entry at that index, and an index past the end is `-32602` (arrays written inline as `accounts = [{ … }]` are indexed the same way). A batch applies the edits for each file to that file's document, validates every result (`tekvra.toml` as `TekvraToml`, `providers.toml` as `ProvidersToml`) before the first write, and then replaces each file through a sibling temporary file and `rename`, so comments and ordering survive and the file keeps its permissions (`0600` for a newly created file). A `null`/unsupported value, a value the loader rejects, a batch item without `keyPath`, or an unknown `mergeStrategy` returns `-32602` naming the key and leaves every file unchanged; I/O failures return `-32603`, and `status` is never `"ok"` for a failed write. `mergeStrategy: "replace"` (the default when omitted) sets the value at `keyPath`; `"upsert"` merges an object value into the table already at `keyPath` (new keys win, existing keys stay) and otherwise behaves like `replace`.
 
-Only `model` is applied live: after a successful write, `config/read` reports the new model and threads started afterwards use it unless the request names a model. Every other key is persisted only and takes effect after `tekvra app-server` restarts.
+The reply names what was written:
+
+```json
+{ "filePath": "/home/me/.config/tekvra/providers.toml", "status": "ok", "version": "2" }
+```
+
+`filePath` is the first written file (`tekvra.toml` for an empty batch); a batch that touched both documents adds `files`, the list of every written path in that order.
+
+Only `model` is applied live: after a successful write, `config/read` reports the new model and threads started afterwards use it unless the request names a model. Every other key is persisted only and takes effect after `tekvra app-server` restarts — in particular the provider driver reads `providers.toml` accounts at startup, so a saved API key reaches the account pool through a restart, and `modelProvider/list` (the static catalog) never changes.
+
+## Thread usage, approval policy, folder trust
+
+**Cumulative usage.** `thread/usage/read { threadId }` returns the loaded session's cumulative figures with the active model's context window:
+
+```json
+{ "usage": { "inputTokens": 150, "cachedInputTokens": 75, "outputTokens": 30, "reasoningOutputTokens": 0, "totalTokens": 180, "costUsd": 0.0015 }, "contextWindowTokens": 200000 }
+```
+
+`usage` uses the `thread/tokenUsage/updated` breakdown names plus `costUsd`, so a client renders the live notification and the read surface the same way; the counters are all zero until the first turn completes. An unloaded thread is `-32602`.
+
+**Approval policy.** `thread/approvalPolicy/set { threadId, approvalPolicy }` stores the policy on the loaded thread, maps it to a permission mode together with the thread's remembered sandbox and reviewer (the table under [Policy Mapping](#policy-mapping-configwarning-disclosure)), pushes that mode to the session before the next turn, emits the same `configWarning` a `turn/start` with that policy would, and answers:
+
+```json
+{ "approvalPolicy": "never" }
+```
+
+The policy is any Codex `AskForApproval` value (`"untrusted"`, `"on-request"`, `"never"`, or a granular object); a missing or unknown value and an unloaded thread are `-32602`. Later `turn/start`s without their own `approvalPolicy` keep the stored policy, and every `turn/start` reply reports the policy the turn runs under next to the turn:
+
+```json
+{ "turn": { "id": "turn_…", "items": [ … ], "status": "inProgress", "error": null }, "approvalPolicy": "never" }
+```
+
+A `turn/start` that does pass `approvalPolicy` (or `approvalsReviewer`/`sandboxPolicy`) overrides the stored value for that turn and the turns after it; `thread/resume` of an already loaded thread applies an explicit policy the same way and reports the thread's stored policy and reviewer.
+
+**Folder trust.** `project/trust/read { cwd }` reports whether the configuration loader would honour that directory's project files, and `project/trust/set { cwd, trusted }` grants or revokes it in the trust store the loader reads (`<state_dir>/trusted_folders.toml`), canonicalizing the path first:
+
+```json
+{ "trusted": false, "status": "untrusted", "cwd": "/home/me/code/tekvra" }
+```
+
+A directory is trusted when it or an ancestor is in the store, so revoking a nested directory whose ancestor is trusted answers `trusted: true`. The decision takes effect at the next configuration load: because the app-server loads configuration once at startup, a client that changes trust restarts the backend in that directory (as the desktop shell does) and then `thread/start` sees the project's `.tekvra/`, skills, and commands honoured or withheld. A missing `cwd` or a missing/non-boolean `trusted` is `-32602`; an unloadable or unwritable trust store is `-32603` and changes nothing on disk.
 
 ## Policy Mapping & `configWarning` Disclosure
 

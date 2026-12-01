@@ -73,20 +73,8 @@ impl MemoryStore {
             .date()
             .to_string();
         let line = format!("- {date}: {trimmed}\n");
-        if existing.len() + line.len() > MEMORY_FILE_LIMIT {
-            return Err(ToolsError::InvalidInput {
-                message: format!(
-                    "memory file is full: {} of {MEMORY_FILE_LIMIT} bytes; trim MEMORY.md first",
-                    existing.len()
-                ),
-            });
-        }
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| ToolsError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
+        ensure_file_cap(existing.len() + line.len(), existing.len())?;
+        self.ensure_parent_dir()?;
         {
             let mut file = std::fs::OpenOptions::new()
                 .create(true)
@@ -104,6 +92,55 @@ impl MemoryStore {
         }
         Ok(())
     }
+
+    /// Replaces the whole memory file with `content`, adding a missing trailing newline so a
+    /// later [`Self::append`] starts on its own line, under [`MEMORY_FILE_LIMIT`]; a cap
+    /// violation is checked before any I/O and leaves the existing file untouched.
+    ///
+    /// # Errors
+    /// Returns [`ToolsError::InvalidInput`] when the content exceeds the cap and
+    /// [`ToolsError::Io`] when the file cannot be written.
+    ///
+    /// # Returns
+    /// Number of bytes written.
+    pub fn write(&self, content: &str) -> Result<usize, ToolsError> {
+        let body = if content.is_empty() || content.ends_with('\n') {
+            content.to_string()
+        } else {
+            format!("{content}\n")
+        };
+        ensure_file_cap(body.len(), self.load().len())?;
+        self.ensure_parent_dir()?;
+        std::fs::write(&self.path, body.as_bytes()).map_err(|source| ToolsError::Io {
+            path: self.path.clone(),
+            source,
+        })?;
+        Ok(body.len())
+    }
+
+    /// Creates the memory file's parent directory.
+    fn ensure_parent_dir(&self) -> Result<(), ToolsError> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| ToolsError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Refuses a memory file whose projected size exceeds [`MEMORY_FILE_LIMIT`]; `current` is the
+/// existing size the error message reports.
+fn ensure_file_cap(projected: usize, current: usize) -> Result<(), ToolsError> {
+    if projected > MEMORY_FILE_LIMIT {
+        return Err(ToolsError::InvalidInput {
+            message: format!(
+                "memory file is full: {current} of {MEMORY_FILE_LIMIT} bytes; trim MEMORY.md first"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Deterministic filesystem-safe slug for a project root (mirrors the project-id keying:

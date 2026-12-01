@@ -263,6 +263,8 @@ pub struct TekvraToml {
     pub experimental: FeatureFlags,
     /// Global-only usage-metrics export settings.
     pub telemetry: TelemetrySettings,
+    /// Desktop-client preferences the shell persists through this file.
+    pub desktop: DesktopSettings,
 }
 
 impl Default for TekvraToml {
@@ -277,8 +279,18 @@ impl Default for TekvraToml {
             profiles: IndexMap::new(),
             experimental: FeatureFlags::default(),
             telemetry: TelemetrySettings::default(),
+            desktop: DesktopSettings::default(),
         }
     }
+}
+
+/// `[desktop]` — preferences of the desktop client, written through
+/// `config/value/write` so the client keeps no state of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopSettings {
+    /// Recently opened workspace folders (canonical paths), most recent first.
+    pub recent_workspaces: Vec<String>,
 }
 
 /// Declarative permission rule entry in `permissions.toml`.

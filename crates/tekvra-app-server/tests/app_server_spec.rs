@@ -20,8 +20,9 @@ use tekvra_storage::{
     RolloutHeader, RolloutLog, RolloutRecord, StateIndex, WorkspaceSnapshotStore,
 };
 use tekvra_tools::{
-    McpAuthStatus, McpGateway, McpPromptArgument, McpPromptDescriptor, McpResourceDescriptor,
-    McpResourceTemplateDescriptor, McpServerHooks, McpToolDescriptor, ToolsError,
+    MEMORY_FILE_LIMIT, McpAuthStatus, McpGateway, McpPromptArgument, McpPromptDescriptor,
+    McpResourceDescriptor, McpResourceTemplateDescriptor, McpServerHooks, McpToolDescriptor,
+    MemoryStore, ToolsError, memory_slug,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1419,6 +1420,66 @@ impl AppClient {
                 .to_string(),
         )
     }
+
+    /// Sends a request and drains frames until its response arrives; notifications that
+    /// interleave (`thread/started`, `turn/*`, `item/*` …) are returned alongside so tests
+    /// assert on them instead of assuming the response is the very next frame.
+    async fn call_drain(&mut self, method: &str, params: Value) -> (Value, Vec<Value>) {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(json!({ "id": id, "method": method, "params": params }))
+            .await;
+        let mut notes = Vec::new();
+        loop {
+            let frame = self.next_frame().await;
+            if frame["id"] == json!(id) {
+                return (frame, notes);
+            }
+            notes.push(frame);
+        }
+    }
+
+    async fn result_drain(&mut self, method: &str, params: Value) -> (Value, Vec<Value>) {
+        let (frame, notes) = self.call_drain(method, params).await;
+        assert!(frame.get("result").is_some(), "{frame}");
+        (frame["result"].clone(), notes)
+    }
+
+    async fn error_drain(&mut self, method: &str, params: Value) -> (i64, String) {
+        let (frame, _) = self.call_drain(method, params).await;
+        assert!(frame.get("result").is_none(), "{frame}");
+        (
+            frame["error"]["code"].as_i64().expect("error code"),
+            frame["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        )
+    }
+
+    /// Returns the params of the first `method` notification satisfying `pred`, looking in
+    /// `pending` first and then reading more frames; the other frames seen are returned too.
+    async fn wait_notification(
+        &mut self,
+        pending: Vec<Value>,
+        method: &str,
+        pred: impl Fn(&Value) -> bool,
+    ) -> (Value, Vec<Value>) {
+        let mut others = Vec::new();
+        for frame in pending {
+            if frame["method"] == json!(method) && pred(&frame["params"]) {
+                return (frame["params"].clone(), others);
+            }
+            others.push(frame);
+        }
+        loop {
+            let frame = self.next_frame().await;
+            if frame["method"] == json!(method) && pred(&frame["params"]) {
+                return (frame["params"].clone(), others);
+            }
+            others.push(frame);
+        }
+    }
 }
 
 struct SpecEnv {
@@ -1448,14 +1509,23 @@ impl SpecEnv {
         self.config_dir.join("tekvra.toml")
     }
 
+    fn providers_file(&self) -> PathBuf {
+        self.config_dir.join("providers.toml")
+    }
+
     fn reload(&self) -> tekvra_config::ResolvedConfig {
+        self.reload_in(&self.workspace)
+    }
+
+    /// Loads the configuration as a backend started in `dir` would.
+    fn reload_in(&self, dir: &std::path::Path) -> tekvra_config::ResolvedConfig {
         load_config(
             ConfigPaths {
                 global_config_dir: self.config_dir.clone(),
                 state_dir: self.state_dir.clone(),
                 home_dir: Some(self.workspace.clone()),
             },
-            &self.workspace,
+            dir,
             &CliConfigOverrides::default(),
         )
         .expect("reload config")
@@ -2360,6 +2430,341 @@ async fn config_write_reports_io_failure() {
     }
 }
 
+#[tokio::test]
+async fn config_write_routes_providers_edits_and_validates_before_writing() {
+    let env = spec_env();
+    let mut client = AppClient::connect(env.state.clone()).await;
+    let providers_file = env.providers_file();
+    assert!(!providers_file.exists());
+
+    // A new account is a whole `[[providers.openai.accounts]]` entry; a nested path then
+    // sets its key in place (the spec's example shape).
+    let reply = client
+        .result(
+            "config/value/write",
+            json!({
+                "file": "providers",
+                "keyPath": "providers.openai.accounts[0]",
+                "value": { "name": "primary" }
+            }),
+        )
+        .await;
+    assert_eq!(reply["status"], "ok", "{reply}");
+    assert!(
+        reply["filePath"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("providers.toml")),
+        "{reply}"
+    );
+    assert!(reply.get("files").is_none(), "one file written: {reply}");
+    let reply = client
+        .result(
+            "config/value/write",
+            json!({
+                "file": "providers",
+                "keyPath": "providers.openai.accounts[0].api_key",
+                "value": "sk-test-key"
+            }),
+        )
+        .await;
+    assert_eq!(reply["status"], "ok", "{reply}");
+
+    let text = std::fs::read_to_string(&providers_file).expect("providers.toml");
+    assert!(text.contains("[[providers.openai.accounts]]"), "{text}");
+    let reloaded = env.reload();
+    let openai = reloaded.providers.providers.get("openai").expect("openai");
+    assert_eq!(openai.accounts.len(), 1);
+    assert_eq!(openai.accounts[0].name, "primary");
+    assert_eq!(openai.accounts[0].api_key.as_deref(), Some("sk-test-key"));
+
+    // A providers-only write leaves `tekvra.toml` alone, and an edit without `file`
+    // still targets `tekvra.toml`.
+    assert!(!env.config_file().exists());
+    let reply = client
+        .result(
+            "config/value/write",
+            json!({ "keyPath": "model", "value": "openai/live" }),
+        )
+        .await;
+    assert!(
+        reply["filePath"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("tekvra.toml")),
+        "{reply}"
+    );
+
+    // A batch may touch both files: `filePath` names the first and `files` lists both.
+    let reply = client
+        .result(
+            "config/batchWrite",
+            json!({ "edits": [
+                { "file": "providers", "keyPath": "providers.openai.accounts[1]",
+                  "value": { "name": "backup", "api_key_env": "OPENAI_BACKUP_KEY" } },
+                { "file": "tekvra", "keyPath": "agent.subagent_max_depth", "value": 4 }
+            ] }),
+        )
+        .await;
+    assert_eq!(reply["status"], "ok", "{reply}");
+    let files = reply["files"].as_array().expect("files");
+    assert_eq!(files.len(), 2, "{reply}");
+    assert!(
+        files
+            .iter()
+            .any(|f| f.as_str().is_some_and(|p| p.ends_with("providers.toml")))
+    );
+    let reloaded = env.reload();
+    let openai = reloaded.providers.providers.get("openai").expect("openai");
+    assert_eq!(openai.accounts.len(), 2);
+    assert_eq!(openai.accounts[1].name, "backup");
+    assert_eq!(
+        openai.accounts[1].api_key_env.as_deref(),
+        Some("OPENAI_BACKUP_KEY")
+    );
+    assert_eq!(reloaded.settings.agent.subagent_max_depth, 4);
+
+    // An unknown `file` is refused before either document is read.
+    let before = (
+        std::fs::read_to_string(env.config_file()).expect("tekvra.toml"),
+        std::fs::read_to_string(&providers_file).expect("providers.toml"),
+    );
+    let (code, message) = client
+        .error(
+            "config/value/write",
+            json!({ "file": "permissions", "keyPath": "rules", "value": [] }),
+        )
+        .await;
+    assert_eq!(code, -32602, "{message}");
+    assert!(message.contains("permissions"), "{message}");
+    let (code, _) = client
+        .error(
+            "config/batchWrite",
+            json!({ "edits": [
+                { "keyPath": "model", "value": "openai/x" },
+                { "file": 7, "keyPath": "providers", "value": {} }
+            ] }),
+        )
+        .await;
+    assert_eq!(code, -32602);
+    assert_eq!(
+        std::fs::read_to_string(env.config_file()).unwrap(),
+        before.0
+    );
+    assert_eq!(std::fs::read_to_string(&providers_file).unwrap(), before.1);
+
+    // An invalid providers edit in a mixed batch leaves both files untouched.
+    let (code, message) = client
+        .error(
+            "config/batchWrite",
+            json!({ "edits": [
+                { "keyPath": "model", "value": "openai/other" },
+                { "file": "providers", "keyPath": "providers.openai.accounts[2]",
+                  "value": { "api_key": "sk-no-name" } }
+            ] }),
+        )
+        .await;
+    assert_eq!(code, -32602, "{message}");
+    assert!(message.contains("providers.toml"), "{message}");
+    assert!(message.contains("name"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(env.config_file()).unwrap(),
+        before.0
+    );
+    assert_eq!(std::fs::read_to_string(&providers_file).unwrap(), before.1);
+
+    // Indices past the end and non-table entries are refused.
+    let (code, message) = client
+        .error(
+            "config/value/write",
+            json!({
+                "file": "providers",
+                "keyPath": "providers.openai.accounts[7].api_key",
+                "value": "sk-x"
+            }),
+        )
+        .await;
+    assert_eq!(code, -32602, "{message}");
+    assert!(message.contains("out of range"), "{message}");
+    let (code, message) = client
+        .error(
+            "config/value/write",
+            json!({ "file": "providers", "keyPath": "providers.openai.accounts[0]", "value": "scalar" }),
+        )
+        .await;
+    assert_eq!(code, -32602, "{message}");
+
+    // A hand-written inline `accounts = [{ ... }]` array is indexed the same way.
+    std::fs::write(
+        &providers_file,
+        "version = 2\n\n[providers.openai]\naccounts = [{ name = \"manual\" }]\n",
+    )
+    .expect("inline providers");
+    client
+        .result(
+            "config/value/write",
+            json!({
+                "file": "providers",
+                "keyPath": "providers.openai.accounts[0].api_key",
+                "value": "sk-manual"
+            }),
+        )
+        .await;
+    let reloaded = env.reload();
+    assert_eq!(
+        reloaded.providers.providers["openai"].accounts[0]
+            .api_key
+            .as_deref(),
+        Some("sk-manual")
+    );
+}
+
+#[tokio::test]
+async fn project_trust_read_set_persist_and_gate_project_files() {
+    let env = spec_env();
+    let project = env
+        .workspace
+        .parent()
+        .expect("temp root")
+        .join("untrusted-project");
+    // Its own Git root keeps the loader from resolving to an ancestor directory.
+    std::fs::create_dir_all(project.join(".git")).expect("mkdir .git");
+    std::fs::create_dir_all(project.join(".tekvra")).expect("mkdir project");
+    std::fs::write(
+        project.join(".tekvra/tekvra.toml"),
+        "version = 2\nmodel = \"openai/from-project\"\n",
+    )
+    .expect("project config");
+    let canonical = std::fs::canonicalize(&project).expect("canonical project");
+    let mut client = AppClient::connect(env.state.clone()).await;
+
+    // Untrusted: the loader withholds the project's `tekvra.toml` and says why.
+    let read = client
+        .result("project/trust/read", json!({ "cwd": project }))
+        .await;
+    assert_eq!(
+        read,
+        json!({ "trusted": false, "status": "untrusted", "cwd": canonical.to_string_lossy() }),
+        "{read}"
+    );
+    let withheld = env.reload_in(&project);
+    assert!(!withheld.project_trusted);
+    assert!(
+        withheld
+            .notices
+            .iter()
+            .any(|n| n.code == "untrusted_project_config"),
+        "{:?}",
+        withheld.notices
+    );
+    assert_ne!(withheld.settings.model, "openai/from-project");
+
+    // Granting persists to the trust store and the next load honors the project files.
+    let set = client
+        .result(
+            "project/trust/set",
+            json!({ "cwd": project, "trusted": true }),
+        )
+        .await;
+    assert_eq!(set["trusted"], json!(true), "{set}");
+    assert_eq!(set["status"], json!("trusted"), "{set}");
+    let store_text =
+        std::fs::read_to_string(env.state_dir.join("trusted_folders.toml")).expect("trust store");
+    assert!(
+        store_text.contains(canonical.to_string_lossy().as_ref()),
+        "{store_text}"
+    );
+    let read = client
+        .result("project/trust/read", json!({ "cwd": project }))
+        .await;
+    assert_eq!(
+        read,
+        json!({ "trusted": true, "status": "trusted", "cwd": canonical.to_string_lossy() })
+    );
+    let trusted = env.reload_in(&project);
+    assert!(trusted.project_trusted);
+    assert!(
+        !trusted
+            .notices
+            .iter()
+            .any(|n| n.code == "untrusted_project_config")
+    );
+    assert_eq!(trusted.settings.model, "openai/from-project");
+
+    // Revoking withholds them again.
+    let set = client
+        .result(
+            "project/trust/set",
+            json!({ "cwd": project, "trusted": false }),
+        )
+        .await;
+    assert_eq!(set["trusted"], json!(false), "{set}");
+    let read = client
+        .result("project/trust/read", json!({ "cwd": project }))
+        .await;
+    assert_eq!(read["status"], json!("untrusted"), "{read}");
+    let revoked = env.reload_in(&project);
+    assert!(!revoked.project_trusted);
+    assert!(
+        revoked
+            .notices
+            .iter()
+            .any(|n| n.code == "untrusted_project_config")
+    );
+
+    // A nested directory inherits an ancestor's trust; revoking the nested path alone keeps
+    // the ancestor's grant, so the reply still reports `trusted`.
+    let nested = project.join("packages/core");
+    std::fs::create_dir_all(&nested).expect("mkdir nested");
+    client
+        .result(
+            "project/trust/set",
+            json!({ "cwd": project, "trusted": true }),
+        )
+        .await;
+    let read = client
+        .result("project/trust/read", json!({ "cwd": nested }))
+        .await;
+    assert_eq!(read["trusted"], json!(true), "{read}");
+    let set = client
+        .result(
+            "project/trust/set",
+            json!({ "cwd": nested, "trusted": false }),
+        )
+        .await;
+    assert_eq!(set["trusted"], json!(true), "ancestor stays trusted: {set}");
+
+    // Bad parameters and an unloadable store fail without changing anything.
+    let (code, _) = client
+        .error("project/trust/set", json!({ "cwd": project }))
+        .await;
+    assert_eq!(code, -32602);
+    let (code, _) = client
+        .error(
+            "project/trust/set",
+            json!({ "cwd": project, "trusted": "yes" }),
+        )
+        .await;
+    assert_eq!(code, -32602);
+    let (code, _) = client.error("project/trust/read", json!({})).await;
+    assert_eq!(code, -32602);
+    let store_file = env.state_dir.join("trusted_folders.toml");
+    std::fs::write(&store_file, "trusted_paths = [\"unterminated\n").expect("break store");
+    let (code, message) = client
+        .error("project/trust/read", json!({ "cwd": project }))
+        .await;
+    assert_eq!(code, -32603, "{message}");
+    let (code, _) = client
+        .error(
+            "project/trust/set",
+            json!({ "cwd": project, "trusted": true }),
+        )
+        .await;
+    assert_eq!(code, -32603);
+    assert_eq!(
+        std::fs::read_to_string(&store_file).unwrap(),
+        "trusted_paths = [\"unterminated\n"
+    );
+}
+
 type ForkClientWriter = tokio::io::WriteHalf<tokio::io::DuplexStream>;
 type ForkClientLines = tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>;
 
@@ -2711,4 +3116,686 @@ async fn thread_fork_rejects_unknown_turn_and_thread() {
         .expect("read rollouts dir")
         .count();
     assert_eq!(rollouts, 1, "only the parent rollout may exist");
+}
+
+// --- Phase 2: live queue, context composition, memory, goal, skills reload ---------------
+
+/// Polls `turn/queue/list` until `pred` accepts the queue (the session applies commands
+/// asynchronously) and returns the listed items.
+async fn poll_queue(
+    client: &mut AppClient,
+    thread_id: &str,
+    pred: impl Fn(&[Value]) -> bool,
+) -> Vec<Value> {
+    for _ in 0..500 {
+        let (listed, _) = client
+            .result_drain("turn/queue/list", json!({ "threadId": thread_id }))
+            .await;
+        let items = listed["data"].as_array().cloned().unwrap_or_default();
+        if pred(&items) {
+            return items;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("queue never reached the expected state");
+}
+
+fn skill_names(list: &Value) -> Vec<String> {
+    list["data"][0]["skills"]
+        .as_array()
+        .expect("skills array")
+        .iter()
+        .map(|s| s["name"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn turn_queue_list_edit_and_updated_notification_stream_live() {
+    use tokio::sync::{Notify, Semaphore};
+
+    let tmp = TempDir::new().expect("tempdir");
+    // The first turn parks inside the driver; later `turn/start`s queue behind it.
+    let entered = Arc::new(Notify::new());
+    let permits = Arc::new(Semaphore::new(0));
+    let driver: Arc<dyn ProviderDriver> = Arc::new(ScriptedAppDriver::gated(
+        Vec::new(),
+        Arc::clone(&entered),
+        Arc::clone(&permits),
+    ));
+    let (state, _ws) = build_app_state_with(&tmp, driver, Arc::new(StaticMcpGateway));
+    let mut client = AppClient::connect(state).await;
+    let (thread, _) = client.result_drain("thread/start", json!({})).await;
+    let thread_id = thread["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    client
+        .result_drain(
+            "turn/start",
+            json!({ "threadId": thread_id, "input": [{ "type": "text", "text": "wait" }] }),
+        )
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("turn reached the driver");
+    for text in ["two", "three"] {
+        client
+            .result_drain(
+                "turn/start",
+                json!({ "threadId": thread_id, "input": [{ "type": "text", "text": text }] }),
+            )
+            .await;
+    }
+
+    // Both prompts are queued, unheld, in submission order.
+    let items = poll_queue(&mut client, &thread_id, |q| q.len() == 2).await;
+    assert_eq!(items[0]["text"], "two", "{items:?}");
+    assert_eq!(items[1]["text"], "three", "{items:?}");
+    assert!(items.iter().all(|q| q["held"] == json!(false)), "{items:?}");
+    let (first, second) = (
+        items[0]["id"].as_str().expect("id").to_string(),
+        items[1]["id"].as_str().expect("id").to_string(),
+    );
+
+    // Edit the first prompt's text: one `turn/queue/updated` carries the resulting list.
+    let (edited, notes) = client
+        .result_drain(
+            "turn/queue/edit",
+            json!({ "threadId": thread_id, "edit": { "action": "edit", "id": first, "text": "two-edited" } }),
+        )
+        .await;
+    assert_eq!(edited, json!({}));
+    let (update, _) = client
+        .wait_notification(notes, "turn/queue/updated", |p| {
+            p["items"][0]["text"] == json!("two-edited")
+        })
+        .await;
+    assert_eq!(update["threadId"], thread_id);
+    assert_eq!(update["change"], "changed");
+    assert_eq!(update["items"].as_array().expect("items").len(), 2);
+
+    // Remove the second: the queue shrinks to the edited prompt.
+    let (removed, notes) = client
+        .result_drain(
+            "turn/queue/edit",
+            json!({ "threadId": thread_id, "edit": { "action": "remove", "id": second } }),
+        )
+        .await;
+    assert_eq!(removed, json!({}));
+    let (update, _) = client
+        .wait_notification(notes, "turn/queue/updated", |p| {
+            p["items"].as_array().is_some_and(|q| q.len() == 1)
+        })
+        .await;
+    assert_eq!(update["change"], "changed");
+    assert_eq!(update["items"][0]["text"], "two-edited");
+
+    let items = poll_queue(&mut client, &thread_id, |q| q.len() == 1).await;
+    assert_eq!(items[0]["id"], first);
+    assert_eq!(items[0]["text"], "two-edited");
+
+    // An unknown prompt id is refused synchronously and changes nothing.
+    let (code, message) = client
+        .error_drain(
+            "turn/queue/edit",
+            json!({ "threadId": thread_id, "edit": { "action": "remove", "id": "q_missing" } }),
+        )
+        .await;
+    assert_eq!(code, -32602);
+    assert!(message.contains("q_missing"), "{message}");
+    let items = poll_queue(&mut client, &thread_id, |q| q.len() == 1).await;
+    assert_eq!(items[0]["text"], "two-edited");
+
+    // A malformed edit is `-32602`; an unloaded thread is `-32602`.
+    let (code, _) = client
+        .error_drain(
+            "turn/queue/edit",
+            json!({ "threadId": thread_id, "edit": { "action": "teleport", "id": first } }),
+        )
+        .await;
+    assert_eq!(code, -32602);
+    let (code, _) = client
+        .error_drain("turn/queue/list", json!({ "threadId": "thr_missing" }))
+        .await;
+    assert_eq!(code, -32602);
+
+    // Release the turn: the edited prompt leaves the queue (`sent`) and runs as the next
+    // turn, which the gate parks again until the second permit.
+    permits.add_permits(1);
+    let mut drained = None;
+    let mut completed = 0usize;
+    while completed < 2 || drained.is_none() {
+        let frame = client.next_frame().await;
+        let params = &frame["params"];
+        if frame["method"] == "turn/queue/updated"
+            && params["change"].get("sent").is_some()
+            && params["items"].as_array().is_some_and(|q| q.is_empty())
+        {
+            assert!(
+                drained.is_none(),
+                "one drain notification expected: {frame}"
+            );
+            drained = Some(params.clone());
+        }
+        if frame["method"] == "turn/completed" {
+            completed += 1;
+            if completed == 1 {
+                permits.add_permits(1);
+            }
+        }
+    }
+    let drained = drained.expect("queue drain notification");
+    assert_eq!(drained["threadId"], thread_id);
+    assert_eq!(drained["change"]["sent"]["text"], "two-edited");
+}
+
+#[tokio::test]
+async fn thread_context_read_reports_window_frame_and_threshold() {
+    let env = spec_env();
+    let mut client = AppClient::connect(env.state.clone()).await;
+    let (thread, _) = client.result_drain("thread/start", json!({})).await;
+    let thread_id = thread["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    // Before the first turn the frame snapshot exists but holds no messages yet.
+    let (before, _) = client
+        .result_drain("thread/context/read", json!({ "threadId": thread_id }))
+        .await;
+    assert_eq!(before["frame"]["generation"], json!(0), "{before}");
+    assert_eq!(before["frame"]["messageCount"], json!(0), "{before}");
+    assert!(before["compactionMaxTokens"].is_null(), "{before}");
+
+    let (_, notes) = client
+        .result_drain(
+            "turn/start",
+            json!({ "threadId": thread_id, "input": [{ "type": "text", "text": "hi" }] }),
+        )
+        .await;
+    client
+        .wait_notification(notes, "turn/completed", |_| true)
+        .await;
+
+    let (ctx, _) = client
+        .result_drain("thread/context/read", json!({ "threadId": thread_id }))
+        .await;
+    let frame = &ctx["frame"];
+    assert!(frame["generation"].is_u64(), "{ctx}");
+    assert!(
+        frame["messageCount"].as_u64().expect("messageCount") > 0,
+        "{ctx}"
+    );
+    assert!(
+        frame["developerPrefixBytes"]
+            .as_u64()
+            .expect("developerPrefixBytes")
+            > 0
+    );
+    assert!(frame["toolsBytes"].as_u64().expect("toolsBytes") > 0);
+    // The window is the provider catalog entry of the thread's active model (the thread uses
+    // the configured default model); the threshold is the spawner's compaction override.
+    let cfg = env.reload();
+    let expected_window = ModelRouter::from_config(&cfg, ProviderRegistry::new())
+        .route_spec(&cfg.settings.model)
+        .expect("default model resolves")
+        .1
+        .context_window;
+    assert_eq!(ctx["contextWindowTokens"], json!(expected_window));
+    assert!(ctx["compactionMaxTokens"].is_null(), "{ctx}");
+
+    let (code, _) = client
+        .error_drain("thread/context/read", json!({ "threadId": "thr_missing" }))
+        .await;
+    assert_eq!(code, -32602);
+}
+
+#[tokio::test]
+async fn thread_usage_read_reports_cumulative_usage_after_turns() {
+    let env = spec_env();
+    let mut client = AppClient::connect(env.state.clone()).await;
+    let (thread, _) = client.result_drain("thread/start", json!({})).await;
+    let thread_id = thread["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    // Before any turn the counters are zero and the window matches `thread/context/read`.
+    let (usage, _) = client
+        .result_drain("thread/usage/read", json!({ "threadId": thread_id }))
+        .await;
+    for field in [
+        "inputTokens",
+        "cachedInputTokens",
+        "outputTokens",
+        "reasoningOutputTokens",
+        "totalTokens",
+    ] {
+        assert_eq!(usage["usage"][field], json!(0), "{usage}");
+    }
+    assert_eq!(usage["usage"]["costUsd"], json!(0.0), "{usage}");
+    let (ctx, _) = client
+        .result_drain("thread/context/read", json!({ "threadId": thread_id }))
+        .await;
+    assert_eq!(
+        usage["contextWindowTokens"], ctx["contextWindowTokens"],
+        "{usage}"
+    );
+    assert!(usage["contextWindowTokens"].as_u64().expect("window") > 0);
+
+    // The scripted driver reports 50 in / 25 cached / 10 out per response; the read
+    // surface carries the cumulative figures and matches the live usage notification.
+    let (_, notes) = client
+        .result_drain(
+            "turn/start",
+            json!({ "threadId": thread_id, "input": [{ "type": "text", "text": "hi" }] }),
+        )
+        .await;
+    let (completed, others) = client
+        .wait_notification(notes, "turn/completed", |_| true)
+        .await;
+    assert_eq!(completed["turn"]["status"], json!("completed"));
+    let (usage, _) = client
+        .result_drain("thread/usage/read", json!({ "threadId": thread_id }))
+        .await;
+    let first = &usage["usage"];
+    assert!(
+        first["inputTokens"].as_u64().expect("input") >= 50,
+        "{usage}"
+    );
+    assert!(
+        first["cachedInputTokens"].as_u64().expect("cached") >= 25,
+        "{usage}"
+    );
+    assert!(
+        first["outputTokens"].as_u64().expect("output") >= 10,
+        "{usage}"
+    );
+    assert!(
+        first["totalTokens"].as_u64().expect("total")
+            >= first["inputTokens"].as_u64().expect("input")
+                + first["outputTokens"].as_u64().expect("output"),
+        "{usage}"
+    );
+    assert!(first["costUsd"].as_f64().expect("cost") > 0.0, "{usage}");
+    let live = others
+        .iter()
+        .rev()
+        .find(|frame| frame["method"] == json!("thread/tokenUsage/updated"))
+        .expect("usage notification");
+    assert_eq!(
+        live["params"]["tokenUsage"]["total"]["inputTokens"], first["inputTokens"],
+        "{live}"
+    );
+    assert_eq!(
+        live["params"]["tokenUsage"]["total"]["outputTokens"], first["outputTokens"],
+        "{live}"
+    );
+
+    // A second turn adds to the same counters.
+    let (_, notes) = client
+        .result_drain(
+            "turn/start",
+            json!({ "threadId": thread_id, "input": [{ "type": "text", "text": "again" }] }),
+        )
+        .await;
+    client
+        .wait_notification(notes, "turn/completed", |_| true)
+        .await;
+    let (usage, _) = client
+        .result_drain("thread/usage/read", json!({ "threadId": thread_id }))
+        .await;
+    assert!(
+        usage["usage"]["inputTokens"].as_u64().expect("input")
+            > first["inputTokens"].as_u64().expect("input"),
+        "{usage}"
+    );
+
+    // An unloaded thread is refused.
+    let (code, _) = client
+        .error_drain("thread/usage/read", json!({ "threadId": "thr_missing" }))
+        .await;
+    assert_eq!(code, -32602);
+}
+
+#[tokio::test]
+async fn thread_approval_policy_set_persists_and_drives_the_session_mode() {
+    use tokio::sync::{Notify, Semaphore};
+
+    let tmp = TempDir::new().expect("tempdir");
+    // The first turn parks inside the driver so later prompts queue with the live mode.
+    let entered = Arc::new(Notify::new());
+    let permits = Arc::new(Semaphore::new(0));
+    let driver: Arc<dyn ProviderDriver> = Arc::new(ScriptedAppDriver::gated(
+        Vec::new(),
+        Arc::clone(&entered),
+        Arc::clone(&permits),
+    ));
+    let (state, _ws) = build_app_state_with(&tmp, driver, Arc::new(StaticMcpGateway));
+    let mut client = AppClient::connect(state).await;
+    let (thread, _) = client.result_drain("thread/start", json!({})).await;
+    let thread_id = thread["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+    let start = |text: &'static str, policy: Option<&'static str>| {
+        let mut params =
+            json!({ "threadId": thread_id, "input": [{ "type": "text", "text": text }] });
+        if let Some(policy) = policy {
+            params["approvalPolicy"] = json!(policy);
+        }
+        params
+    };
+
+    // The stored policy is echoed back and the session's mode follows it before the next
+    // turn: a prompt queued behind that turn records `auto` (workspace-write + `never`).
+    let (set, notes) = client
+        .result_drain(
+            "thread/approvalPolicy/set",
+            json!({ "threadId": thread_id, "approvalPolicy": "never" }),
+        )
+        .await;
+    assert_eq!(set, json!({ "approvalPolicy": "never" }), "{set}");
+    assert!(
+        notes
+            .iter()
+            .any(|frame| frame["method"] == json!("configWarning")),
+        "{notes:?}"
+    );
+    client.result_drain("turn/start", start("wait", None)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("turn reached the driver");
+    let (started, _) = client.result_drain("turn/start", start("two", None)).await;
+    assert_eq!(started["approvalPolicy"], json!("never"), "{started}");
+    let items = poll_queue(&mut client, &thread_id, |q| q.len() == 1).await;
+    assert_eq!(items[0]["mode"], json!("auto"), "{items:?}");
+
+    // Drain both turns so the runner is idle again (the mode is applied between steps).
+    permits.add_permits(2);
+    let mut completed = 0usize;
+    while completed < 2 {
+        let frame = client.next_frame().await;
+        if frame["method"] == json!("turn/completed") {
+            completed += 1;
+        }
+    }
+
+    // An explicit policy on a turn overrides and persists for the turns after it.
+    let (started, _) = client
+        .result_drain("turn/start", start("three", Some("on-request")))
+        .await;
+    assert_eq!(started["approvalPolicy"], json!("on-request"), "{started}");
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("third turn reached the driver");
+    let (started, _) = client.result_drain("turn/start", start("four", None)).await;
+    assert_eq!(started["approvalPolicy"], json!("on-request"), "{started}");
+    let items = poll_queue(&mut client, &thread_id, |q| q.len() == 1).await;
+    assert_eq!(items[0]["mode"], json!("build"), "{items:?}");
+
+    // Resuming the loaded thread reports its stored policy and reviewer.
+    let (resumed, _) = client
+        .result_drain("thread/resume", json!({ "threadId": thread_id }))
+        .await;
+    assert_eq!(resumed["approvalPolicy"], json!("on-request"), "{resumed}");
+    assert_eq!(resumed["approvalsReviewer"], json!("user"), "{resumed}");
+
+    // Unknown policies, a missing policy, and an unloaded thread are `-32602`.
+    let (code, message) = client
+        .error(
+            "thread/approvalPolicy/set",
+            json!({ "threadId": thread_id, "approvalPolicy": "on-failure" }),
+        )
+        .await;
+    assert_eq!(code, -32602, "{message}");
+    let (code, _) = client
+        .error(
+            "thread/approvalPolicy/set",
+            json!({ "threadId": thread_id }),
+        )
+        .await;
+    assert_eq!(code, -32602);
+    let (code, _) = client
+        .error(
+            "thread/approvalPolicy/set",
+            json!({ "threadId": "thr_missing", "approvalPolicy": "never" }),
+        )
+        .await;
+    assert_eq!(code, -32602);
+
+    // Drain the last two turns so the session ends cleanly.
+    permits.add_permits(2);
+    completed = 0;
+    while completed < 2 {
+        let frame = client.next_frame().await;
+        if frame["method"] == json!("turn/completed") {
+            completed += 1;
+        }
+    }
+}
+
+#[tokio::test]
+async fn memory_read_write_round_trip_and_refusals_leave_the_file_intact() {
+    let env = spec_env();
+    let mut client = AppClient::connect(env.state.clone()).await;
+    let project = env.workspace.join("mem-project");
+    std::fs::create_dir_all(&project).expect("mkdir project");
+
+    // No file yet: empty content and a deterministic path under the state directory.
+    let (read, _) = client
+        .result_drain("memory/read", json!({ "cwd": project }))
+        .await;
+    assert_eq!(read["content"], "", "{read}");
+    let path = std::path::PathBuf::from(read["path"].as_str().expect("path"));
+    assert!(path.starts_with(&env.state_dir), "{}", path.display());
+    assert!(!path.exists(), "{}", path.display());
+
+    let content = "- 2026-11-30: prefers tabs\n- 2026-11-30: uses ruff\n";
+    let (written, _) = client
+        .result_drain(
+            "memory/write",
+            json!({ "cwd": project, "content": content }),
+        )
+        .await;
+    assert_eq!(written["path"], json!(path.to_string_lossy()));
+    assert_eq!(written["bytes"], json!(content.len()));
+    let (read, _) = client
+        .result_drain("memory/read", json!({ "cwd": project }))
+        .await;
+    assert_eq!(read["path"], json!(path.to_string_lossy()));
+    assert_eq!(read["content"], content);
+
+    // A missing trailing newline is added so a later `--append` starts on its own line.
+    let (written, _) = client
+        .result_drain(
+            "memory/write",
+            json!({ "cwd": project, "content": "hello" }),
+        )
+        .await;
+    assert_eq!(written["bytes"], json!(6));
+    let (read, _) = client
+        .result_drain("memory/read", json!({ "cwd": project }))
+        .await;
+    assert_eq!(read["content"], "hello\n");
+
+    // Oversize content: `-32602` and the prior content is untouched.
+    let oversize = "x".repeat(MEMORY_FILE_LIMIT + 1);
+    let (code, message) = client
+        .error_drain(
+            "memory/write",
+            json!({ "cwd": project, "content": oversize }),
+        )
+        .await;
+    assert_eq!(code, -32602);
+    assert!(message.contains("memory file is full"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read file"),
+        "hello\n"
+    );
+
+    // Unwritable target (the memory directory path is occupied by a file): `-32603`.
+    let blocked = env.workspace.join("blocked-project");
+    std::fs::create_dir_all(&blocked).expect("mkdir blocked");
+    std::fs::create_dir_all(env.state_dir.join("memory")).expect("mkdir memory root");
+    std::fs::write(
+        env.state_dir.join("memory").join(memory_slug(&blocked)),
+        "not a directory",
+    )
+    .expect("block memory dir");
+    let (code, _) = client
+        .error_drain(
+            "memory/write",
+            json!({ "cwd": blocked, "content": "hello" }),
+        )
+        .await;
+    assert_eq!(code, -32603);
+    let (code, _) = client
+        .error_drain("memory/write", json!({ "cwd": blocked }))
+        .await;
+    assert_eq!(code, -32602, "missing `content`");
+
+    // Omitted `cwd` means the server's configured workspace.
+    let (read, _) = client.result_drain("memory/read", json!({})).await;
+    assert_eq!(
+        read["path"],
+        json!(
+            MemoryStore::open(&env.state_dir, &env.workspace)
+                .path()
+                .to_string_lossy()
+        )
+    );
+}
+
+#[tokio::test]
+async fn thread_goal_set_read_and_clear_follow_the_session_state() {
+    let env = spec_env();
+    let mut client = AppClient::connect(env.state.clone()).await;
+    let (thread, _) = client.result_drain("thread/start", json!({})).await;
+    let thread_id = thread["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    let (read, _) = client
+        .result_drain("thread/goal/read", json!({ "threadId": thread_id }))
+        .await;
+    assert!(read["goal"].is_null(), "{read}");
+
+    let (set, _) = client
+        .result_drain(
+            "thread/goal/set",
+            json!({ "threadId": thread_id, "condition": "  all tests green  " }),
+        )
+        .await;
+    assert_eq!(set["goal"], "all tests green");
+    // The runner applies the command asynchronously; poll the live state.
+    let mut applied = None;
+    for _ in 0..500 {
+        let (read, _) = client
+            .result_drain("thread/goal/read", json!({ "threadId": thread_id }))
+            .await;
+        if read["goal"] == json!("all tests green") {
+            applied = Some(read["goal"].clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(applied, Some(json!("all tests green")));
+
+    // Omitted condition clears it.
+    let (cleared, _) = client
+        .result_drain("thread/goal/set", json!({ "threadId": thread_id }))
+        .await;
+    assert!(cleared["goal"].is_null());
+    let mut cleared_state = false;
+    for _ in 0..500 {
+        let (read, _) = client
+            .result_drain("thread/goal/read", json!({ "threadId": thread_id }))
+            .await;
+        if read["goal"].is_null() {
+            cleared_state = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(cleared_state, "goal was not cleared");
+
+    let (code, _) = client
+        .error_drain(
+            "thread/goal/set",
+            json!({ "threadId": thread_id, "condition": 42 }),
+        )
+        .await;
+    assert_eq!(code, -32602);
+    let (code, _) = client
+        .error_drain("thread/goal/read", json!({ "threadId": "thr_missing" }))
+        .await;
+    assert_eq!(code, -32602);
+    let (code, _) = client
+        .error_drain(
+            "thread/goal/set",
+            json!({ "threadId": "thr_missing", "condition": "x" }),
+        )
+        .await;
+    assert_eq!(code, -32602);
+}
+
+#[tokio::test]
+async fn skills_reload_makes_a_new_project_skill_visible() {
+    let env = spec_env();
+    let mut client = AppClient::connect(env.state.clone()).await;
+    let (thread, _) = client.result_drain("thread/start", json!({})).await;
+    let thread_id = thread["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    let (list, _) = client.result_drain("skills/list", json!({})).await;
+    assert!(!skill_names(&list).iter().any(|n| n == "phase-two-skill"));
+
+    // A package dropped in after the server loaded its config stays invisible until reload.
+    let skill_dir = env
+        .workspace
+        .join(".agents")
+        .join("skills")
+        .join("phase-two-skill");
+    std::fs::create_dir_all(&skill_dir).expect("mkdir skill");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: phase-two-skill\ndescription: Phase two reload probe\n---\nProbe body.\n",
+    )
+    .expect("write SKILL.md");
+    let (stale, _) = client.result_drain("skills/list", json!({})).await;
+    assert!(!skill_names(&stale).iter().any(|n| n == "phase-two-skill"));
+
+    let (reloaded, _) = client
+        .result_drain("skills/reload", json!({ "threadId": thread_id }))
+        .await;
+    assert_eq!(reloaded, json!({}));
+    let (list, _) = client.result_drain("skills/list", json!({})).await;
+    let skill = list["data"][0]["skills"]
+        .as_array()
+        .expect("skills")
+        .iter()
+        .find(|s| s["name"] == "phase-two-skill")
+        .expect("reloaded skill is listed");
+    assert_eq!(skill["description"], "Phase two reload probe");
+    assert_eq!(skill["scope"], "repo");
+    // `project_root` is the canonical git root, so the listed path is canonical too.
+    let canonical_ws = std::fs::canonicalize(&env.workspace).expect("canonical ws");
+    assert_eq!(
+        skill["path"],
+        json!(
+            canonical_ws
+                .join(".agents/skills/phase-two-skill/SKILL.md")
+                .to_string_lossy()
+        )
+    );
+
+    let (code, _) = client
+        .error_drain("skills/reload", json!({ "threadId": "thr_missing" }))
+        .await;
+    assert_eq!(code, -32602);
 }

@@ -11,22 +11,25 @@ use base64::Engine as _;
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tekvra_config::{CURRENT_CONFIG_VERSION, ResolvedConfig, TekvraToml};
+use tekvra_config::{
+    CURRENT_CONFIG_VERSION, ProvidersToml, ResolvedConfig, TekvraToml, TrustStore,
+    canonicalize_or_clean, discover_skills,
+};
 use tekvra_core::{
     CompactionConfig, PluginToolExecutor, ReviewTarget, SessionBootstrap, SessionHandle,
     run_code_review, spawn_session,
 };
 use tekvra_protocol::codex_v2::{
-    CodexApprovalPolicy, CodexApprovalsReviewer, CodexFileUpdateChange, CodexItemExecutionStatus,
-    CodexReviewTarget, CodexSandboxMode, CodexSandboxPolicy, CodexThread, CodexThreadItem,
-    CodexThreadStatus, CodexTurn, CodexTurnStatus, CodexUserInput,
+    CodexApprovalPolicy, CodexApprovalsReviewer, CodexDynamicToolCallStatus, CodexFileUpdateChange,
+    CodexItemExecutionStatus, CodexReviewTarget, CodexSandboxMode, CodexSandboxPolicy, CodexThread,
+    CodexThreadItem, CodexThreadStatus, CodexTurn, CodexTurnStatus, CodexUserInput,
     CommandExecutionRequestApprovalParams, FileChangeRequestApprovalParams, InitializeParams,
     InitializeResponse, JsonRpcErrorBody, JsonRpcErrorResponse, JsonRpcId, JsonRpcNotification,
     JsonRpcRequest, JsonRpcResponse, ToolRequestUserInputParams, ToolUserInputQuestion,
     map_codex_policy,
 };
 use tekvra_protocol::{
-    ApprovalResolution, GrantLifetime, InputDeliveryMode, PermissionMode, RevertScope,
+    ApprovalResolution, GrantLifetime, InputDeliveryMode, PermissionMode, QueueEdit, RevertScope,
     SessionCommand, SessionEvent, ToolOutput,
 };
 use tekvra_providers::{
@@ -38,7 +41,9 @@ use tekvra_storage::{
     RolloutLog, SessionSummary, StateIndex, StorageError, WorkspaceSnapshotStore,
     snapshots::resolve_turn_id,
 };
-use tekvra_tools::{McpAuthStatus, McpGateway, PtyCommandRequest, PtySessionManager};
+use tekvra_tools::{
+    McpAuthStatus, McpGateway, MemoryStore, PtyCommandRequest, PtySessionManager, ToolsError,
+};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
@@ -71,6 +76,11 @@ struct LoadedThread {
     thread: CodexThread,
     approval_policy: CodexApprovalPolicy,
     approvals_reviewer: CodexApprovalsReviewer,
+    /// Sandbox requested at `thread/start`/`turn/start`; re-applied whenever the stored
+    /// approval policy is pushed to the session so the policy change keeps the sandbox.
+    sandbox_mode: CodexSandboxMode,
+    /// Turn-level sandbox policy when one was given; takes precedence over `sandbox_mode`.
+    sandbox_policy: Option<CodexSandboxPolicy>,
     model: String,
 }
 
@@ -267,6 +277,18 @@ impl JsonRpcConnection {
             platform_os: std::env::consts::OS.to_string(),
             user_agent: format!("tekvra/{}", env!("CARGO_PKG_VERSION")),
         };
+        // Config diagnostics collected while loading (withheld untrusted-project assets,
+        // migrations) surface once a client is listening. The shell spawns a fresh child
+        // per connection, so these fire once per backend lifetime.
+        for notice in &cfg.notices {
+            self.emit_notification(
+                "configWarning",
+                json!({
+                    "summary": notice.message,
+                    "details": format!("({})", notice.code),
+                }),
+            );
+        }
         serde_json::to_value(resp).map_err(|e| (-32603, e.to_string()))
     }
 
@@ -287,10 +309,17 @@ impl JsonRpcConnection {
             "thread/unarchive" => self.rpc_thread_archive(params, false),
             "thread/rollback" => self.rpc_thread_rollback(params).await,
             "thread/compact/start" => self.rpc_thread_compact_start(params).await,
+            "thread/context/read" => self.rpc_thread_context_read(params),
+            "thread/goal/set" => self.rpc_thread_goal_set(params).await,
+            "thread/goal/read" => self.rpc_thread_goal_read(params),
+            "thread/usage/read" => self.rpc_thread_usage_read(params),
+            "thread/approvalPolicy/set" => self.rpc_thread_approval_policy_set(params).await,
             "thread/name/set" => self.rpc_thread_set_name(params),
             "turn/start" => self.rpc_turn_start(params).await,
             "turn/steer" => self.rpc_turn_steer(params).await,
             "turn/interrupt" => self.rpc_turn_interrupt(params).await,
+            "turn/queue/list" => self.rpc_turn_queue_list(params),
+            "turn/queue/edit" => self.rpc_turn_queue_edit(params).await,
             "review/start" => self.rpc_review_start(params).await,
             "command/exec" => self.rpc_command_exec(params).await,
             "command/exec/write" => self.rpc_command_exec_write(params).await,
@@ -299,15 +328,20 @@ impl JsonRpcConnection {
             "model/list" => self.rpc_model_list(),
             "modelProvider/list" => self.rpc_provider_list(),
             "skills/list" => self.rpc_skills_list(),
+            "skills/reload" => self.rpc_skills_reload(params).await,
             "mcpServerStatus/list" => self.rpc_mcp_status_list(),
             "mcpServer/oauth/login" => self.rpc_mcp_oauth_login(params).await,
             "config/read" => self.rpc_config_read(),
             "config/value/write" => self.rpc_config_write_single(params),
             "config/batchWrite" => self.rpc_config_write_batch(params),
+            "project/trust/read" => self.rpc_project_trust_read(params),
+            "project/trust/set" => self.rpc_project_trust_set(params),
             "account/read" => self.rpc_account_read(),
             "account/login/start" => self.rpc_account_login_start(params).await,
             "account/logout" => self.rpc_account_logout(params),
             "account/rateLimits/read" => self.rpc_account_rate_limits(),
+            "memory/read" => self.rpc_memory_read(params),
+            "memory/write" => self.rpc_memory_write(params),
             "fuzzyFileSearch" => self.rpc_fuzzy_file_search(params),
             other => Err((-32601, format!("Method not found: `{other}`"))),
         }
@@ -381,6 +415,8 @@ impl JsonRpcConnection {
                     thread: codex_thread.clone(),
                     approval_policy: approval_policy.clone(),
                     approvals_reviewer: reviewer,
+                    sandbox_mode: sandbox,
+                    sandbox_policy: None,
                     model: raw_model.clone(),
                 },
             );
@@ -406,35 +442,78 @@ impl JsonRpcConnection {
         let thread_id = req_str(&params, "threadId")?;
         let sandbox = parse_opt_field::<CodexSandboxMode>(&params, "sandbox")
             .unwrap_or(CodexSandboxMode::WorkspaceWrite);
-        let approval_policy =
-            parse_opt_field::<CodexApprovalPolicy>(&params, "approvalPolicy").unwrap_or_default();
-        let reviewer = parse_opt_field::<CodexApprovalsReviewer>(&params, "approvalsReviewer")
-            .unwrap_or_default();
+        let requested_policy = parse_opt_field::<CodexApprovalPolicy>(&params, "approvalPolicy");
+        let requested_reviewer =
+            parse_opt_field::<CodexApprovalsReviewer>(&params, "approvalsReviewer");
+        let approval_policy = requested_policy.clone().unwrap_or_default();
+        let reviewer = requested_reviewer.unwrap_or_default();
         let mapped = map_codex_policy(Some(sandbox), None, Some(&approval_policy), Some(reviewer));
+
+        // Already loaded: the request's policy applies in place (as `turn/start` would) and
+        // the reply reports the thread's effective policy and reviewer.
+        let override_requested = requested_policy.is_some() || requested_reviewer.is_some();
+        let loaded = {
+            let mut map = self
+                .state
+                .loaded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.get_mut(&thread_id).map(|entry| {
+                if let Some(ap) = &requested_policy {
+                    entry.approval_policy = ap.clone();
+                }
+                if let Some(rv) = requested_reviewer {
+                    entry.approvals_reviewer = rv;
+                }
+                let (provider_id, raw_model) = split_model_spec(&entry.model);
+                (
+                    entry.handle.clone(),
+                    entry.approval_policy.clone(),
+                    entry.approvals_reviewer,
+                    entry.sandbox_mode,
+                    entry.sandbox_policy.clone(),
+                    entry.thread.clone(),
+                    provider_id,
+                    raw_model,
+                )
+            })
+        };
+        if let Some((
+            handle,
+            policy,
+            effective_reviewer,
+            sandbox_mode,
+            sandbox_policy,
+            thread,
+            provider_id,
+            raw_model,
+        )) = loaded
+        {
+            if override_requested {
+                self.apply_thread_policy(
+                    &handle,
+                    sandbox_mode,
+                    sandbox_policy.as_ref(),
+                    &policy,
+                    effective_reviewer,
+                )
+                .await?;
+            }
+            let cwd = thread.cwd.clone();
+            return Ok(json!({
+                "approvalPolicy": policy,
+                "approvalsReviewer": effective_reviewer,
+                "cwd": cwd,
+                "model": raw_model,
+                "modelProvider": provider_id,
+                "sandbox": sandbox_policy_from_mode(sandbox_mode),
+                "thread": thread,
+            }));
+        }
 
         if let Some(w) = mapped.warning {
             self.emit_notification("configWarning", serde_json::to_value(w).unwrap_or_default());
         }
-
-        if let Some(existing) = self
-            .state
-            .loaded
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&thread_id)
-        {
-            let (provider_id, raw_model) = split_model_spec(&existing.model);
-            return Ok(json!({
-                "approvalPolicy": approval_policy,
-                "approvalsReviewer": reviewer,
-                "cwd": existing.thread.cwd,
-                "model": raw_model,
-                "modelProvider": provider_id,
-                "sandbox": sandbox_policy_from_mode(sandbox),
-                "thread": existing.thread,
-            }));
-        }
-
         let cfg_snapshot = self
             .state
             .config
@@ -482,6 +561,8 @@ impl JsonRpcConnection {
                     thread: codex_thread.clone(),
                     approval_policy: approval_policy.clone(),
                     approvals_reviewer: reviewer,
+                    sandbox_mode: sandbox,
+                    sandbox_policy: None,
                     model: raw_model.clone(),
                 },
             );
@@ -594,6 +675,8 @@ impl JsonRpcConnection {
                     thread: forked_thread.clone(),
                     approval_policy: CodexApprovalPolicy::default(),
                     approvals_reviewer: CodexApprovalsReviewer::User,
+                    sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+                    sandbox_policy: None,
                     model: raw_model.clone(),
                 },
             );
@@ -730,6 +813,152 @@ impl JsonRpcConnection {
         Ok(json!({}))
     }
 
+    /// `thread/context/read`: the three inputs of the TUI's `/context` overlay — the active
+    /// model's context window from the provider catalog (`null` for an unknown provider), the
+    /// latest frame snapshot (`messageCount` is `0` until the first turn), and the compaction
+    /// override the session was spawned with.
+    fn rpc_thread_context_read(&self, params: Value) -> Result<Value, (i64, String)> {
+        let thread_id = req_str(&params, "threadId")?;
+        let handle = self.lookup_handle(&thread_id)?;
+        let snap = handle.state_snapshot();
+        let context_window_tokens = self
+            .state
+            .router
+            .route_spec(&snap.active_model)
+            .ok()
+            .map(|(_, caps)| caps.context_window);
+        let frame = snap.last_frame_snapshot.map(|f| {
+            json!({
+                "generation": f.generation,
+                "developerPrefixBytes": f.developer_prefix_bytes,
+                "toolsBytes": f.tools_bytes,
+                "messageCount": f.message_count,
+            })
+        });
+        Ok(json!({
+            "contextWindowTokens": context_window_tokens,
+            "frame": frame,
+            "compactionMaxTokens": loaded_compaction_config().max_estimated_tokens_override,
+        }))
+    }
+
+    /// `thread/goal/set`: forwards `SetGoal` to the session; the runner applies it
+    /// asynchronously, so the reply echoes the requested condition and `thread/goal/read`
+    /// reports the applied value.
+    async fn rpc_thread_goal_set(&self, params: Value) -> Result<Value, (i64, String)> {
+        let thread_id = req_str(&params, "threadId")?;
+        let condition = match params.get("condition") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            Some(_) => return Err((-32602, "`condition` must be a string or null".to_string())),
+        };
+        let handle = self.lookup_handle(&thread_id)?;
+        handle
+            .send(SessionCommand::SetGoal {
+                condition: condition.clone(),
+            })
+            .await
+            .map_err(|e| (-32603, e.to_string()))?;
+        Ok(json!({ "goal": condition }))
+    }
+
+    /// `thread/goal/read`: the live goal from the session's runtime state.
+    fn rpc_thread_goal_read(&self, params: Value) -> Result<Value, (i64, String)> {
+        let thread_id = req_str(&params, "threadId")?;
+        let handle = self.lookup_handle(&thread_id)?;
+        Ok(json!({ "goal": handle.state_snapshot().goal }))
+    }
+
+    /// `thread/usage/read`: the loaded session's cumulative token and cost usage next to the
+    /// active model's context window — the same figures `thread/tokenUsage/updated` totals.
+    fn rpc_thread_usage_read(&self, params: Value) -> Result<Value, (i64, String)> {
+        let thread_id = req_str(&params, "threadId")?;
+        let handle = self.lookup_handle(&thread_id)?;
+        let snap = handle.state_snapshot();
+        let usage = snap.cumulative_usage;
+        Ok(json!({
+            "usage": {
+                "inputTokens": usage.input_tokens,
+                "cachedInputTokens": usage.cached_input_tokens,
+                "outputTokens": usage.output_tokens,
+                "reasoningOutputTokens": usage.reasoning_tokens,
+                "totalTokens": usage.input_tokens + usage.output_tokens,
+                "costUsd": usage.cost_usd,
+            },
+            "contextWindowTokens": snap.context_window,
+        }))
+    }
+
+    /// `thread/approvalPolicy/set`: stores `approvalPolicy` on the loaded thread so later
+    /// `turn/start`s without their own policy keep it, and pushes the mapped permission mode
+    /// to the session right away under the thread's remembered sandbox and reviewer.
+    async fn rpc_thread_approval_policy_set(&self, params: Value) -> Result<Value, (i64, String)> {
+        let thread_id = req_str(&params, "threadId")?;
+        let policy: CodexApprovalPolicy =
+            serde_json::from_value(params.get("approvalPolicy").cloned().ok_or_else(|| {
+                (
+                    -32602,
+                    "Invalid params: missing `approvalPolicy`".to_string(),
+                )
+            })?)
+            .map_err(|err| (-32602, format!("invalid `approvalPolicy`: {err}")))?;
+        let (handle, reviewer, sandbox_mode, sandbox_policy) = {
+            let mut map = self
+                .state
+                .loaded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = map
+                .get_mut(&thread_id)
+                .ok_or_else(|| (-32602, format!("thread `{thread_id}` is not loaded")))?;
+            entry.approval_policy = policy.clone();
+            (
+                entry.handle.clone(),
+                entry.approvals_reviewer,
+                entry.sandbox_mode,
+                entry.sandbox_policy.clone(),
+            )
+        };
+        self.apply_thread_policy(
+            &handle,
+            sandbox_mode,
+            sandbox_policy.as_ref(),
+            &policy,
+            reviewer,
+        )
+        .await?;
+        Ok(json!({ "approvalPolicy": policy }))
+    }
+
+    /// Maps a thread's sandbox, approval policy, and reviewer onto a permission mode and
+    /// pushes it to the session, forwarding the mapper's `configWarning` when present.
+    async fn apply_thread_policy(
+        &self,
+        handle: &SessionHandle,
+        sandbox_mode: CodexSandboxMode,
+        sandbox_policy: Option<&CodexSandboxPolicy>,
+        policy: &CodexApprovalPolicy,
+        reviewer: CodexApprovalsReviewer,
+    ) -> Result<(), (i64, String)> {
+        let mapped = map_codex_policy(
+            Some(sandbox_mode),
+            sandbox_policy,
+            Some(policy),
+            Some(reviewer),
+        );
+        handle
+            .send(SessionCommand::SetMode { mode: mapped.mode })
+            .await
+            .map_err(|e| (-32603, e.to_string()))?;
+        if let Some(w) = mapped.warning {
+            self.emit_notification("configWarning", serde_json::to_value(w).unwrap_or_default());
+        }
+        Ok(())
+    }
+
     /// `account/rateLimits/read`: live multi-account quota snapshot from the
     /// active provider driver (empty `accounts` list for deterministic drivers).
     fn rpc_account_rate_limits(&self) -> Result<Value, (i64, String)> {
@@ -803,6 +1032,47 @@ impl JsonRpcConnection {
         }))
     }
 
+    /// Opens the project memory store for a `memory/*` request: `cwd` defaults to the
+    /// server's configured workspace exactly as `thread/start` does.
+    fn memory_store(&self, params: &Value) -> Result<MemoryStore, (i64, String)> {
+        let cfg = self
+            .state
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cwd = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map_or_else(|| cfg.cwd.clone(), PathBuf::from);
+        Ok(MemoryStore::open(&cfg.paths.state_dir, &cwd))
+    }
+
+    /// `memory/read`: path and full content of the project `MEMORY.md` the `tekvra memory`
+    /// command uses (empty content when the file does not exist yet).
+    fn rpc_memory_read(&self, params: Value) -> Result<Value, (i64, String)> {
+        let store = self.memory_store(&params)?;
+        Ok(json!({ "path": store.path(), "content": store.load() }))
+    }
+
+    /// `memory/write`: replaces the memory file under the same size cap as `append`; a cap
+    /// violation (`-32602`) or I/O failure (`-32603`) leaves the existing file unchanged.
+    fn rpc_memory_write(&self, params: Value) -> Result<Value, (i64, String)> {
+        let content: String = params
+            .get("content")
+            .cloned()
+            .ok_or_else(|| (-32602, "missing `content`".to_string()))
+            .and_then(|v| {
+                serde_json::from_value(v)
+                    .map_err(|_| (-32602, "`content` must be a string".to_string()))
+            })?;
+        let store = self.memory_store(&params)?;
+        let bytes = store.write(&content).map_err(|e| match e {
+            ToolsError::InvalidInput { .. } => (-32602, e.to_string()),
+            _ => (-32603, e.to_string()),
+        })?;
+        Ok(json!({ "path": store.path(), "bytes": bytes }))
+    }
+
     fn rpc_thread_set_name(&self, params: Value) -> Result<Value, (i64, String)> {
         let thread_id = req_str(&params, "threadId")?;
         let name = req_str(&params, "name")?;
@@ -838,7 +1108,11 @@ impl JsonRpcConnection {
         let approval_policy = parse_opt_field::<CodexApprovalPolicy>(&params, "approvalPolicy");
         let reviewer = parse_opt_field::<CodexApprovalsReviewer>(&params, "approvalsReviewer");
 
-        let handle = {
+        // Overrides become the thread's remembered policy; a turn without them keeps whatever
+        // `thread/approvalPolicy/set` or an earlier turn stored.
+        let override_requested =
+            sandbox_policy.is_some() || approval_policy.is_some() || reviewer.is_some();
+        let (handle, policy, effective_reviewer, sandbox_mode, sandbox_policy) = {
             let mut map = self
                 .state
                 .loaded
@@ -853,26 +1127,27 @@ impl JsonRpcConnection {
             if let Some(rv) = reviewer {
                 entry.approvals_reviewer = rv;
             }
-            entry.handle.clone()
+            if let Some(sp) = &sandbox_policy {
+                entry.sandbox_policy = Some(sp.clone());
+            }
+            (
+                entry.handle.clone(),
+                entry.approval_policy.clone(),
+                entry.approvals_reviewer,
+                entry.sandbox_mode,
+                entry.sandbox_policy.clone(),
+            )
         };
 
-        if sandbox_policy.is_some() || approval_policy.is_some() || reviewer.is_some() {
-            let mapped = map_codex_policy(
-                None,
+        if override_requested {
+            self.apply_thread_policy(
+                &handle,
+                sandbox_mode,
                 sandbox_policy.as_ref(),
-                approval_policy.as_ref(),
-                reviewer,
-            );
-            handle
-                .send(SessionCommand::SetMode { mode: mapped.mode })
-                .await
-                .map_err(|e| (-32603, e.to_string()))?;
-            if let Some(w) = mapped.warning {
-                self.emit_notification(
-                    "configWarning",
-                    serde_json::to_value(w).unwrap_or_default(),
-                );
-            }
+                &policy,
+                effective_reviewer,
+            )
+            .await?;
         }
 
         if let Some(model_override) = params.get("model").and_then(Value::as_str) {
@@ -903,7 +1178,7 @@ impl JsonRpcConnection {
             .await
             .map_err(|e| (-32603, e.to_string()))?;
 
-        Ok(json!({ "turn": turn_stub }))
+        Ok(json!({ "turn": turn_stub, "approvalPolicy": policy }))
     }
 
     async fn rpc_turn_steer(&self, params: Value) -> Result<Value, (i64, String)> {
@@ -933,6 +1208,38 @@ impl JsonRpcConnection {
         let handle = self.lookup_handle(&thread_id)?;
         handle
             .send(SessionCommand::InterruptTurn)
+            .await
+            .map_err(|e| (-32603, e.to_string()))?;
+        Ok(json!({}))
+    }
+
+    /// `turn/queue/list`: the loaded thread's live message queue in order.
+    fn rpc_turn_queue_list(&self, params: Value) -> Result<Value, (i64, String)> {
+        let thread_id = req_str(&params, "threadId")?;
+        let handle = self.lookup_handle(&thread_id)?;
+        Ok(json!({ "data": handle.queue() }))
+    }
+
+    /// `turn/queue/edit`: applies one [`QueueEdit`]. The target id is checked against the
+    /// live queue first so an unknown prompt answers `-32602`; the session would otherwise
+    /// only report it asynchronously as a `configWarning`.
+    async fn rpc_turn_queue_edit(&self, params: Value) -> Result<Value, (i64, String)> {
+        let thread_id = req_str(&params, "threadId")?;
+        let edit_value = params
+            .get("edit")
+            .cloned()
+            .ok_or_else(|| (-32602, "missing `edit`".to_string()))?;
+        let edit: QueueEdit = serde_json::from_value(edit_value)
+            .map_err(|e| (-32602, format!("invalid `edit`: {e}")))?;
+        let handle = self.lookup_handle(&thread_id)?;
+        if let Some(id) = queue_edit_target(&edit) {
+            let known = handle.queue().iter().any(|q| q.id == id);
+            if !known {
+                return Err((-32602, format!("queue prompt `{id}` is not queued")));
+            }
+        }
+        handle
+            .send(SessionCommand::EditQueue { edit })
             .await
             .map_err(|e| (-32603, e.to_string()))?;
         Ok(json!({}))
@@ -1197,6 +1504,41 @@ impl JsonRpcConnection {
         }))
     }
 
+    /// `skills/reload`: forwards `RefreshSkills` to the loaded thread (core rediscovers into
+    /// its runner config and injects the roster into the next turn) and rediscovers into the
+    /// server's config copy, which `skills/list` reads.
+    async fn rpc_skills_reload(&self, params: Value) -> Result<Value, (i64, String)> {
+        let thread_id = req_str(&params, "threadId")?;
+        let handle = self.lookup_handle(&thread_id)?;
+        handle
+            .send(SessionCommand::RefreshSkills)
+            .await
+            .map_err(|e| (-32603, e.to_string()))?;
+        self.rediscover_skills();
+        Ok(json!({}))
+    }
+
+    /// Replaces `config.skills` with a fresh `discover_skills` run over the same inputs core's
+    /// `RefreshSkills` uses (global dir, home, project root, folder trust). An unreadable trust
+    /// store keeps the current roster, as core does.
+    fn rediscover_skills(&self) {
+        let mut cfg = self
+            .state
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(trust) = TrustStore::load(&cfg.paths.state_dir) else {
+            return;
+        };
+        cfg.skills = discover_skills(
+            &cfg.paths.global_config_dir,
+            cfg.paths.home_dir.as_deref(),
+            &cfg.project_root,
+            trust.is_trusted(&cfg.project_root),
+        )
+        .skills;
+    }
+
     fn rpc_mcp_status_list(&self) -> Result<Value, (i64, String)> {
         let cfg = self
             .state
@@ -1452,10 +1794,12 @@ impl JsonRpcConnection {
         let key_path = req_str(&params, "keyPath")?;
         let value = params.get("value").cloned().unwrap_or(Value::Null);
         let merge_strategy = parse_merge_strategy(params.get("mergeStrategy"))?;
+        let file = parse_config_file(params.get("file"))?;
         self.apply_config_edits(&[ConfigEdit {
             key_path,
             value,
             merge_strategy,
+            file,
         }])
     }
 
@@ -1480,74 +1824,140 @@ impl JsonRpcConnection {
                 })?;
             let value = item.get("value").cloned().unwrap_or(Value::Null);
             let merge_strategy = parse_merge_strategy(item.get("mergeStrategy"))?;
+            let file = parse_config_file(item.get("file"))?;
             edits.push(ConfigEdit {
                 key_path,
                 value,
                 merge_strategy,
+                file,
             });
         }
         self.apply_config_edits(&edits)
     }
 
+    /// Applies `edits` to `tekvra.toml` and/or `providers.toml` in the global configuration
+    /// directory. Every document is read, edited, and validated before the first write, so a
+    /// bad edit in a batch touching both files leaves both untouched.
     fn apply_config_edits(&self, edits: &[ConfigEdit]) -> Result<Value, (i64, String)> {
         let mut cfg = self
             .state
             .config
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let file_path = cfg.paths.global_config_dir.join("tekvra.toml");
-        let response = json!({
-            "filePath": file_path.to_string_lossy(),
-            "status": "ok",
-            "version": CURRENT_CONFIG_VERSION.to_string(),
-        });
+        let tekvra_path = cfg.paths.global_config_dir.join("tekvra.toml");
+        let providers_path = cfg.paths.global_config_dir.join("providers.toml");
         if edits.is_empty() {
-            return Ok(response);
+            return Ok(config_write_response(&[], &tekvra_path));
         }
-        let existing = match fs::read_to_string(&file_path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                format!("version = {CURRENT_CONFIG_VERSION}\n")
+
+        let mut writes: Vec<(PathBuf, String)> = Vec::new();
+        let mut live_model: Option<String> = None;
+        for (file, path) in [
+            (ConfigFile::Tekvra, &tekvra_path),
+            (ConfigFile::Providers, &providers_path),
+        ] {
+            let file_edits = edits
+                .iter()
+                .filter(|edit| edit.file == file)
+                .collect::<Vec<_>>();
+            if file_edits.is_empty() {
+                continue;
             }
-            Err(err) => {
-                return Err((
-                    -32603,
-                    format!("failed I/O on `{}`: {err}", file_path.display()),
-                ));
+            let mut doc = read_config_document(path)?;
+            for edit in &file_edits {
+                let value = json_to_toml_value(&edit.value, &edit.key_path)?;
+                apply_document_edit(&mut doc, &edit.key_path, value, edit.merge_strategy)?;
             }
-        };
-        let mut doc = existing.parse::<toml_edit::DocumentMut>().map_err(|err| {
-            (
-                -32603,
-                format!("invalid TOML in `{}`: {err}", file_path.display()),
-            )
-        })?;
-        for edit in edits {
-            let value = json_to_toml_value(&edit.value, &edit.key_path)?;
-            apply_document_edit(&mut doc, &edit.key_path, value, edit.merge_strategy)?;
+            let serialized = doc.to_string();
+            let key_list = file_edits
+                .iter()
+                .map(|edit| edit.key_path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            match file {
+                ConfigFile::Tekvra => {
+                    let validated = toml::from_str::<TekvraToml>(&serialized).map_err(|err| {
+                        (
+                            -32602,
+                            format!("invalid configuration for `{key_list}`: {err}"),
+                        )
+                    })?;
+                    if file_edits.iter().any(|edit| edit.key_path == "model") {
+                        live_model = Some(validated.model);
+                    }
+                }
+                ConfigFile::Providers => {
+                    toml::from_str::<ProvidersToml>(&serialized).map_err(|err| {
+                        (
+                            -32602,
+                            format!(
+                                "invalid configuration for `{key_list}` in `{}`: {err}",
+                                path.display()
+                            ),
+                        )
+                    })?;
+                }
+            }
+            writes.push((path.clone(), serialized));
         }
-        let serialized = doc.to_string();
-        let key_list = edits
-            .iter()
-            .map(|edit| edit.key_path.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let validated = toml::from_str::<TekvraToml>(&serialized).map_err(|err| {
-            (
+
+        for (path, contents) in &writes {
+            write_atomic_preserving(path, contents)
+                .map_err(|err| (-32603, format!("failed I/O on `{}`: {err}", path.display())))?;
+        }
+        // Only the default model is read live by this process; provider accounts are read by
+        // the driver at startup, so `providers.toml` edits apply after a backend restart.
+        if let Some(model) = live_model {
+            cfg.settings.model = model;
+        }
+        Ok(config_write_response(&writes, &tekvra_path))
+    }
+
+    /// `project/trust/read`: whether `cwd` (or an ancestor) is in the trust store the
+    /// configuration loader consults, so a client can prompt before the backend starts there.
+    fn rpc_project_trust_read(&self, params: Value) -> Result<Value, (i64, String)> {
+        let cwd = PathBuf::from(req_str(&params, "cwd")?);
+        let state_dir = self
+            .state
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .paths
+            .state_dir
+            .clone();
+        let store = TrustStore::load(&state_dir)
+            .map_err(|err| (-32603, format!("failed to load the trust store: {err}")))?;
+        Ok(trust_status(&store, &cwd))
+    }
+
+    /// `project/trust/set`: grants or revokes trust for the canonical `cwd`, persisting the
+    /// decision for the next configuration load (a backend started in that directory).
+    fn rpc_project_trust_set(&self, params: Value) -> Result<Value, (i64, String)> {
+        let cwd = PathBuf::from(req_str(&params, "cwd")?);
+        let Some(trusted) = params.get("trusted").and_then(Value::as_bool) else {
+            return Err((
                 -32602,
-                format!("invalid configuration for `{key_list}`: {err}"),
-            )
-        })?;
-        write_atomic_preserving(&file_path, &serialized).map_err(|err| {
-            (
-                -32603,
-                format!("failed I/O on `{}`: {err}", file_path.display()),
-            )
-        })?;
-        if edits.iter().any(|edit| edit.key_path == "model") {
-            cfg.settings.model = validated.model;
-        }
-        Ok(response)
+                "Invalid params: `trusted` must be a boolean".to_string(),
+            ));
+        };
+        let state_dir = self
+            .state
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .paths
+            .state_dir
+            .clone();
+        let mut store = TrustStore::load(&state_dir)
+            .map_err(|err| (-32603, format!("failed to load the trust store: {err}")))?;
+        let canonical = canonicalize_or_clean(&cwd);
+        let persisted = if trusted {
+            store.grant_trust(&canonical).map(|_| ())
+        } else {
+            store.revoke_trust(&canonical).map(|_| ())
+        };
+        persisted.map_err(|err| (-32603, format!("failed to persist the trust store: {err}")))?;
+        Ok(trust_status(&store, &cwd))
     }
 
     fn rpc_account_read(&self) -> Result<Value, (i64, String)> {
@@ -1821,7 +2231,7 @@ impl JsonRpcConnection {
             router: self.state.router.clone(),
             driver: Arc::clone(&self.state.driver),
             state_index: Some(Arc::clone(&self.state.state_index)),
-            compaction: CompactionConfig::default(),
+            compaction: loaded_compaction_config(),
             mcp_gateway: self.state.mcp_gateway.clone(),
             plugin_executor: self.state.plugin_executor.clone(),
             extra_plugin_tools: self.state.extra_plugin_tools.clone(),
@@ -2043,6 +2453,21 @@ impl JsonRpcConnection {
                                     "total": breakdown,
                                     "remainingBudget": remaining_budget,
                                 }
+                            }),
+                        );
+                    }
+                    SessionEvent::QueueUpdated {
+                        thread_id,
+                        items,
+                        change,
+                    } => {
+                        emit_notif_raw(
+                            &out_tx,
+                            "turn/queue/updated",
+                            json!({
+                                "threadId": thread_id,
+                                "items": items,
+                                "change": change,
                             }),
                         );
                     }
@@ -2322,6 +2747,24 @@ fn emit_notif_raw(out_tx: &mpsc::UnboundedSender<String>, method: &str, params: 
     }
 }
 
+/// Compaction settings every loaded session runs with; `thread/context/read` reports the
+/// same override so the two never drift.
+fn loaded_compaction_config() -> CompactionConfig {
+    CompactionConfig::default()
+}
+
+/// Prompt id a [`QueueEdit`] targets; `None` for `release_held`, which has no single target.
+fn queue_edit_target(edit: &QueueEdit) -> Option<&str> {
+    match edit {
+        QueueEdit::Edit { id, .. }
+        | QueueEdit::Move { id, .. }
+        | QueueEdit::Remove { id }
+        | QueueEdit::SetHeld { id, .. }
+        | QueueEdit::SendNow { id } => Some(id),
+        QueueEdit::ReleaseHeld => None,
+    }
+}
+
 fn stub_thread_item(item_id: &str, kind: &str) -> CodexThreadItem {
     match kind {
         "reasoning" => CodexThreadItem::Reasoning {
@@ -2349,12 +2792,26 @@ fn stub_thread_item(item_id: &str, kind: &str) -> CodexThreadItem {
     }
 }
 
+/// Builds the `item/completed` thread item for a finished core item.
+///
+/// `ToolOutput::TodoList` becomes a Codex-native `dynamicToolCall` (`tool: "todo_write"`, the
+/// whole list under `arguments.todos`) instead of a plain `agentMessage`. `item/started` for the
+/// same item stays the generic `commandExecution` stub from [`stub_thread_item`] because core's
+/// start event reports only `tool_call`, so the item type flips at completion the way
+/// `fileChange` already does.
 fn completed_thread_item(
     item_id: &str,
     text: &str,
     tool_output: Option<&ToolOutput>,
 ) -> CodexThreadItem {
     match tool_output {
+        Some(ToolOutput::TodoList { todos }) => CodexThreadItem::DynamicToolCall {
+            id: item_id.to_string(),
+            tool: "todo_write".to_string(),
+            arguments: json!({ "todos": todos }),
+            status: CodexDynamicToolCallStatus::Completed,
+            success: Some(true),
+        },
         Some(ToolOutput::Terminal {
             command,
             exit_code,
@@ -2453,11 +2910,45 @@ enum MergeStrategy {
     Upsert,
 }
 
+/// `project/trust/*` result: the store's verdict for `cwd` with its canonical path.
+fn trust_status(store: &TrustStore, cwd: &Path) -> Value {
+    let trusted = store.is_trusted(cwd);
+    json!({
+        "trusted": trusted,
+        "status": if trusted { "trusted" } else { "untrusted" },
+        "cwd": canonicalize_or_clean(cwd).to_string_lossy(),
+    })
+}
+
+/// Configuration document a `config/value/write`-style edit targets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfigFile {
+    /// `tekvra.toml` (the default when `file` is absent).
+    Tekvra,
+    /// `providers.toml`.
+    Providers,
+}
+
+fn parse_config_file(value: Option<&Value>) -> Result<ConfigFile, (i64, String)> {
+    match value {
+        None | Some(Value::Null) => Ok(ConfigFile::Tekvra),
+        Some(Value::String(name)) if name == "tekvra" => Ok(ConfigFile::Tekvra),
+        Some(Value::String(name)) if name == "providers" => Ok(ConfigFile::Providers),
+        Some(other) => Err((
+            -32602,
+            format!(
+                "Invalid params: unsupported `file` `{other}`; expected `tekvra` or `providers`"
+            ),
+        )),
+    }
+}
+
 /// One validated `config/value/write`-style edit.
 struct ConfigEdit {
     key_path: String,
     value: Value,
     merge_strategy: MergeStrategy,
+    file: ConfigFile,
 }
 
 fn parse_merge_strategy(value: Option<&Value>) -> Result<MergeStrategy, (i64, String)> {
@@ -2472,6 +2963,48 @@ fn parse_merge_strategy(value: Option<&Value>) -> Result<MergeStrategy, (i64, St
             ),
         )),
     }
+}
+
+/// Reads `path` as a TOML document, starting a missing file from the current schema version.
+fn read_config_document(path: &Path) -> Result<toml_edit::DocumentMut, (i64, String)> {
+    let existing = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            format!("version = {CURRENT_CONFIG_VERSION}\n")
+        }
+        Err(err) => {
+            return Err((-32603, format!("failed I/O on `{}`: {err}", path.display())));
+        }
+    };
+    existing.parse::<toml_edit::DocumentMut>().map_err(|err| {
+        (
+            -32603,
+            format!("invalid TOML in `{}`: {err}", path.display()),
+        )
+    })
+}
+
+/// Builds the `config/value/write` reply: `filePath` names the first file written (or
+/// `default_path` for an empty batch) and `files` lists every written file once a batch
+/// touched both documents.
+fn config_write_response(writes: &[(PathBuf, String)], default_path: &Path) -> Value {
+    let first = writes
+        .first()
+        .map_or(default_path, |(path, _)| path.as_path());
+    let mut response = json!({
+        "filePath": first.to_string_lossy(),
+        "status": "ok",
+        "version": CURRENT_CONFIG_VERSION.to_string(),
+    });
+    if writes.len() > 1 {
+        response["files"] = Value::Array(
+            writes
+                .iter()
+                .map(|(path, _)| Value::String(path.to_string_lossy().into_owned()))
+                .collect(),
+        );
+    }
+    response
 }
 
 fn json_to_toml_value(value: &Value, key_path: &str) -> Result<toml_edit::Value, (i64, String)> {
@@ -2512,40 +3045,163 @@ fn unsupported_config_value(key_path: &str, value: &Value) -> (i64, String) {
     )
 }
 
-/// Inserts or merges `value` at the dotted `key_path` of `doc`, creating missing parent tables.
+/// One segment of a dotted `keyPath`: a table key or a `[n]` array index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeySegment {
+    Name(String),
+    Index(usize),
+}
+
+fn invalid_key_path(key_path: &str, reason: &str) -> (i64, String) {
+    (
+        -32602,
+        format!("Invalid params: `keyPath` `{key_path}` {reason}"),
+    )
+}
+
+/// Splits a `keyPath` such as `providers.openai.accounts[0].api_key` into table keys and
+/// array indices. Empty dotted segments are skipped, as a plain `split('.')` would.
+fn parse_key_path(key_path: &str) -> Result<Vec<KeySegment>, (i64, String)> {
+    let mut segments = Vec::new();
+    for part in key_path.split('.') {
+        let (name, mut rest) = match part.find('[') {
+            Some(open) => (&part[..open], &part[open..]),
+            None => (part, ""),
+        };
+        if !name.is_empty() {
+            segments.push(KeySegment::Name(name.to_string()));
+        }
+        while !rest.is_empty() {
+            let Some(close) = rest.find(']') else {
+                return Err(invalid_key_path(key_path, "has an unterminated `[`"));
+            };
+            let index = rest[1..close]
+                .parse::<usize>()
+                .map_err(|_| invalid_key_path(key_path, "has a non-numeric array index"))?;
+            segments.push(KeySegment::Index(index));
+            rest = &rest[close + 1..];
+            if !rest.is_empty() && !rest.starts_with('[') {
+                return Err(invalid_key_path(key_path, "has text after `]`"));
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Err(invalid_key_path(key_path, "is empty"));
+    }
+    if matches!(segments.first(), Some(KeySegment::Index(_))) {
+        return Err(invalid_key_path(
+            key_path,
+            "starts with an array index; the document root is a table",
+        ));
+    }
+    Ok(segments)
+}
+
+/// Inserts or merges `value` at the dotted `key_path` of `doc`, creating missing parent
+/// tables and array-of-tables entries (`accounts[0].api_key` creates the first account when
+/// the array is absent; an index past the end is refused).
 fn apply_document_edit(
     doc: &mut toml_edit::DocumentMut,
     key_path: &str,
     value: toml_edit::Value,
     merge_strategy: MergeStrategy,
 ) -> Result<(), (i64, String)> {
-    let segments = key_path
-        .split('.')
-        .filter(|segment| !segment.is_empty())
-        .collect::<Vec<_>>();
-    let Some((leaf, parents)) = segments.split_last() else {
-        return Err((
-            -32602,
-            format!("Invalid params: `keyPath` `{key_path}` is empty"),
+    let segments = parse_key_path(key_path)?;
+    apply_in_table(
+        doc.as_table_mut(),
+        &segments,
+        key_path,
+        value,
+        merge_strategy,
+    )
+}
+
+fn not_a_container(key_path: &str, name: &str, kind: &str) -> (i64, String) {
+    (
+        -32602,
+        format!("invalid configuration for `{key_path}`: `{name}` is not {kind}"),
+    )
+}
+
+fn index_out_of_range(key_path: &str, index: usize, len: usize) -> (i64, String) {
+    (
+        -32602,
+        format!(
+            "invalid configuration for `{key_path}`: index `{index}` is out of range; the array holds {len} element(s)"
+        ),
+    )
+}
+
+fn apply_in_table(
+    table: &mut dyn toml_edit::TableLike,
+    segments: &[KeySegment],
+    key_path: &str,
+    value: toml_edit::Value,
+    merge_strategy: MergeStrategy,
+) -> Result<(), (i64, String)> {
+    let Some((first, rest)) = segments.split_first() else {
+        return Err(invalid_key_path(key_path, "is empty"));
+    };
+    let KeySegment::Name(name) = first else {
+        return Err(invalid_key_path(
+            key_path,
+            "places an array index where a table key is required",
         ));
     };
-    let leaf = *leaf;
-    let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
-    for &parent in parents {
-        let entry = table
-            .entry(parent)
-            .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
-        table = entry.as_table_like_mut().ok_or_else(|| {
-            (
-                -32602,
-                format!("invalid configuration for `{key_path}`: `{parent}` is not a table"),
-            )
-        })?;
+    if rest.is_empty() {
+        return set_in_table(table, name, value, merge_strategy);
     }
+    match rest.first() {
+        Some(KeySegment::Index(index)) => {
+            // An index follows: the entry must be, or become, an array of tables.
+            let entry = table
+                .entry(name)
+                .or_insert_with(|| toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()));
+            let index = *index;
+            match entry {
+                toml_edit::Item::ArrayOfTables(array) => apply_in_array_of_tables(
+                    array,
+                    index,
+                    &rest[1..],
+                    key_path,
+                    value,
+                    merge_strategy,
+                ),
+                toml_edit::Item::Value(toml_edit::Value::Array(array)) => {
+                    apply_in_array(array, index, &rest[1..], key_path, value, merge_strategy)
+                }
+                _ => Err(not_a_container(key_path, name, "an array")),
+            }
+        }
+        Some(KeySegment::Name(_)) => {
+            let entry = table
+                .entry(name)
+                .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+            match entry {
+                toml_edit::Item::Table(inner) => {
+                    apply_in_table(inner, rest, key_path, value, merge_strategy)
+                }
+                toml_edit::Item::Value(toml_edit::Value::InlineTable(inner)) => {
+                    apply_in_table(inner, rest, key_path, value, merge_strategy)
+                }
+                _ => Err(not_a_container(key_path, name, "a table")),
+            }
+        }
+        None => unreachable!("rest is non-empty"),
+    }
+}
+
+/// Sets or merges the leaf `value` at `name`, keeping an existing key's comments when replacing.
+fn set_in_table(
+    table: &mut dyn toml_edit::TableLike,
+    name: &str,
+    value: toml_edit::Value,
+    merge_strategy: MergeStrategy,
+) -> Result<(), (i64, String)> {
     if merge_strategy == MergeStrategy::Upsert
         && let toml_edit::Value::InlineTable(additions) = &value
         && let Some(existing) = table
-            .get_mut(leaf)
+            .get_mut(name)
             .and_then(toml_edit::Item::as_table_like_mut)
     {
         for (key, addition) in additions.iter() {
@@ -2554,12 +3210,113 @@ fn apply_document_edit(
         return Ok(());
     }
     // Replacing the item in place keeps the key's comments and leading blank lines.
-    if let Some(existing) = table.get_mut(leaf) {
+    if let Some(existing) = table.get_mut(name) {
         *existing = toml_edit::Item::Value(value);
     } else {
-        table.insert(leaf, toml_edit::Item::Value(value));
+        table.insert(name, toml_edit::Item::Value(value));
     }
     Ok(())
+}
+
+fn apply_in_array_of_tables(
+    array: &mut toml_edit::ArrayOfTables,
+    index: usize,
+    rest: &[KeySegment],
+    key_path: &str,
+    value: toml_edit::Value,
+    merge_strategy: MergeStrategy,
+) -> Result<(), (i64, String)> {
+    if rest.is_empty() {
+        // The leaf is the whole element: append, replace, or merge into the table at `index`.
+        if index == array.len() {
+            array.push(table_from_value(value, key_path)?);
+            return Ok(());
+        }
+        let Some(element) = array.get_mut(index) else {
+            return Err(index_out_of_range(key_path, index, array.len()));
+        };
+        if merge_strategy == MergeStrategy::Upsert
+            && let toml_edit::Value::InlineTable(additions) = &value
+        {
+            for (key, addition) in additions.iter() {
+                element.insert(key, toml_edit::Item::Value(addition.clone()));
+            }
+            return Ok(());
+        }
+        *element = table_from_value(value, key_path)?;
+        return Ok(());
+    }
+    let element = array_of_tables_element(array, index, key_path)?;
+    apply_in_table(element, rest, key_path, value, merge_strategy)
+}
+
+/// Returns the table at `index`, appending an empty one when `index` equals the length.
+fn array_of_tables_element<'a>(
+    array: &'a mut toml_edit::ArrayOfTables,
+    index: usize,
+    key_path: &str,
+) -> Result<&'a mut toml_edit::Table, (i64, String)> {
+    if index == array.len() {
+        array.push(toml_edit::Table::new());
+    }
+    let len = array.len();
+    array
+        .get_mut(index)
+        .ok_or_else(|| index_out_of_range(key_path, index, len))
+}
+
+fn apply_in_array(
+    array: &mut toml_edit::Array,
+    index: usize,
+    rest: &[KeySegment],
+    key_path: &str,
+    value: toml_edit::Value,
+    merge_strategy: MergeStrategy,
+) -> Result<(), (i64, String)> {
+    if rest.is_empty() {
+        if index == array.len() {
+            array.push(value);
+            return Ok(());
+        }
+        let Some(element) = array.get_mut(index) else {
+            return Err(index_out_of_range(key_path, index, array.len()));
+        };
+        if merge_strategy == MergeStrategy::Upsert
+            && let toml_edit::Value::InlineTable(additions) = &value
+            && let toml_edit::Value::InlineTable(existing) = element
+        {
+            for (key, addition) in additions.iter() {
+                existing.insert(key, addition.clone());
+            }
+            return Ok(());
+        }
+        *element = value;
+        return Ok(());
+    }
+    if index == array.len() {
+        array.push(toml_edit::Value::InlineTable(toml_edit::InlineTable::new()));
+    }
+    let len = array.len();
+    let element = array
+        .get_mut(index)
+        .ok_or_else(|| index_out_of_range(key_path, index, len))?;
+    let toml_edit::Value::InlineTable(inner) = element else {
+        return Err(not_a_container(key_path, &format!("[{index}]"), "a table"));
+    };
+    apply_in_table(inner, rest, key_path, value, merge_strategy)
+}
+
+fn table_from_value(
+    value: toml_edit::Value,
+    key_path: &str,
+) -> Result<toml_edit::Table, (i64, String)> {
+    match value {
+        toml_edit::Value::InlineTable(table) => Ok(table.into_table()),
+        other => Err((
+            -32602,
+            format!("invalid value for `{key_path}`: `{other}` is not a table"),
+        )),
+    }
 }
 
 /// Replaces `path` with `contents` through a sibling temporary file created with
@@ -2692,5 +3449,207 @@ fn summary_to_codex_thread(s: SessionSummary) -> CodexThread {
         turns: Vec::new(),
         forked_from_id: s.parent_id,
         name: s.title,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{completed_thread_item, stub_thread_item};
+    use tekvra_protocol::{TodoItem, TodoStatus, ToolOutput};
+
+    #[test]
+    fn todo_list_completion_is_a_native_dynamic_tool_call() {
+        let output = ToolOutput::TodoList {
+            todos: vec![
+                TodoItem {
+                    content: "Wire the queue".to_string(),
+                    status: TodoStatus::InProgress,
+                    active_form: Some("Wiring the queue".to_string()),
+                },
+                TodoItem {
+                    content: "Document it".to_string(),
+                    status: TodoStatus::Pending,
+                    active_form: None,
+                },
+                TodoItem {
+                    content: "Ship it".to_string(),
+                    status: TodoStatus::Completed,
+                    active_form: None,
+                },
+            ],
+        };
+        let item = completed_thread_item("item_7", "ignored fallback text", Some(&output));
+        assert_eq!(
+            serde_json::to_value(&item).expect("serialize"),
+            serde_json::json!({
+                "type": "dynamicToolCall",
+                "id": "item_7",
+                "tool": "todo_write",
+                "arguments": { "todos": [
+                    { "content": "Wire the queue", "status": "in_progress", "activeForm": "Wiring the queue" },
+                    { "content": "Document it", "status": "pending" },
+                    { "content": "Ship it", "status": "completed" }
+                ] },
+                "status": "completed",
+                "success": true
+            })
+        );
+    }
+
+    #[test]
+    fn tool_call_start_stays_the_generic_command_stub() {
+        let item = stub_thread_item("item_7", "tool_call");
+        let value = serde_json::to_value(&item).expect("serialize");
+        assert_eq!(value["type"], "commandExecution");
+        assert_eq!(value["status"], "inProgress");
+    }
+
+    #[test]
+    fn plain_text_completion_is_still_an_agent_message() {
+        let item = completed_thread_item("item_8", "done", None);
+        assert_eq!(
+            serde_json::to_value(&item).expect("serialize"),
+            serde_json::json!({ "type": "agentMessage", "id": "item_8", "text": "done" })
+        );
+    }
+
+    #[test]
+    fn key_path_segments_include_array_indices() {
+        use super::{KeySegment, parse_key_path};
+        let segments = parse_key_path("providers.openai.accounts[0].api_key").expect("parse");
+        assert_eq!(
+            segments,
+            vec![
+                KeySegment::Name("providers".to_string()),
+                KeySegment::Name("openai".to_string()),
+                KeySegment::Name("accounts".to_string()),
+                KeySegment::Index(0),
+                KeySegment::Name("api_key".to_string()),
+            ]
+        );
+        assert_eq!(
+            parse_key_path("accounts[2]").expect("parse"),
+            vec![
+                KeySegment::Name("accounts".to_string()),
+                KeySegment::Index(2)
+            ]
+        );
+        for bad in [
+            "",
+            ".",
+            "[0]",
+            "accounts[]",
+            "accounts[x]",
+            "accounts[0",
+            "accounts[0]x",
+        ] {
+            assert!(parse_key_path(bad).is_err(), "`{bad}` must be refused");
+        }
+    }
+
+    #[test]
+    fn document_edit_creates_and_updates_array_entries() {
+        use super::{MergeStrategy, apply_document_edit, json_to_toml_value};
+        use serde_json::json;
+
+        // A leaf index appends a whole account as `[[providers.openai.accounts]]`.
+        let mut doc: toml_edit::DocumentMut = "version = 2\n".parse().expect("document");
+        let account = json_to_toml_value(&json!({ "name": "primary" }), "k").expect("value");
+        apply_document_edit(
+            &mut doc,
+            "providers.openai.accounts[0]",
+            account,
+            MergeStrategy::Replace,
+        )
+        .expect("append account");
+        let text = doc.to_string();
+        assert!(text.contains("[[providers.openai.accounts]]"), "{text}");
+        let parsed: toml::Value = toml::from_str(&text).expect("valid TOML");
+        assert_eq!(
+            parsed["providers"]["openai"]["accounts"][0]["name"].as_str(),
+            Some("primary")
+        );
+
+        // A nested path reaches into that entry; an upsert merges keys into it.
+        let key = json_to_toml_value(&json!("sk-1"), "k").expect("value");
+        apply_document_edit(
+            &mut doc,
+            "providers.openai.accounts[0].api_key",
+            key,
+            MergeStrategy::Replace,
+        )
+        .expect("set key");
+        let env =
+            json_to_toml_value(&json!({ "api_key_env": "OPENAI_API_KEY" }), "k").expect("value");
+        apply_document_edit(
+            &mut doc,
+            "providers.openai.accounts[0]",
+            env,
+            MergeStrategy::Upsert,
+        )
+        .expect("upsert");
+        let parsed: toml::Value = toml::from_str(&doc.to_string()).expect("valid TOML");
+        let account = &parsed["providers"]["openai"]["accounts"][0];
+        assert_eq!(account["name"].as_str(), Some("primary"));
+        assert_eq!(account["api_key"].as_str(), Some("sk-1"));
+        assert_eq!(account["api_key_env"].as_str(), Some("OPENAI_API_KEY"));
+
+        // Scalars, gaps, and non-table parents are refused without touching the document.
+        let before = doc.to_string();
+        let scalar = json_to_toml_value(&json!("scalar"), "k").expect("value");
+        let err = apply_document_edit(
+            &mut doc,
+            "providers.openai.accounts[1]",
+            scalar,
+            MergeStrategy::Replace,
+        )
+        .expect_err("array of tables takes tables only");
+        assert_eq!(err.0, -32602);
+        assert!(err.1.contains("is not a table"), "{err:?}");
+        let key = json_to_toml_value(&json!("sk-2"), "k").expect("value");
+        let err = apply_document_edit(
+            &mut doc,
+            "providers.openai.accounts[5].api_key",
+            key,
+            MergeStrategy::Replace,
+        )
+        .expect_err("index past the end");
+        assert_eq!(err.0, -32602);
+        assert!(err.1.contains("out of range"), "{err:?}");
+        let key = json_to_toml_value(&json!("sk-3"), "k").expect("value");
+        let err = apply_document_edit(&mut doc, "version.api_key", key, MergeStrategy::Replace)
+            .expect_err("scalar parent");
+        assert_eq!(err.0, -32602);
+        assert!(err.1.contains("is not a table"), "{err:?}");
+        assert_eq!(doc.to_string(), before);
+
+        // An inline `accounts = [{ ... }]` array is indexed the same way.
+        let mut doc: toml_edit::DocumentMut =
+            "version = 2\n[providers.openai]\naccounts = [{ name = \"backup\" }]\n"
+                .parse()
+                .expect("document");
+        let key = json_to_toml_value(&json!("sk-4"), "k").expect("value");
+        apply_document_edit(
+            &mut doc,
+            "providers.openai.accounts[0].api_key",
+            key,
+            MergeStrategy::Replace,
+        )
+        .expect("set key in inline array");
+        let account = json_to_toml_value(&json!({ "name": "third" }), "k").expect("value");
+        apply_document_edit(
+            &mut doc,
+            "providers.openai.accounts[1]",
+            account,
+            MergeStrategy::Replace,
+        )
+        .expect("append to inline array");
+        let parsed: toml::Value = toml::from_str(&doc.to_string()).expect("valid TOML");
+        let accounts = parsed["providers"]["openai"]["accounts"]
+            .as_array()
+            .expect("array");
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0]["api_key"].as_str(), Some("sk-4"));
+        assert_eq!(accounts[1]["name"].as_str(), Some("third"));
     }
 }
