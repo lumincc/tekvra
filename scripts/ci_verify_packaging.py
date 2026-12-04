@@ -483,9 +483,10 @@ def package_desktop(
 ) -> list[Path]:
     """Names the desktop installers `tekvra-desktop-<tag>-<target>.<ext>` per target.
 
-    The bundle directory is a `cargo tauri build` output: `deb/` on Linux, `dmg/`-less
-    `macos/` on macOS, `msi/` and `nsis/` on Windows. Only the artifacts that exist are
-    packaged, so the same helper serves all six targets.
+    The bundle directory is a `cargo tauri build` output: `deb/` on Linux, `dmg/` on
+    macOS (the intermediate `macos/` app directory is cleaned after the dmg is written),
+    `msi/` and `nsis/` on Windows. Only the artifacts that exist are packaged, so the same
+    helper serves all six targets.
     """
     if not version_tag.startswith("v"):
         fail(f"--version must start with 'v' (got {version_tag!r})")
@@ -497,7 +498,7 @@ def package_desktop(
     packaged: list[Path] = []
     candidates = [
         (bundle_dir / "deb", "*.deb"),
-        (bundle_dir / "macos", "*.dmg"),
+        (bundle_dir / "dmg", "*.dmg"),
         (bundle_dir / "msi", "*.msi"),
         (bundle_dir / "nsis", "*.exe"),
     ]
