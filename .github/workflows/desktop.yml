@@ -120,7 +120,7 @@ jobs:
         if: matrix.platform == 'macos'
         run: |
           scripts/desktop_smoke_unix.sh macos \
-            "target/${{ matrix.target }}/release/bundle/macos" "Tekvra Desktop"
+            "target/${{ matrix.target }}/release/bundle/dmg" "Tekvra Desktop"
 
       - name: "Smoke (Windows: silent NSIS install, launch the installed app)"
         if: matrix.platform == 'windows'
@@ -135,6 +135,6 @@ jobs:
           retention-days: 14
           path: |
             target/${{ matrix.target }}/release/bundle/deb/*
-            target/${{ matrix.target }}/release/bundle/macos/*.dmg
+            target/${{ matrix.target }}/release/bundle/dmg/*.dmg
             target/${{ matrix.target }}/release/bundle/nsis/*
             target/${{ matrix.target }}/release/bundle/msi/*
