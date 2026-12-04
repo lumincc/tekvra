@@ -91,4 +91,11 @@ pub enum CoreError {
         /// Explanation.
         message: String,
     },
+    /// Configuration resolution failure while a session resolves its workspace's
+    /// project scope.
+    #[error("config error: {message}")]
+    Config {
+        /// Explanation.
+        message: String,
+    },
 }

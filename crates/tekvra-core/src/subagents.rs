@@ -227,6 +227,8 @@ impl SubagentManager {
         let bootstrap = SessionBootstrap {
             session_id: Some(task_id.clone()),
             parent_session_id: Some(self.parent_session_id.clone()),
+            initial_mode: None,
+            model_override: None,
             workspace_root: child_workspace,
             state_dir: self.state_dir.clone(),
             config: child_cfg,

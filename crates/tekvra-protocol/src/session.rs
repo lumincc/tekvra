@@ -256,6 +256,14 @@ pub enum SessionCommand {
     /// Rediscover the skill roster under the current folder trust and report the diff via
     /// [`SessionEvent::SkillRosterUpdated`].
     RefreshSkills,
+    /// Gracefully stop this session: abandon any running turn and release its rollout lease.
+    ///
+    /// `reply_token` names the pending reply channel registered on the sending handle
+    /// (`SessionHandle::shutdown`); the actor acknowledges once its resources are released.
+    Shutdown {
+        /// Correlation token for the reply channel registered on the handle.
+        reply_token: String,
+    },
 }
 
 /// Events broadcast by a `SessionHandle` to `tekvra-tui`, `tekvra-app-server`, and `tekvra-acp`.

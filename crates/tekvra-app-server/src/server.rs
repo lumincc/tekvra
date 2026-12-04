@@ -304,6 +304,8 @@ impl JsonRpcConnection {
             "thread/fork" => self.rpc_thread_fork(params).await,
             "thread/list" => self.rpc_thread_list(params),
             "thread/loaded/list" => self.rpc_thread_loaded_list(),
+            "thread/loaded/read" => self.rpc_thread_loaded_read(params),
+            "thread/loaded/unload" => self.rpc_thread_loaded_unload(params).await,
             "thread/read" => self.rpc_thread_read(params),
             "thread/archive" => self.rpc_thread_archive(params, true),
             "thread/unarchive" => self.rpc_thread_archive(params, false),
@@ -744,6 +746,60 @@ impl JsonRpcConnection {
             .cloned()
             .collect();
         Ok(json!({ "data": ids }))
+    }
+
+    /// `thread/loaded/read`: the live metadata of one loaded thread — the workspace root, the
+    /// run status, the queued-prompt count, the model, and whether a turn is in progress — for
+    /// hosts that keep several sessions loaded. An unknown or already unloaded thread is
+    /// `-32602`.
+    fn rpc_thread_loaded_read(&self, params: Value) -> Result<Value, (i64, String)> {
+        let thread_id = req_str(&params, "threadId")?;
+        let loaded = self
+            .state
+            .loaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = loaded
+            .get(&thread_id)
+            .ok_or_else(|| (-32602, format!("thread `{thread_id}` is not loaded")))?;
+        let running = entry.handle.is_turn_running();
+        let runtime = entry.handle.state_snapshot();
+        Ok(json!({
+            "threadId": thread_id,
+            "sessionId": entry.handle.session_id(),
+            "workspaceRoot": runtime.cwd,
+            "status": if running { "running" } else { "idle" },
+            "queuedPromptCount": entry.handle.queue().len(),
+            "model": entry.model,
+            "turnInProgress": running,
+        }))
+    }
+
+    /// `thread/loaded/unload`: interrupts a running turn and releases the loaded session,
+    /// keeping its rollout history resumable (a later `thread/resume` re-attaches it in its
+    /// stored workspace). An unknown or already unloaded thread is `-32602`.
+    async fn rpc_thread_loaded_unload(&self, params: Value) -> Result<Value, (i64, String)> {
+        let thread_id = req_str(&params, "threadId")?;
+        let entry = {
+            let mut loaded = self
+                .state
+                .loaded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loaded
+                .remove(&thread_id)
+                .ok_or_else(|| (-32602, format!("thread `{thread_id}` is not loaded")))?
+        };
+        // Interrupt first so a running turn stops before the session actor releases; the
+        // command is a no-op on an idle session.
+        let _ = entry.handle.send(SessionCommand::InterruptTurn).await;
+        // Shut the session down so the actor stops and releases its rollout writer lease;
+        // host tasks could otherwise hold handle clones that keep the session alive.
+        let _ = entry.handle.shutdown().await;
+        // Dropping the entry drops the loaded map's own handle; the rollout log and the state
+        // index stay on disk for `thread/resume`.
+        drop(entry);
+        Ok(json!({ "threadId": thread_id, "unloaded": true }))
     }
 
     fn rpc_thread_read(&self, params: Value) -> Result<Value, (i64, String)> {
@@ -2385,16 +2441,14 @@ impl JsonRpcConnection {
         initial_mode: PermissionMode,
         model_override: Option<String>,
     ) -> Result<SessionHandle, (i64, String)> {
-        let mut cfg = self
+        let cfg = self
             .state
             .config
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        cfg.settings.agent.default_mode = initial_mode;
-        if let Some(m) = model_override {
-            cfg.settings.model = m;
-        }
+        // The request's mode and model travel as per-session overrides, so `spawn_session`
+        // applies them after the workspace's own project configuration resolves.
         let state_dir = cfg.paths.state_dir.clone();
         spawn_session(SessionBootstrap {
             session_id,
@@ -2402,6 +2456,8 @@ impl JsonRpcConnection {
             workspace_root,
             state_dir,
             config: cfg,
+            initial_mode: Some(initial_mode),
+            model_override,
             router: self.state.router.clone(),
             driver: Arc::clone(&self.state.driver),
             state_index: Some(Arc::clone(&self.state.state_index)),

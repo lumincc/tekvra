@@ -162,6 +162,8 @@ fn bootstrap_for(
     let bootstrap = SessionBootstrap {
         session_id: None,
         parent_session_id: None,
+        initial_mode: None,
+        model_override: None,
         workspace_root: workspace.clone(),
         state_dir,
         config: resolved,

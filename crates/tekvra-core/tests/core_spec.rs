@@ -1,7 +1,7 @@
 //! Specification tests for `tekvra-core` (`agent-core-and-sessions` Tasks 5.1, 5.2, 5.3).
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,8 +16,8 @@ use tekvra_core::{
     spawn_session,
 };
 use tekvra_protocol::{
-    InputDeliveryMode, PermissionMode, RevertScope, RuleAction, SessionCommand, SessionEvent,
-    TodoItem, TodoStatus, TokenUsage, ToolOutput,
+    ApprovalResolution, GrantLifetime, InputDeliveryMode, PermissionMode, RevertScope, RuleAction,
+    SessionCommand, SessionEvent, TodoItem, TodoStatus, TokenUsage, ToolOutput,
 };
 use tekvra_providers::{
     CompletionRequest, CompletionResponse, MessagePart, MessageRole, ModelCapabilities,
@@ -210,6 +210,8 @@ fn setup_bootstrap_opts(
     SessionBootstrap {
         session_id: None,
         parent_session_id: None,
+        initial_mode: None,
+        model_override: None,
         workspace_root: ws,
         state_dir,
         config: resolved,
@@ -3706,4 +3708,218 @@ fn frame_snapshot_reports_prompt_composition() {
     );
     assert_eq!(filled.estimated_tokens, frame.estimated_tokens());
     assert!(filled.estimated_tokens >= 1);
+}
+
+/// Two folders for the project-scope test: `repo` is the backend's startup folder (no project
+/// config of its own) and `repo2` carries its own `.agents` skill, `.tekvra/tekvra.toml`
+/// default mode, and a permission rule. Both are trusted.
+fn project_scope_folders(tmp: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
+    let startup = tmp.path().join("repo");
+    let session_ws = tmp.path().join("repo2");
+    let state_dir = tmp.path().join("state");
+    for ws in [&startup, &session_ws] {
+        std::fs::create_dir_all(ws.join(".git")).expect("mkdir .git");
+        std::fs::create_dir_all(ws.join("src")).expect("mkdir src");
+        std::fs::write(ws.join("src/lib.rs"), "pub fn one() {}\n").expect("write src");
+    }
+    std::fs::create_dir_all(&state_dir).expect("mkdir state");
+    std::fs::create_dir_all(session_ws.join(".tekvra")).expect("mkdir .tekvra");
+    let skill_dir = session_ws.join(".agents/skills/reviewer");
+    std::fs::create_dir_all(&skill_dir).expect("mkdir skill");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: reviewer\ndescription: Review the diff before it lands\n---\n\nRead the diff carefully.\n",
+    )
+    .expect("write skill");
+    std::fs::write(
+        session_ws.join(".tekvra/tekvra.toml"),
+        "[agent]\ndefault_mode = \"read_only\"\n",
+    )
+    .expect("write project tekvra.toml");
+    std::fs::write(
+        session_ws.join(".tekvra/permissions.toml"),
+        "[[rules]]\ntool = \"exec_command\"\npattern = \"echo*\"\naction = \"allow\"\n",
+    )
+    .expect("write project permissions");
+    let mut trust = TrustStore::load(&state_dir).expect("load trust");
+    trust.grant_trust(&startup).expect("grant trust");
+    trust.grant_trust(&session_ws).expect("grant trust");
+    (startup, session_ws, state_dir)
+}
+
+/// Boots a session whose config was resolved for the startup folder but whose workspace is
+/// `workspace`. `PermissionMode::Auto` leaves the loaded default mode in place (no host
+/// override), so the workspace's own `default_mode` can take effect.
+fn foreign_workspace_bootstrap(
+    tmp: &TempDir,
+    startup: &Path,
+    state_dir: &Path,
+    workspace: &Path,
+    mode: PermissionMode,
+    driver: Arc<dyn ProviderDriver>,
+) -> SessionBootstrap {
+    let cfg_dir = tmp.path().join("cfg");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&cfg_dir).expect("mkdir cfg");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    let resolved = load_config(
+        ConfigPaths {
+            global_config_dir: cfg_dir,
+            state_dir: state_dir.to_path_buf(),
+            home_dir: Some(home),
+        },
+        startup,
+        &CliConfigOverrides::default(),
+    )
+    .expect("load config");
+    let mut reg = ProviderRegistry::new();
+    reg.apply_custom_configs(&resolved.providers.providers);
+    let router = ModelRouter::from_config(&resolved, reg.clone());
+    let mut bootstrap = SessionBootstrap {
+        session_id: None,
+        parent_session_id: None,
+        initial_mode: None,
+        model_override: None,
+        workspace_root: workspace.to_path_buf(),
+        state_dir: state_dir.to_path_buf(),
+        config: resolved,
+        router,
+        driver,
+        state_index: None,
+        compaction: CompactionConfig::default(),
+        mcp_gateway: None,
+        plugin_executor: None,
+        extra_plugin_tools: Vec::new(),
+        allow_subagents: false,
+        subagent_depth: 0,
+        max_agent_turns: None,
+        tool_scope: tekvra_tools::ToolScope::default(),
+        read_stamps: None,
+    };
+    if mode != PermissionMode::Auto {
+        bootstrap.config.settings.agent.default_mode = mode;
+    }
+    bootstrap
+}
+
+/// Task 1.4: a session spawned in a workspace other than the backend's startup folder takes
+/// that folder's project configuration — its default mode, its skills, and its permission
+/// rules — while the same-folder path (the CLI/TUI shape) is untouched.
+#[tokio::test]
+async fn session_takes_the_project_config_of_its_own_workspace() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (startup, session_ws, state_dir) = project_scope_folders(&tmp);
+
+    // The startup folder's config resolves with no project rules of its own: the loaded
+    // default mode is `build` and its project root is the folder itself.
+    let baseline = load_config(
+        ConfigPaths {
+            global_config_dir: tmp.path().join("cfg"),
+            state_dir: state_dir.clone(),
+            home_dir: Some(tmp.path().join("home")),
+        },
+        &startup,
+        &CliConfigOverrides::default(),
+    )
+    .expect("load baseline config");
+    assert_eq!(baseline.settings.agent.default_mode, PermissionMode::Build);
+    assert_eq!(baseline.project_root, startup);
+
+    // A session in the second workspace: the folder's own `default_mode` wins (no override
+    // was bootstrapped), and its skill is the one the roster publishes.
+    let driver = ScriptedDriver::from_queue(vec![text_resp("done.")]);
+    let bootstrap = foreign_workspace_bootstrap(
+        &tmp,
+        &startup,
+        &state_dir,
+        &session_ws,
+        PermissionMode::Auto,
+        driver,
+    );
+    let handle = spawn_session(bootstrap).expect("spawn foreign session");
+    let mut rx = handle.subscribe();
+    assert_eq!(
+        handle.state_snapshot().mode,
+        PermissionMode::ReadOnly,
+        "the session's mode comes from its own folder's `default_mode`"
+    );
+
+    // Skill discovery runs against the session's project root, so the roster names the
+    // session folder's skill.
+    handle
+        .send(SessionCommand::RefreshSkills)
+        .await
+        .expect("refresh skills");
+    let roster = loop {
+        match rx.recv().await.expect("event") {
+            SessionEvent::SkillRosterUpdated { skills, .. } => break skills,
+            _ => continue,
+        }
+    };
+    assert!(
+        roster.iter().any(|(name, _)| name == "reviewer"),
+        "expected the session folder's skill in the roster, got {roster:?}"
+    );
+
+    // Permission rules: the same turn in the startup folder asks for approval, while the one
+    // in the project folder runs without a prompt (its rule was applied).
+    let run_command =
+        async |workspace: &Path, mode: PermissionMode, tmp: &TempDir, startup: &Path| {
+            let driver = ScriptedDriver::from_queue(vec![
+                tool_call_resp(
+                    "c_echo",
+                    "exec_command",
+                    json!({ "cmd": "echo PROJECT_SCOPE_OK" }),
+                ),
+                text_resp("ran it."),
+            ]);
+            let handle = spawn_session(foreign_workspace_bootstrap(
+                tmp, startup, &state_dir, workspace, mode, driver,
+            ))
+            .expect("spawn command session");
+            let mut rx = handle.subscribe();
+            handle
+                .send(SessionCommand::SubmitInput {
+                    prompt: "run echo".to_string(),
+                    delivery: InputDeliveryMode::Next,
+                    images: Vec::new(),
+                })
+                .await
+                .expect("submit");
+            let mut approvals = 0usize;
+            loop {
+                match rx.recv().await.expect("event") {
+                    SessionEvent::ApprovalRequested { prompt, .. } => {
+                        approvals += 1;
+                        handle
+                            .send(SessionCommand::ResolveApproval {
+                                approval_id: prompt.approval_id.clone(),
+                                resolution: ApprovalResolution::Approve {
+                                    scope: None,
+                                    lifetime: GrantLifetime::Once,
+                                    confirmed_broad: false,
+                                },
+                            })
+                            .await
+                            .expect("answer the approval");
+                    }
+                    SessionEvent::TurnCompleted { status, .. } => {
+                        assert_eq!(status, "completed");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            approvals
+        };
+    let in_startup = run_command(&startup, PermissionMode::Build, &tmp, &startup).await;
+    assert_eq!(
+        in_startup, 1,
+        "the startup folder has no rule, so the command asks"
+    );
+    let in_project = run_command(&session_ws, PermissionMode::Build, &tmp, &startup).await;
+    assert_eq!(
+        in_project, 0,
+        "the session folder's allow rule lets the command run without a prompt"
+    );
 }

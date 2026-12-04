@@ -414,6 +414,8 @@ fn spawn_inprocess_session(env: &TestEnv) -> tekvra_core::SessionHandle {
     spawn_session(SessionBootstrap {
         session_id: None,
         parent_session_id: None,
+        initial_mode: None,
+        model_override: None,
         workspace_root: env.ws.clone(),
         state_dir: env.state_dir.clone(),
         config: resolved,

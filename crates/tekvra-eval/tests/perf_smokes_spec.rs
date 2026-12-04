@@ -73,6 +73,8 @@ fn perf_bootstrap(tmp: &TempDir, compaction: CompactionConfig) -> SessionBootstr
     SessionBootstrap {
         session_id: None,
         parent_session_id: None,
+        initial_mode: None,
+        model_override: None,
         workspace_root: ws,
         state_dir,
         config: resolved,

@@ -1677,6 +1677,8 @@ fn spawn_cli_session_with_limits(
         workspace_root: resolved.cwd.clone(),
         state_dir: resolved.paths.state_dir.clone(),
         config: resolved.clone(),
+        initial_mode: None,
+        model_override: None,
         router: router.clone(),
         driver: Arc::clone(driver),
         state_index: Some(Arc::clone(state_index)),

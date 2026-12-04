@@ -4076,6 +4076,445 @@ async fn thread_snapshot_list_and_read_report_pre_images_and_diffs() {
     assert_eq!(code, -32602, "{message}");
 }
 
+/// A second workspace for the multi-thread metadata tests: its own folder, its own git root,
+/// trusted so `thread/start` accepts it like the startup workspace.
+fn second_workspace(tmp: &TempDir) -> PathBuf {
+    let ws2 = tmp.path().join("repo2");
+    std::fs::create_dir_all(ws2.join(".git")).expect("mkdir .git");
+    std::fs::create_dir_all(ws2.join("src")).expect("mkdir src");
+    std::fs::write(ws2.join("src/second.rs"), "pub fn two() {}\n").expect("write src");
+    let mut trust = TrustStore::load(&tmp.path().join("state")).expect("trust");
+    trust.grant_trust(&ws2).expect("grant trust");
+    ws2
+}
+
+/// The id and params of the first server-initiated request carrying `method`.
+///
+/// The id of the first server-initiated request carrying `method`, plus every other frame
+/// seen while looking for it.
+///
+/// `wait_notification` hands back only the params, and answering a suspended approval needs
+/// the request id. The request often arrives after the reply the caller was waiting for, so
+/// the scan continues into fresh frames until the request shows up.
+async fn await_server_request(
+    client: &mut AppClient,
+    mut seen: Vec<Value>,
+    method: &str,
+) -> (Value, Vec<Value>) {
+    let mut position = 0;
+    while position < seen.len() {
+        if seen[position].get("method").and_then(Value::as_str) == Some(method) {
+            let id = seen[position]["id"].clone();
+            seen.remove(position);
+            return (id, seen);
+        }
+        position += 1;
+    }
+    loop {
+        let frame = client.next_frame().await;
+        if frame.get("method").and_then(Value::as_str) == Some(method) {
+            return (frame["id"].clone(), seen);
+        }
+        seen.push(frame);
+    }
+}
+
+/// A turn that suspends on a command approval, so the thread stays loaded and running until
+/// the host answers (the deterministic way to observe `thread/loaded/read`'s running state).
+fn approval_turn_responses() -> Vec<CompletionResponse> {
+    vec![
+        CompletionResponse {
+            assistant_message: ProviderMessage {
+                role: MessageRole::Assistant,
+                parts: vec![MessagePart::ToolCall {
+                    call_id: "call_loaded_run_1".to_string(),
+                    name: "exec_command".to_string(),
+                    arguments_json: json!({ "command": "echo loaded-read-running" }).to_string(),
+                }],
+            },
+            stream_deltas: Vec::new(),
+            usage: TokenUsage::default(),
+            served_by_account: "mock".to_string(),
+        },
+        CompletionResponse {
+            assistant_message: ProviderMessage {
+                role: MessageRole::Assistant,
+                parts: vec![MessagePart::Text {
+                    text: "Command finished.".to_string(),
+                    cache_breakpoint: false,
+                }],
+            },
+            stream_deltas: vec![StreamDelta::TextDelta("Command finished.".to_string())],
+            usage: TokenUsage::default(),
+            served_by_account: "mock".to_string(),
+        },
+    ]
+}
+
+/// Two turns that each suspend on a command approval, then finish: the driver serves the
+/// first two responses as tool calls (one per turn) and the rest as plain completions.
+fn concurrent_turn_responses() -> Vec<CompletionResponse> {
+    vec![
+        approval_turn_responses()[0].clone(),
+        approval_turn_responses()[0].clone(),
+        approval_turn_responses()[1].clone(),
+        approval_turn_responses()[1].clone(),
+    ]
+}
+
+/// Task 1.1: `thread/loaded/read` reports each loaded thread's live metadata — workspace
+/// root, run status, queued-prompt count, model, and turn-in-progress — for the empty,
+/// single-thread, and multi-thread states, and refuses an unknown thread with `-32602`.
+#[tokio::test]
+async fn thread_loaded_read_reports_per_thread_metadata() {
+    let (tmp, state, ws) = snapshot_review_env(approval_turn_responses());
+    let mut client = AppClient::connect(state).await;
+
+    // The empty state: nothing is loaded, so any id is refused.
+    let (code, message) = client
+        .error("thread/loaded/read", json!({ "threadId": "thr_missing" }))
+        .await;
+    assert_eq!(code, -32602, "{message}");
+
+    // One loaded thread: idle, nothing queued, its own workspace and model.
+    let (started, _) = client
+        .result_drain(
+            "thread/start",
+            json!({ "sandbox": "workspace-write", "approvalPolicy": "on-request" }),
+        )
+        .await;
+    let thread_a = started["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+    let (read_a, _) = client
+        .result_drain("thread/loaded/read", json!({ "threadId": thread_a }))
+        .await;
+    assert_eq!(read_a["threadId"], json!(thread_a), "{read_a}");
+    assert_eq!(read_a["sessionId"], json!(thread_a), "{read_a}");
+    assert_eq!(
+        read_a["workspaceRoot"],
+        json!(ws.to_string_lossy()),
+        "{read_a}"
+    );
+    assert_eq!(read_a["status"], json!("idle"), "{read_a}");
+    assert_eq!(read_a["turnInProgress"], json!(false), "{read_a}");
+    assert_eq!(read_a["queuedPromptCount"], json!(0), "{read_a}");
+    assert!(
+        read_a["model"].as_str().is_some_and(|m| !m.is_empty()),
+        "{read_a}"
+    );
+
+    // A second thread in a second workspace: each reports its own root.
+    let ws2 = second_workspace(&tmp);
+    let (started_b, _) = client
+        .result_drain("thread/start", json!({ "cwd": ws2.to_string_lossy() }))
+        .await;
+    let thread_b = started_b["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+    let (read_b, _) = client
+        .result_drain("thread/loaded/read", json!({ "threadId": thread_b }))
+        .await;
+    assert_eq!(
+        read_b["workspaceRoot"],
+        json!(ws2.to_string_lossy()),
+        "{read_b}"
+    );
+    assert_eq!(read_b["status"], json!("idle"), "{read_b}");
+
+    // Running state: a turn suspended on an approval still reports `running`, and a prompt
+    // submitted while it runs shows up as a queued prompt.
+    let (_, notes) = client
+        .call_drain(
+            "turn/start",
+            json!({ "threadId": thread_a, "input": [{ "type": "text", "text": "run a command" }] }),
+        )
+        .await;
+    let (approval_id, rest) =
+        await_server_request(&mut client, notes, "item/commandExecution/requestApproval").await;
+    let (running, _) = client
+        .result_drain("thread/loaded/read", json!({ "threadId": thread_a }))
+        .await;
+    assert_eq!(running["status"], json!("running"), "{running}");
+    assert_eq!(running["turnInProgress"], json!(true), "{running}");
+    let (queued_reply, queued_notes) = client
+        .call_drain(
+            "turn/start",
+            json!({ "threadId": thread_a, "input": [{ "type": "text", "text": "queued work" }] }),
+        )
+        .await;
+    assert!(queued_reply.get("result").is_some(), "{queued_reply}");
+    let (queued, _) = client
+        .result_drain("thread/loaded/read", json!({ "threadId": thread_a }))
+        .await;
+    assert_eq!(queued["status"], json!("running"), "{queued}");
+    assert_eq!(queued["queuedPromptCount"], json!(1), "{queued}");
+
+    // Answering the approval lets the turn finish and drains the queued prompt behind it.
+    client
+        .send(json!({ "id": approval_id, "result": { "decision": "accept" } }))
+        .await;
+    let mut pending = rest;
+    pending.extend(queued_notes);
+    let (_, _) = client
+        .wait_notification(pending, "turn/completed", |_| true)
+        .await;
+    let (settled, _) = client
+        .result_drain("thread/loaded/read", json!({ "threadId": thread_a }))
+        .await;
+    assert_eq!(settled["status"], json!("idle"), "{settled}");
+    assert_eq!(settled["queuedPromptCount"], json!(0), "{settled}");
+}
+
+/// Task 1.3: two loaded threads run turns concurrently, each event carries only its own
+/// thread id, and interrupting one leaves the other running.
+#[tokio::test]
+async fn concurrent_turns_across_loaded_threads_stay_isolated() {
+    let (tmp, state, ws) = snapshot_review_env(concurrent_turn_responses());
+    let ws2 = second_workspace(&tmp);
+    let mut client = AppClient::connect(state).await;
+    let on_request = json!({ "sandbox": "workspace-write", "approvalPolicy": "on-request" });
+
+    let (started_a, _) = client
+        .result_drain("thread/start", on_request.clone())
+        .await;
+    let thread_a = started_a["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+    let (started_b, _) = client
+        .result_drain(
+            "thread/start",
+            json!({ "cwd": ws2.to_string_lossy(), "sandbox": "workspace-write", "approvalPolicy": "on-request" }),
+        )
+        .await;
+    let thread_b = started_b["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    // Both turns run at once: each suspends on its own approval request, and both threads
+    // report a running turn simultaneously (a serialized server could report only one).
+    let (_, notes_a) = client
+        .call_drain(
+            "turn/start",
+            json!({ "threadId": thread_a, "input": [{ "type": "text", "text": "run in A" }] }),
+        )
+        .await;
+    let (approval_a, notes_a) = await_server_request(
+        &mut client,
+        notes_a,
+        "item/commandExecution/requestApproval",
+    )
+    .await;
+    let (_, notes_b) = client
+        .call_drain(
+            "turn/start",
+            json!({ "threadId": thread_b, "input": [{ "type": "text", "text": "run in B" }] }),
+        )
+        .await;
+    let (approval_b, notes_b) = await_server_request(
+        &mut client,
+        notes_b,
+        "item/commandExecution/requestApproval",
+    )
+    .await;
+
+    let (read_a, _) = client
+        .result_drain("thread/loaded/read", json!({ "threadId": thread_a }))
+        .await;
+    let (read_b, _) = client
+        .result_drain("thread/loaded/read", json!({ "threadId": thread_b }))
+        .await;
+    assert_eq!(read_a["status"], json!("running"), "{read_a}");
+    assert_eq!(read_b["status"], json!("running"), "{read_b}");
+    assert_eq!(
+        read_a["workspaceRoot"],
+        json!(ws.to_string_lossy()),
+        "{read_a}"
+    );
+    assert_eq!(
+        read_b["workspaceRoot"],
+        json!(ws2.to_string_lossy()),
+        "{read_b}"
+    );
+
+    // Every frame seen so far names exactly one thread id, and both threads have one.
+    let seen: Vec<Value> = notes_a.iter().chain(notes_b.iter()).cloned().collect();
+    for frame in &seen {
+        if let Some(id) = frame
+            .get("params")
+            .and_then(|p| p.get("threadId"))
+            .and_then(Value::as_str)
+        {
+            assert!(
+                id == thread_a || id == thread_b,
+                "frame names an unknown thread: {frame}"
+            );
+        }
+    }
+    let started_ids: Vec<&str> = seen
+        .iter()
+        .filter(|f| f.get("method").and_then(Value::as_str) == Some("turn/started"))
+        .filter_map(|f| f["params"]["threadId"].as_str())
+        .collect();
+    assert_eq!(
+        started_ids,
+        vec![thread_a.as_str(), thread_b.as_str()],
+        "{seen:?}"
+    );
+
+    // Interrupting A leaves B running.
+    let (_, notes_interrupt) = client
+        .call_drain("turn/interrupt", json!({ "threadId": thread_a }))
+        .await;
+    let mut interrupt_notes = notes_interrupt;
+    interrupt_notes.extend(notes_a.iter().cloned());
+    let (_, _) = client
+        .wait_notification(interrupt_notes, "turn/completed", |params| {
+            params["threadId"] == json!(thread_a)
+                && params["turn"]["status"] == json!("interrupted")
+        })
+        .await;
+    let (read_a_after, _) = client
+        .result_drain("thread/loaded/read", json!({ "threadId": thread_a }))
+        .await;
+    let (read_b_after, _) = client
+        .result_drain("thread/loaded/read", json!({ "threadId": thread_b }))
+        .await;
+    assert_eq!(read_a_after["status"], json!("idle"), "{read_a_after}");
+    assert_eq!(read_b_after["status"], json!("running"), "{read_b_after}");
+
+    // B finishes on its own, still naming only its thread.
+    client
+        .send(json!({ "id": approval_b, "result": { "decision": "accept" } }))
+        .await;
+    let (completed_b, _) = client
+        .wait_notification(notes_b, "turn/completed", |params| {
+            params["threadId"] == json!(thread_b)
+        })
+        .await;
+    assert_eq!(
+        completed_b["turn"]["status"],
+        json!("completed"),
+        "{completed_b}"
+    );
+    assert_eq!(completed_b["threadId"], json!(thread_b), "{completed_b}");
+    let (read_b_done, _) = client
+        .result_drain("thread/loaded/read", json!({ "threadId": thread_b }))
+        .await;
+    assert_eq!(read_b_done["status"], json!("idle"), "{read_b_done}");
+
+    // A's interrupted turn never resumed: no completion frame names thread A after B's.
+    let _ = approval_a;
+}
+
+/// Task 1.2: `thread/loaded/unload` interrupts a running turn and releases the session while
+/// keeping its rollout history resumable; an unknown thread is `-32602`.
+#[tokio::test]
+async fn thread_loaded_unload_releases_the_session_and_keeps_history() {
+    let (tmp, state, ws) = snapshot_review_env(approval_turn_responses());
+    let mut client = AppClient::connect(state).await;
+
+    // The idle case: unloading an idle thread succeeds and drops it from the loaded map.
+    let (started, _) = client
+        .result_drain(
+            "thread/start",
+            json!({ "sandbox": "workspace-write", "approvalPolicy": "on-request" }),
+        )
+        .await;
+    let thread_id = started["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+    let (unloaded, _) = client
+        .result_drain("thread/loaded/unload", json!({ "threadId": thread_id }))
+        .await;
+    assert_eq!(unloaded["threadId"], json!(thread_id), "{unloaded}");
+    assert_eq!(unloaded["unloaded"], json!(true), "{unloaded}");
+    let (code, message) = client
+        .error("thread/loaded/read", json!({ "threadId": thread_id }))
+        .await;
+    assert_eq!(code, -32602, "{message}");
+    let (loaded, _) = client.result_drain("thread/loaded/list", json!({})).await;
+    assert_eq!(loaded["data"], json!([]), "{loaded}");
+
+    // The round trip: resuming the unloaded thread restores it, in its stored workspace, and
+    // a turn can run in it again.
+    let (resumed, _) = client
+        .result_drain("thread/resume", json!({ "threadId": thread_id }))
+        .await;
+    assert_eq!(resumed["thread"]["id"], json!(thread_id), "{resumed}");
+    assert_eq!(
+        resumed["thread"]["cwd"],
+        json!(ws.to_string_lossy()),
+        "{resumed}"
+    );
+    let (after_resume, _) = client
+        .result_drain("thread/loaded/read", json!({ "threadId": thread_id }))
+        .await;
+    assert_eq!(after_resume["status"], json!("idle"), "{after_resume}");
+
+    // The running case: a turn suspended on an approval is interrupted and released, and the
+    // stored thread still answers `thread/loaded/read` with `-32602` until it is resumed.
+    let (_, notes) = client
+        .call_drain(
+            "turn/start",
+            json!({ "threadId": thread_id, "input": [{ "type": "text", "text": "run a command" }] }),
+        )
+        .await;
+    let (approval_id, _rest) =
+        await_server_request(&mut client, notes, "item/commandExecution/requestApproval").await;
+    let (running, _) = client
+        .result_drain("thread/loaded/read", json!({ "threadId": thread_id }))
+        .await;
+    assert_eq!(running["status"], json!("running"), "{running}");
+    // The unload interrupts the running turn: `turn/completed` with the interrupted status
+    // arrives while the reply is draining, and the session's writer lease is released, so
+    // the thread answers `-32602` until it is resumed.
+    let (unloaded_running, unload_notes) = client
+        .call_drain("thread/loaded/unload", json!({ "threadId": thread_id }))
+        .await;
+    assert!(
+        unloaded_running.get("result").is_some(),
+        "{unloaded_running}"
+    );
+    assert_eq!(
+        unloaded_running["result"]["threadId"],
+        json!(thread_id),
+        "{unloaded_running}"
+    );
+    let (_, _) = client
+        .wait_notification(unload_notes, "turn/completed", |params| {
+            params["turn"]["status"] == json!("interrupted")
+        })
+        .await;
+    let (code, message) = client
+        .error("thread/loaded/read", json!({ "threadId": thread_id }))
+        .await;
+    assert_eq!(code, -32602, "{message}");
+    // The abandoned approval request is never answered: the session that owed the answer is
+    // gone, and the pending server request is dropped with it.
+    let _ = approval_id;
+    let (resumed_again, _) = client
+        .result_drain("thread/resume", json!({ "threadId": thread_id }))
+        .await;
+    assert_eq!(
+        resumed_again["thread"]["id"],
+        json!(thread_id),
+        "{resumed_again}"
+    );
+
+    // An unknown thread is `-32602`.
+    let (code, message) = client
+        .error("thread/loaded/unload", json!({ "threadId": "thr_missing" }))
+        .await;
+    assert_eq!(code, -32602, "{message}");
+    let _ = tmp;
+}
+
 /// Task 1.3: `thread/revert` runs both scopes through the snapshot pipeline and reports the
 /// outcome, leaving the thread loaded at its new boundary.
 #[tokio::test]

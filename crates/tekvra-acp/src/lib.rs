@@ -163,6 +163,8 @@ where
                 let handle = spawn_session(SessionBootstrap {
                     session_id: requested_id,
                     parent_session_id: None,
+                    initial_mode: None,
+                    model_override: None,
                     workspace_root: cwd,
                     state_dir: deps.config.paths.state_dir.clone(),
                     config: deps.config.clone(),

@@ -57,6 +57,9 @@ type PendingQuestionsMap = Arc<Mutex<HashMap<String, oneshot::Sender<QuestionAns
 type PendingRevertReplies =
     Arc<Mutex<HashMap<String, oneshot::Sender<Result<RevertOutcomeReport, String>>>>>;
 
+/// Callers awaiting a session's graceful shutdown acknowledgement.
+type PendingShutdownReplies = Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>;
+
 /// Clones the current queue snapshot.
 fn queue_items(queue: &Arc<Mutex<MessageQueue>>) -> Vec<QueuedPrompt> {
     queue
@@ -295,6 +298,15 @@ pub struct SessionBootstrap {
     pub config: ResolvedConfig,
     /// Role-based model router.
     pub router: ModelRouter,
+    /// Per-session permission-mode override, applied after the workspace's own project
+    /// configuration resolves (`None` = keep the folder's `default_mode`).
+    ///
+    /// Hosts that map a request onto a mode (the app-server maps the request's sandbox and
+    /// approval policy) pass `Some`; single-workspace hosts pass `None`.
+    pub initial_mode: Option<PermissionMode>,
+    /// Per-session model-spec override, applied after the project configuration resolves
+    /// (`None` = keep the folder's model).
+    pub model_override: Option<String>,
     /// Async LLM provider driver (`HttpProviderDriver` or deterministic mock).
     pub driver: Arc<dyn ProviderDriver>,
     /// Shared SQLite state index (`None` opens `<state_dir>/state.db` automatically).
@@ -336,6 +348,10 @@ pub struct SessionHandle {
     revert_replies: PendingRevertReplies,
     subagents: Option<SubagentManager>,
     pty_manager: PtySessionManager,
+    /// Set while a turn runs, shared with the session actor.
+    turn_running: Arc<AtomicBool>,
+    /// Callers awaiting the session's graceful shutdown.
+    shutdown_replies: PendingShutdownReplies,
 }
 
 impl SessionHandle {
@@ -417,6 +433,16 @@ impl SessionHandle {
             .clone()
     }
 
+    /// Whether a turn is actively running in this session.
+    ///
+    /// Hosts that keep several sessions loaded (the desktop client's session list) read it to
+    /// show per-session live status; the actor sets the flag at `TurnStarted` and clears it
+    /// when the turn finishes, is interrupted, or fails.
+    #[must_use]
+    pub fn is_turn_running(&self) -> bool {
+        self.turn_running.load(Ordering::SeqCst)
+    }
+
     /// Synchronous snapshot of the session's message queue ("Up next"), in order.
     ///
     /// Hosts call this at startup and after a session switch to seed their local mirror; the
@@ -437,9 +463,50 @@ impl SessionHandle {
     pub const fn pty_manager(&self) -> &PtySessionManager {
         &self.pty_manager
     }
+
+    /// Gracefully stops the session: a running turn is interrupted, the actor releases its
+    /// rollout lease and stops, and the stored history stays resumable.
+    ///
+    /// Hosts that unload a session (the desktop client's session list) call this so the
+    /// session's writer lease clears immediately; dropping every [`SessionHandle`] alone
+    /// leaves clones inside host tasks, which would keep the session's actor alive.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::SessionClosed`] when the actor is already gone.
+    pub async fn shutdown(&self) -> Result<(), CoreError> {
+        let reply_token = format!("sd_{}", Uuid::now_v7().simple());
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut replies = self
+                .shutdown_replies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            replies.insert(reply_token.clone(), tx);
+        }
+        let command = SessionCommand::Shutdown {
+            reply_token: reply_token.clone(),
+        };
+        if let Err(err) = self.send(command).await {
+            let mut replies = self
+                .shutdown_replies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            replies.remove(&reply_token);
+            return Err(err);
+        }
+        rx.await.map_err(|_| CoreError::SessionClosed {
+            session_id: self.session_id.clone(),
+        })?;
+        Ok(())
+    }
 }
 
 enum RunnerWork {
+    /// Stop the session after the actor releases its resources; carries the shutdown ack.
+    Shutdown {
+        /// Correlation token for the reply channel registered on the handle.
+        reply_token: String,
+    },
     UserTurn {
         prompt: String,
         images: Vec<InputImage>,
@@ -1131,6 +1198,36 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
         }
     })?;
 
+    // A session in another workspace takes that folder's project configuration: the
+    // trust-gated `.tekvra/` rules, instructions, skills, and commands. Hosts bootstrap one
+    // process-wide config, so this re-resolves the project scope for `workspace_root` while
+    // the global paths and providers stay. A session whose workspace is the config's own
+    // project root skips it, so CLI/TUI behavior is unchanged.
+    let config = {
+        let session_project_root =
+            tekvra_config::find_git_root(&canonical_ws).unwrap_or_else(|| canonical_ws.clone());
+        let mut config = bootstrap.config;
+        if session_project_root != config.project_root {
+            let resolved = tekvra_config::load_config(
+                config.paths.clone(),
+                &canonical_ws,
+                &tekvra_config::CliConfigOverrides::default(),
+            )
+            .map_err(|e| CoreError::Config {
+                message: e.to_string(),
+            })?;
+            config = config.with_project_scope_of(&resolved);
+        }
+        // Per-session overrides outrank the workspace's own defaults.
+        if let Some(mode) = bootstrap.initial_mode {
+            config.settings.agent.default_mode = mode;
+        }
+        if let Some(model) = &bootstrap.model_override {
+            config.settings.model = model.clone();
+        }
+        config
+    };
+
     let state_index = match bootstrap.state_index {
         Some(idx) => idx,
         None => Arc::new(Mutex::new(StateIndex::open(&bootstrap.state_dir)?)),
@@ -1141,7 +1238,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
         .unwrap_or_else(|| format!("thr_{}", Uuid::now_v7().simple()));
     let now_epoch = jiff::Timestamp::now().as_second();
 
-    let mode = bootstrap.config.settings.agent.default_mode;
+    let mode = config.settings.agent.default_mode;
     let (_, initial_caps) = bootstrap.router.route_for_mode(mode)?;
 
     let existing_rollout = tekvra_storage::rollout_path(&bootstrap.state_dir, &session_id);
@@ -1170,7 +1267,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
             parent_id: bootstrap.parent_session_id.clone(),
             forked_from_turn_id: None,
             cwd: canonical_ws.clone(),
-            project_id: bootstrap.config.project_root.to_string_lossy().into_owned(),
+            project_id: config.project_root.to_string_lossy().into_owned(),
             model: initial_caps.spec.clone(),
             title: None,
             preview: String::new(),
@@ -1216,7 +1313,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
         mode,
         canonical_ws.clone(),
         home_dir,
-        bootstrap.config.permission_rules.clone(),
+        config.permission_rules.clone(),
         persisted_grants,
     )));
 
@@ -1228,10 +1325,9 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
 
     // Cross-session project memory: read once at spawn (stable cache prefix); the same
     // store backs the `memory_save` tool and `/memory`.
-    let memory_store =
-        tekvra_tools::MemoryStore::open(&bootstrap.config.paths.state_dir, &canonical_ws);
+    let memory_store = tekvra_tools::MemoryStore::open(&config.paths.state_dir, &canonical_ws);
     let developer_instructions =
-        build_developer_instructions(&bootstrap.config, &canonical_ws, &memory_store.load());
+        build_developer_instructions(&config, &canonical_ws, &memory_store.load());
     // Plugin `session_start` hook: rollout notes only — no live subscribers exist
     // before the actor loop starts, so transcript events would be lost.
     if let Some(exec) = &bootstrap.plugin_executor {
@@ -1308,7 +1404,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
             parent_session_id: session_id.clone(),
             workspace_root: canonical_ws.clone(),
             state_dir: bootstrap.state_dir.clone(),
-            config: bootstrap.config.clone(),
+            config: config.clone(),
             router: bootstrap.router.clone(),
             driver: Arc::clone(&bootstrap.driver),
             state_index: Some(Arc::clone(&state_index)),
@@ -1334,6 +1430,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
     }));
 
     let is_turn_running = Arc::new(AtomicBool::new(false));
+    let handle_turn_running = Arc::clone(&is_turn_running);
     let current_cancel: Arc<Mutex<CancellationToken>> =
         Arc::new(Mutex::new(CancellationToken::new()));
     let guide_inbox: Arc<Mutex<VecDeque<PendingUserInput>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -1341,12 +1438,13 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
     let pending_approvals: PendingApprovalsMap = Arc::new(Mutex::new(HashMap::new()));
     let pending_questions: PendingQuestionsMap = Arc::new(Mutex::new(HashMap::new()));
     let revert_replies: PendingRevertReplies = Arc::new(Mutex::new(HashMap::new()));
+    let shutdown_replies: PendingShutdownReplies = Arc::new(Mutex::new(HashMap::new()));
 
     // User-initiated `!` shell commands: authorized through the `exec_command` ladder and run in
     // their own task, so nothing enters the frame, the rollout, or the transcript.
     let user_shell = UserShellController {
         workspace_root: canonical_ws.clone(),
-        settings: bootstrap.config.settings.agent.clone(),
+        settings: config.settings.agent.clone(),
         permissions: Arc::clone(&evaluator),
         state_index: Arc::clone(&state_index),
         approval: Arc::new(InteractiveBridge {
@@ -1407,6 +1505,17 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .cancel();
+                    }
+                    SessionCommand::Shutdown { reply_token } => {
+                        // Cancel the running turn first, then hand the ack to the actor: it
+                        // acknowledges after its resources (the rollout lease among them) are
+                        // released, and this router stops so the actor's work channel closes.
+                        router_cancel
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .cancel();
+                        let _ = router_work_tx.send(RunnerWork::Shutdown { reply_token });
+                        break;
                     }
                     SessionCommand::RunShell { command_line } => {
                         router_user_shell.start(command_line);
@@ -1549,18 +1658,20 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
     let runner_read_stamps = Arc::clone(&read_stamps);
     let runner_queue = Arc::clone(&queue);
     let actor_revert_replies = Arc::clone(&revert_replies);
+    let loop_shutdown_replies = Arc::clone(&shutdown_replies);
+    let handle_shutdown_replies = Arc::clone(&shutdown_replies);
 
     tokio::spawn(async move {
         // Build once so every per-turn `ToolExecutionContext` reuses the same servers.
-        let lsp_manager = build_lsp_manager(&bootstrap.config, &bootstrap.workspace_root);
-        let spawn_skills = bootstrap.config.skills.clone();
-        let withheld_skills = bootstrap.config.withheld_skills;
+        let lsp_manager = build_lsp_manager(&config, &bootstrap.workspace_root);
+        let spawn_skills = config.skills.clone();
+        let withheld_skills = config.withheld_skills;
 
         let mut actor = SessionActor {
             session_id: runner_session_id.clone(),
             workspace_root: canonical_ws,
             developer_instructions,
-            config: bootstrap.config,
+            config,
             router: bootstrap.router,
             driver: bootstrap.driver,
             compaction: bootstrap.compaction,
@@ -1600,7 +1711,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
             event_tx: runner_event_tx,
             shared_state: runner_shared_state,
             queue: runner_queue,
-            is_turn_running,
+            is_turn_running: Arc::clone(&is_turn_running),
             current_cancel,
             trace_parent: Mutex::new(None),
             guide_inbox,
@@ -1637,6 +1748,9 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
             gateway.set_server_hooks(Arc::new(hooks));
         }
 
+        // Set when a graceful shutdown request arrives; the loop breaks and the ack fires
+        // after the actor's resources (the rollout lease among them) are released.
+        let mut shutdown_token: Option<String> = None;
         loop {
             // Priority 1: if a `Replace` prompt preempted the previous turn, run it immediately!
             let replaced = actor
@@ -1659,6 +1773,10 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
                 biased;
                 maybe_work = work_rx.recv() => {
                     let Some(work) = maybe_work else { break; };
+                    if let RunnerWork::Shutdown { reply_token } = work {
+                        shutdown_token = Some(reply_token);
+                        break;
+                    }
                     actor.handle_work(work).await;
                 }
                 Some(bg_notice) = subagent_done_rx.recv() => {
@@ -1687,6 +1805,19 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
                 }
             }
         }
+        // Release everything the actor owns (rollout lease, event channel, spawn tasks)
+        // before acknowledging, so a host that resumes the session right away finds the
+        // writer lease free.
+        drop(actor);
+        if let Some(token) = shutdown_token {
+            let tx = loop_shutdown_replies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&token);
+            if let Some(tx) = tx {
+                let _ = tx.send(());
+            }
+        }
     });
 
     Ok(SessionHandle {
@@ -1698,6 +1829,8 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
         revert_replies,
         subagents,
         pty_manager,
+        turn_running: handle_turn_running,
+        shutdown_replies: handle_shutdown_replies,
     })
 }
 
@@ -1763,6 +1896,10 @@ struct SessionActor {
 impl SessionActor {
     async fn handle_work(&mut self, work: RunnerWork) {
         match work {
+            RunnerWork::Shutdown { .. } => {
+                // Handled by the loop itself: the ack fires after the actor releases its
+                // resources, so `handle_work` never sees this variant.
+            }
             RunnerWork::UserTurn { prompt, images } => {
                 let _ = self.run_user_turn(prompt, images).await;
             }

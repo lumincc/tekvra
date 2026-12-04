@@ -127,6 +127,35 @@ pub struct ResolvedConfig {
 }
 
 impl ResolvedConfig {
+    /// Adopts the project-scoped state of `other` — a config resolved for this session's own
+    /// workspace — and keeps this config's global paths and providers. Per-session overrides
+    /// travel separately on `SessionBootstrap` (`initial_mode`, `model_override`) so they
+    /// still outrank the folder's defaults.
+    ///
+    /// Hosts that bootstrap one process-wide config and then run sessions in other folders
+    /// (the app-server loads a thread per `cwd`) call this at session spawn. A session whose
+    /// workspace is the config's own project root never needs it, so the single-workspace
+    /// CLI/TUI path is untouched.
+    #[must_use]
+    pub fn with_project_scope_of(&self, other: &ResolvedConfig) -> Self {
+        Self {
+            paths: self.paths.clone(),
+            cwd: other.cwd.clone(),
+            project_root: other.project_root.clone(),
+            project_trusted: other.project_trusted,
+            settings: other.settings.clone(),
+            permission_rules: other.permission_rules.clone(),
+            providers: self.providers.clone(),
+            project_dotenv: other.project_dotenv.clone(),
+            instructions: other.instructions.clone(),
+            skills: other.skills.clone(),
+            withheld_skills: other.withheld_skills,
+            markdown_commands: other.markdown_commands.clone(),
+            eligible_lua_entrypoints: other.eligible_lua_entrypoints.clone(),
+            notices: other.notices.clone(),
+        }
+    }
+
     /// Returns `true` ONLY when `experimental.lua_plugins` is enabled in global config (or CLI `--enable`)
     /// AND `--no-plugins` was not passed.
     #[must_use]
