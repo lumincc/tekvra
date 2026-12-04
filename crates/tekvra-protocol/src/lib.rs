@@ -12,7 +12,7 @@ pub use permissions::{
 };
 pub use session::{
     InputDeliveryMode, InputImage, QUEUE_MAX_ITEM_BYTES, QUEUE_MAX_ITEMS, QueueChange, QueueEdit,
-    QueuedPrompt, RevertScope, SessionCommand, SessionEvent, TokenUsage,
+    QueuedPrompt, RevertOutcomeReport, RevertScope, SessionCommand, SessionEvent, TokenUsage,
 };
 pub use tools::{
     FileChangeKind, FileDiffEntry, ReviewFinding, SearchMatch, SymbolOutline, TodoItem, TodoStatus,

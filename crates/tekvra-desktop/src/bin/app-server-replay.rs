@@ -24,6 +24,9 @@ const MODEL_SPEC: &str = "replay/tekvra-sim";
 const MODEL_NAME: &str = "tekvra-sim";
 const REPLAY_CWD: &str = "/tmp/tekvra-replay-cwd";
 const DIFF_TEXT: &str = "--- a/src/replay_demo.rs\n+++ b/src/replay_demo.rs\n@@ -1,3 +1,4 @@\n fn main() {\n-    println!(\"before\");\n+    println!(\"after\");\n+    replay_line_added_by_poc();\n }\n";
+/// The turn's second mutated file: a file the turn created, so the changes view lists a
+/// pre-image of `absent` and the reader renders an all-additions diff (phase 4).
+const DIFF_TEXT_TWO: &str = "--- a/src/replay_two.rs\n+++ b/src/replay_two.rs\n@@ -0,0 +1,2 @@\n+pub fn created() {}\n+pub fn second() {}\n";
 const COMMAND_LINE: &str = "echo replay-command";
 const WARNING_SUMMARY: &str = "Tekvra enforces Bash AST decomposition and tool consent rather than an OS kernel process sandbox.";
 
@@ -41,6 +44,12 @@ struct ReplayState {
     recent_workspaces: Mutex<Vec<String>>,
     /// Mid-turn submissions waiting for the next turn boundary (task 6.4).
     queue: Mutex<Vec<Value>>,
+    /// Scripted `thread/snapshot/list` manifests, one per turn that mutated a file
+    /// (phase 4). They survive a revert the way the real snapshot store does.
+    snapshots: Mutex<Vec<Value>>,
+    /// Rollout record count the replay grows per completed turn, so `thread/revert`
+    /// can report a shrinking `remainingRecords`.
+    record_count: AtomicU64,
     queue_counter: AtomicU64,
     pending_counter: AtomicU64,
 }
@@ -69,6 +78,8 @@ fn main() {
         thread_json: Mutex::new(thread_json(0, REPLAY_CWD)),
         recent_workspaces: Mutex::new(Vec::new()),
         queue: Mutex::new(Vec::new()),
+        snapshots: Mutex::new(Vec::new()),
+        record_count: AtomicU64::new(1),
         queue_counter: AtomicU64::new(0),
         pending_counter: AtomicU64::new(0),
     });
@@ -164,6 +175,18 @@ fn handle_request(state: &Arc<ReplayState>, method: String, id: Value, params: O
             Ok(json!({}))
         }
         "turn/queue/list" => Ok(json!({ "data": state.queue.lock().unwrap().clone() })),
+        // Phase 4 review loop: the same snapshot surface the real server answers, so the
+        // desktop checklist exercises the changes view, the diff reader, and the revert
+        // dialog against a scripted store.
+        "thread/read" => Ok(json!({ "thread": state.thread_json.lock().unwrap().clone() })),
+        "thread/snapshot/list" => {
+            let mut manifests = state.snapshots.lock().unwrap().clone();
+            // Newest first, exactly as the real store's ascending `seq` is reversed.
+            manifests.reverse();
+            Ok(json!({ "data": manifests }))
+        }
+        "thread/snapshot/read" => snapshot_read(state, &params),
+        "thread/revert" => thread_revert(state, &params),
         "turn/queue/edit" => turn_queue_edit(state, &params),
         "thread/approvalPolicy/set" => Ok(json!({
             "approvalPolicy": params
@@ -570,13 +593,17 @@ fn run_turn(state: &Arc<ReplayState>, turn_id: &str, turn_no: u64, user_text: &s
     if decision == "accept" || decision == "acceptForSession" {
         notif(
             "turn/diff/updated",
-            json!({ "threadId": THREAD_ID, "turnId": turn_id, "diff": DIFF_TEXT }),
+            json!({ "threadId": THREAD_ID, "turnId": turn_id, "diff": format!("{DIFF_TEXT}{DIFF_TEXT_TWO}") }),
         );
         item_completed(json!({
             "type": "fileChange", "id": f_id,
-            "changes": [{ "path": "src/replay_demo.rs", "diff": DIFF_TEXT, "kind": { "type": "update" } }],
+            "changes": [
+                { "path": "src/replay_demo.rs", "diff": DIFF_TEXT, "kind": { "type": "update" } },
+                { "path": "src/replay_two.rs", "diff": DIFF_TEXT_TWO, "kind": { "type": "add" } }
+            ],
             "status": "completed",
         }));
+        record_snapshot(state, turn_id);
     } else {
         item_completed(
             json!({ "type": "fileChange", "id": f_id, "changes": [], "status": "declined" }),
@@ -704,6 +731,210 @@ fn archive_turn(
             "error": null,
         }));
     }
+    if status == "completed" {
+        // A completed turn appends a fixed batch of rollout records in the real store; the
+        // replay mirrors the growth so `thread/revert` reports a shrinking count.
+        state.record_count.fetch_add(12, Ordering::SeqCst);
+        stored["updatedAt"] = json!(now_secs());
+    }
+}
+
+/// Records the scripted snapshot manifest for a turn that mutated two workspace files.
+///
+/// The manifest describes the state captured before the turn's mutations: an existing file
+/// with its pre-image digest and mode, and a file that did not exist yet.
+fn record_snapshot(state: &Arc<ReplayState>, turn_id: &str) {
+    let mut snapshots = state.snapshots.lock().unwrap();
+    let seq = snapshots.len() as u64 + 1;
+    snapshots.push(json!({
+        "snapshotId": format!("snap_{seq:06}_replay"),
+        "sessionId": THREAD_ID,
+        "turnId": turn_id,
+        "seq": seq,
+        "workspaceRoot": REPLAY_CWD,
+        "files": [
+            {
+                "path": "src/replay_demo.rs",
+                "existed": true,
+                "sha256": "3f786850e387550fdab836ed7e6dc881de23001b7f5b0b9db4f3a3a3a3a3a3a3",
+                "mode": 420
+            },
+            { "path": "src/replay_two.rs", "existed": false }
+        ]
+    }));
+}
+
+/// `thread/snapshot/read`: the scripted per-path diff, mirroring the real handler's shape
+/// (pre-image blob against the current workspace content, counts included).
+fn snapshot_read(state: &Arc<ReplayState>, params: &Value) -> Result<Value, (i64, String)> {
+    let snapshot_id = params
+        .get("snapshotId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let path = params
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let known = [
+        (
+            "src/replay_demo.rs",
+            DIFF_TEXT,
+            json!({ "existed": true, "sha256": "3f786850e387550fdab836ed7e6dc881de23001b7f5b0b9db4f3a3a3a3a3a3a3", "mode": 420 }),
+            2u64,
+            1u64,
+        ),
+        (
+            "src/replay_two.rs",
+            DIFF_TEXT_TWO,
+            json!({ "existed": false }),
+            2u64,
+            0u64,
+        ),
+    ];
+    // The manifest must be one this backend recorded, so an unknown or stale snapshot id is
+    // refused exactly as the real store refuses one.
+    let manifest = state
+        .snapshots
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|m| m["snapshotId"].as_str() == Some(snapshot_id.as_str()))
+        .cloned();
+    let Some(manifest) = manifest else {
+        return Err((
+            -32602,
+            format!("snapshot `{snapshot_id}` is unknown for thread `{THREAD_ID}`"),
+        ));
+    };
+    for (known_path, diff, pre_image, additions, deletions) in known {
+        if path != known_path {
+            continue;
+        }
+        return Ok(json!({
+            "threadId": THREAD_ID,
+            "snapshotId": snapshot_id,
+            "turnId": manifest["turnId"].clone(),
+            "seq": manifest["seq"].clone(),
+            "path": known_path,
+            "existsInWorkspace": true,
+            "existedBeforeTurn": pre_image["existed"],
+            "unifiedDiff": diff,
+            "additions": additions,
+            "deletions": deletions,
+        }));
+    }
+    Err((
+        -32602,
+        format!("path `{path}` is absent from snapshot `{snapshot_id}`"),
+    ))
+}
+
+/// `thread/revert`: resolves the selector the way the storage resolver does (ASCII digits are
+/// a 1-based turn index, anything else an exact turn id), rewinds the archived conversation
+/// and the snapshot manifests of the reverted turns, and reports the outcome.
+fn thread_revert(state: &Arc<ReplayState>, params: &Value) -> Result<Value, (i64, String)> {
+    let selector = params
+        .get("turnId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let scope = params
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("conversationAndFiles")
+        .to_owned();
+    if scope != "conversation" && scope != "conversationAndFiles" {
+        return Err((
+            -32602,
+            format!(
+                "Invalid params: `scope` must be `conversation` or `conversationAndFiles`, got `{scope}`"
+            ),
+        ));
+    }
+    let turn_ids: Vec<String> = {
+        let thread = state.thread_json.lock().unwrap();
+        thread["turns"]
+            .as_array()
+            .map(|turns| {
+                turns
+                    .iter()
+                    .filter_map(|t| t.get("id").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let is_index = !selector.is_empty() && selector.bytes().all(|b| b.is_ascii_digit());
+    let resolved = if is_index {
+        let index: usize = selector.parse().unwrap_or(0);
+        if index == 0 || index > turn_ids.len() {
+            return Err((
+                -32602,
+                format!(
+                    "turn index {selector} is out of range ({} turns)",
+                    turn_ids.len()
+                ),
+            ));
+        }
+        turn_ids[index - 1].clone()
+    } else if turn_ids.iter().any(|id| id == &selector) {
+        selector.clone()
+    } else {
+        return Err((
+            -32602,
+            format!("turn `{selector}` not found in session rollout"),
+        ));
+    };
+    let split = turn_ids.iter().position(|id| id == &resolved).unwrap_or(0);
+
+    let restored_paths: Vec<Value> = if scope == "conversationAndFiles" {
+        state
+            .snapshots
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m["turnId"].as_str().is_some_and(|t| t == resolved))
+            .flat_map(|m| {
+                m["files"]
+                    .as_array()
+                    .map(|files| {
+                        files
+                            .iter()
+                            .filter_map(|f| f.get("path").cloned())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // The conversation rewinds: turns from the reverted one onwards leave the stored thread,
+    // and the rollout record count shrinks with them. The snapshot manifests stay (the store
+    // is append-only), and the client drops the reverted turn's paths from the changes view.
+    {
+        let mut thread = state.thread_json.lock().unwrap();
+        if let Some(turns) = thread["turns"].as_array_mut() {
+            turns.truncate(split);
+        }
+        thread["updatedAt"] = json!(now_secs());
+    }
+    let remaining = 1 + split as u64 * 12;
+    state.record_count.store(remaining, Ordering::SeqCst);
+    let branch = format!(
+        "thr_abandoned_replay_{}",
+        state.turn_counter.load(Ordering::SeqCst)
+    );
+    Ok(json!({
+        "threadId": THREAD_ID,
+        "turnId": resolved,
+        "scope": scope,
+        "restoredPaths": restored_paths,
+        "remainingRecords": remaining,
+        "preservedBranchSessionId": branch,
+    }))
 }
 
 /// Emits an interrupted `turn/completed` if the flag is set; returns whether the turn should stop.

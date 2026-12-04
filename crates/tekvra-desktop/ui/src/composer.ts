@@ -51,6 +51,11 @@ export class Composer {
   }
 
   /** Enables/disables the interrupt button while a turn runs. */
+  /** Whether a turn is streaming right now (the changes pane gates its revert action on it). */
+  get isRunning(): boolean {
+    return this.running;
+  }
+
   setRunning(running: boolean): void {
     this.running = running;
     this.interrupt.classList.toggle("hidden", !running);

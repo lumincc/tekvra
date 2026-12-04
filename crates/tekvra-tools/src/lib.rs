@@ -42,7 +42,9 @@ pub use output_filter::{
     Corpus, FilteredOutput, RowRenderer, collapse_progress_lines, filter_command_output,
     render_terminal, strip_escape_sequences,
 };
-pub use patch::{PatchHunk, apply_patch_to_workspace, parse_patch};
+pub use patch::{
+    PatchHunk, apply_patch_to_workspace, build_unified_diff, parse_patch, resolve_inside_workspace,
+};
 pub use permissions::{
     BashSubcommand, DecomposedBashCommand, DecomposedShellCommand, PermissionDecision,
     PermissionEvaluator, ShellSyntax, ToolAction, active_shell_syntax, build_command_scope_ladder,

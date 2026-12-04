@@ -612,7 +612,12 @@ pub async fn apply_file_edits_to_workspace(
     })
 }
 
-pub(crate) fn build_unified_diff(
+/// Renders `old_text` -> `new_text` as a unified diff with `a/`/`b/` headers derived from
+/// `dest_rel` (and `moved_from` when a rename), plus the added and removed line counts.
+///
+/// The shared formatter for tool output cards and the app-server's `thread/snapshot/read`
+/// diffs, so every client renders the same hunk format.
+pub fn build_unified_diff(
     dest_rel: &Path,
     moved_from: Option<&Path>,
     old_text: &str,
@@ -640,7 +645,9 @@ pub(crate) fn build_unified_diff(
     (unified, additions, deletions)
 }
 
-pub(crate) fn resolve_inside_workspace(
+/// Resolves `candidate` against `canonical_ws` into an absolute path plus the workspace-relative
+/// path, rejecting anything that escapes the workspace root lexically or through a symlink.
+pub fn resolve_inside_workspace(
     canonical_ws: &Path,
     candidate: &Path,
 ) -> Result<(PathBuf, PathBuf), ToolsError> {

@@ -492,6 +492,17 @@ impl WorkspaceSnapshotStore {
         Ok(hex)
     }
 
+    /// Reads the content-addressed blob for `sha256`, verifying the stored bytes still hash to it.
+    ///
+    /// Callers outside the crate (the app-server's `thread/snapshot/read` diff) use this to
+    /// materialize a manifest's pre-image without touching the workspace file.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on I/O failure or when the bytes no longer match `sha256`.
+    pub fn read_blob(&self, sha256: &str) -> Result<Vec<u8>, StorageError> {
+        self.read_verified_blob(sha256)
+    }
+
     fn read_verified_blob(&self, expected_sha256: &str) -> Result<Vec<u8>, StorageError> {
         let path = self.blob_path(expected_sha256);
         let bytes = fs::read(&path).map_err(|source| StorageError::Io {

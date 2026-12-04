@@ -98,12 +98,31 @@ directory.
 | Sidebar | Thread list, new thread, resume (`thread/resume` restores history before new turns), rename (`thread/name/set`), archive (`thread/archive`). |
 | Transcript | Streamed Markdown with syntax-highlighted code blocks, todo cards for `dynamicToolCall`, plan updates, and a windowed view that caps mounted turns (60) while keeping the composer responsive on long streams. |
 | Composer | Send prompts and queue them mid-turn; the queue panel edits, reorders, holds, releases, and drains queued prompts at the turn boundary, mirroring the TUI's `/queue`. |
-| Status bar | Connection state, active model and approval policy, live queue count, token/cost telemetry from `thread/usage/read`. |
+| Status bar | Connection state, active model and approval policy, live queue count, token/cost telemetry from `thread/usage/read`, and a Changes toggle that opens the review column. |
+| Changes column | Every file the open session's turns mutated, with added/removed line counts and the turn that last changed it (`thread/snapshot/list`, rebuilt whenever a turn completes or a thread resumes), a side-by-side diff reader for the selected path (pre-image vs current content, `thread/snapshot/read`), and a per-turn rewind action with a preview of the affected paths and a scope choice (`thread/revert`). |
 | Inspectors | Context frame, usage ledger, goal, memory, and skills overlays (`thread/context/read` and friends); thread-bound views prompt you to open a thread first. |
 | Settings | Account state and OAuth sign-in, provider API keys, default model, and per-thread model and approval policy. |
 
 Approvals appear in the transcript as cards; the legacy-elicit surfaces behave like
 the TUI's modals.
+
+### The changes column and its store
+
+The review column reads the session's snapshot store through three app-server
+methods: `thread/snapshot/list` (one manifest per mutating turn, with the per-path
+pre-image digests), `thread/snapshot/read` (one path's unified diff against its
+current workspace content), and `thread/revert` (selector plus `conversation` or
+`conversationAndFiles`). The store is append-only, so a reverted turn keeps its
+manifest; the client therefore bounds the listing to the turns the conversation
+still holds, read through `thread/read`. A revert restores the pre-image files,
+rewinds the conversation, and keeps the abandoned branch session id; the transcript
+records the boundary. The rewind buttons are disabled while a turn runs, and the
+dialog surfaces a refused revert (an unmatched selector, a storage failure) as error
+text that changes nothing.
+
+The UI's pure state keeps `npm run test:unit` (`node --test tests/*.test.ts` in
+`crates/tekvra-desktop/ui`) covering those rules, and `tekvra-desktop --bridge`
+runs the same surface headless for the checklists.
 
 ## 5. Settings, accounts, and providers
 

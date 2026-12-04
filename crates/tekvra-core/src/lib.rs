@@ -79,6 +79,12 @@ pub enum CoreError {
         /// Explanation.
         message: String,
     },
+    /// Revert rejected by the session actor (unmatched turn id or storage failure).
+    #[error("revert error: {message}")]
+    Revert {
+        /// Explanation.
+        message: String,
+    },
     /// Project-memory store failure (size caps, unreadable path).
     #[error("memory error: {message}")]
     Memory {

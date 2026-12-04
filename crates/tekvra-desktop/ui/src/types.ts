@@ -245,6 +245,50 @@ export interface MemoryWrite {
   bytes: number;
 }
 
+/** One `files[]` entry of a `thread/snapshot/list` manifest (phase 4). */
+export interface SnapshotFileEntry {
+  path: string;
+  existed: boolean;
+  sha256?: string;
+  mode?: number | null;
+}
+
+/** One manifest of `thread/snapshot/list` (phase 4). */
+export interface SnapshotManifestEntry {
+  snapshotId: string;
+  sessionId: string;
+  turnId: string;
+  seq: number;
+  workspaceRoot: string;
+  files: SnapshotFileEntry[];
+}
+
+/** `thread/snapshot/read` result: one path's pre-image diff against the current file. */
+export interface SnapshotRead {
+  threadId: string;
+  snapshotId: string;
+  turnId: string;
+  seq: number;
+  path: string;
+  existsInWorkspace: boolean;
+  existedBeforeTurn: boolean;
+  sha256?: string;
+  mode?: number | null;
+  unifiedDiff: string;
+  additions: number;
+  deletions: number;
+}
+
+/** `thread/revert` result (phase 4). */
+export interface RevertResult {
+  threadId: string;
+  turnId: string;
+  scope: "conversation" | "conversationAndFiles";
+  restoredPaths: string[];
+  remainingRecords: number;
+  preservedBranchSessionId: string | null;
+}
+
 /** `skills/list` result. */
 export interface SkillsList {
   data: Array<{ cwd: string; errors: string[]; skills: SkillEntry[] }>;

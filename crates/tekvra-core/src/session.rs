@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use tekvra_config::{LspServerConfig, ResolvedConfig};
 use tekvra_protocol::{
     ApprovalPrompt, ApprovalResolution, FileDiffEntry, InputDeliveryMode, InputImage,
-    PermissionMode, QueueChange, QueueEdit, QueuedPrompt, RevertScope, SessionCommand,
-    SessionEvent, TodoItem, TodoStatus, TokenUsage, ToolOutput,
+    PermissionMode, QueueChange, QueueEdit, QueuedPrompt, RevertOutcomeReport, RevertScope,
+    SessionCommand, SessionEvent, TodoItem, TodoStatus, TokenUsage, ToolOutput,
 };
 use tekvra_providers::{
     CompletionRequest, JobRole, MessagePart, MessageRole, ModelRouter, ProviderDriver,
@@ -53,6 +53,9 @@ type PendingApprovalsMap = Arc<Mutex<HashMap<String, oneshot::Sender<ApprovalRes
 /// Queued user input: prompt text plus pre-validated image attachments.
 type PendingUserInput = (String, Vec<InputImage>);
 type PendingQuestionsMap = Arc<Mutex<HashMap<String, oneshot::Sender<QuestionAnswers>>>>;
+/// Callers awaiting a reported revert outcome, keyed by the `reply_token` they registered.
+type PendingRevertReplies =
+    Arc<Mutex<HashMap<String, oneshot::Sender<Result<RevertOutcomeReport, String>>>>>;
 
 /// Clones the current queue snapshot.
 fn queue_items(queue: &Arc<Mutex<MessageQueue>>) -> Vec<QueuedPrompt> {
@@ -60,6 +63,21 @@ fn queue_items(queue: &Arc<Mutex<MessageQueue>>) -> Vec<QueuedPrompt> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .snapshot()
+}
+
+/// Hands a revert result to the caller registered under `token`, if it is still waiting.
+fn pending_revert_reply(
+    replies: &PendingRevertReplies,
+    token: &str,
+    outcome: Result<RevertOutcomeReport, String>,
+) {
+    if let Some(tx) = replies
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(token)
+    {
+        let _ = tx.send(outcome);
+    }
 }
 
 /// Persists the queue snapshot, reporting a storage failure as a non-fatal `ConfigWarning`.
@@ -315,6 +333,7 @@ pub struct SessionHandle {
     event_tx: broadcast::Sender<SessionEvent>,
     shared_state: Arc<Mutex<SessionRuntimeState>>,
     queue: Arc<Mutex<MessageQueue>>,
+    revert_replies: PendingRevertReplies,
     subagents: Option<SubagentManager>,
     pty_manager: PtySessionManager,
 }
@@ -337,6 +356,50 @@ impl SessionHandle {
             .map_err(|_| CoreError::SessionClosed {
                 session_id: self.session_id.clone(),
             })
+    }
+
+    /// Reverts the session to `target_id` and awaits the executed outcome.
+    ///
+    /// Unlike the fire-and-forget [`SessionCommand::RevertTo`] the interactive hosts send, this
+    /// reports restored paths, the archived branch session, and the remaining record count to the
+    /// caller. The actor applies the revert at the next turn boundary, exactly as the interactive
+    /// path does.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::SessionClosed`] when the actor is gone, or the actor's revert error
+    /// (an unmatched turn id or a storage failure) when the revert did not apply.
+    pub async fn revert(
+        &self,
+        target_id: &str,
+        scope: RevertScope,
+    ) -> Result<RevertOutcomeReport, CoreError> {
+        let reply_token = format!("rv_{}", Uuid::now_v7().simple());
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut replies = self
+                .revert_replies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            replies.insert(reply_token.clone(), tx);
+        }
+        let command = SessionCommand::RevertToWithReport {
+            target_id: target_id.to_string(),
+            scope,
+            reply_token: reply_token.clone(),
+        };
+        if let Err(err) = self.send(command).await {
+            let mut replies = self
+                .revert_replies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            replies.remove(&reply_token);
+            return Err(err);
+        }
+        rx.await
+            .map_err(|_| CoreError::SessionClosed {
+                session_id: self.session_id.clone(),
+            })?
+            .map_err(|message| CoreError::Revert { message })
     }
 
     /// Subscribes to broadcast [`SessionEvent`] notifications.
@@ -388,6 +451,8 @@ enum RunnerWork {
     RevertTo {
         target_id: String,
         scope: RevertScope,
+        /// Pending reply channel when a caller awaits the executed outcome.
+        reply_token: Option<String>,
     },
     UndoLastTurn {
         scope: RevertScope,
@@ -1275,6 +1340,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
     let replace_slot: Arc<Mutex<Option<PendingUserInput>>> = Arc::new(Mutex::new(None));
     let pending_approvals: PendingApprovalsMap = Arc::new(Mutex::new(HashMap::new()));
     let pending_questions: PendingQuestionsMap = Arc::new(Mutex::new(HashMap::new()));
+    let revert_replies: PendingRevertReplies = Arc::new(Mutex::new(HashMap::new()));
 
     // User-initiated `!` shell commands: authorized through the `exec_command` ladder and run in
     // their own task, so nothing enters the frame, the rollout, or the transcript.
@@ -1434,7 +1500,22 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
                         );
                     }
                     SessionCommand::RevertTo { target_id, scope } => {
-                        let _ = router_work_tx.send(RunnerWork::RevertTo { target_id, scope });
+                        let _ = router_work_tx.send(RunnerWork::RevertTo {
+                            target_id,
+                            scope,
+                            reply_token: None,
+                        });
+                    }
+                    SessionCommand::RevertToWithReport {
+                        target_id,
+                        scope,
+                        reply_token,
+                    } => {
+                        let _ = router_work_tx.send(RunnerWork::RevertTo {
+                            target_id,
+                            scope,
+                            reply_token: Some(reply_token),
+                        });
                     }
                     SessionCommand::UndoLastTurn { scope } => {
                         let _ = router_work_tx.send(RunnerWork::UndoLastTurn { scope });
@@ -1467,6 +1548,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
     let runner_pty = pty_manager.clone();
     let runner_read_stamps = Arc::clone(&read_stamps);
     let runner_queue = Arc::clone(&queue);
+    let actor_revert_replies = Arc::clone(&revert_replies);
 
     tokio::spawn(async move {
         // Build once so every per-turn `ToolExecutionContext` reuses the same servers.
@@ -1514,6 +1596,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
                 pending_approvals,
                 pending_questions,
             }),
+            revert_replies: actor_revert_replies,
             event_tx: runner_event_tx,
             shared_state: runner_shared_state,
             queue: runner_queue,
@@ -1612,6 +1695,7 @@ pub fn spawn_session(bootstrap: SessionBootstrap) -> Result<SessionHandle, CoreE
         event_tx,
         shared_state,
         queue,
+        revert_replies,
         subagents,
         pty_manager,
     })
@@ -1660,6 +1744,8 @@ struct SessionActor {
     event_tx: broadcast::Sender<SessionEvent>,
     shared_state: Arc<Mutex<SessionRuntimeState>>,
     queue: Arc<Mutex<MessageQueue>>,
+    /// Callers awaiting a reported revert outcome.
+    revert_replies: PendingRevertReplies,
     is_turn_running: Arc<AtomicBool>,
     current_cancel: Arc<Mutex<CancellationToken>>,
     /// Parent of the running turn's tool spans; `None` between turns or with telemetry off.
@@ -1754,8 +1840,12 @@ impl SessionActor {
                     });
                 }
             }
-            RunnerWork::RevertTo { target_id, scope } => {
-                self.revert_to_turn(&target_id, scope);
+            RunnerWork::RevertTo {
+                target_id,
+                scope,
+                reply_token,
+            } => {
+                self.revert_to_turn(&target_id, scope, reply_token);
             }
             RunnerWork::UndoLastTurn { scope } => {
                 let latest_turn = self.rollout_records.iter().rev().find_map(|r| match r {
@@ -1763,7 +1853,7 @@ impl SessionActor {
                     _ => None,
                 });
                 match latest_turn {
-                    Some(turn_id) => self.revert_to_turn(&turn_id, scope),
+                    Some(turn_id) => self.revert_to_turn(&turn_id, scope, None),
                     None => {
                         let _ = self.event_tx.send(SessionEvent::ConfigWarning {
                             summary: "Nothing to undo: no recorded turns in this session yet."
@@ -1946,7 +2036,11 @@ impl SessionActor {
     }
 
     /// Shared revert pipeline used by `RevertTo` and `UndoLastTurn`.
-    fn revert_to_turn(&mut self, target_id: &str, scope: RevertScope) {
+    ///
+    /// When `reply_token` is present the outcome is reported to the registered caller instead of
+    /// the `ConfigWarning` fallback, so interactive hosts keep their existing warning overlay and
+    /// protocol clients get a typed result.
+    fn revert_to_turn(&mut self, target_id: &str, scope: RevertScope, reply_token: Option<String>) {
         let now_epoch = jiff::Timestamp::now().as_second();
         let res = {
             let idx = self
@@ -1964,6 +2058,14 @@ impl SessionActor {
         };
         match res {
             Ok(outcome) => {
+                if let Some(token) = reply_token {
+                    let report = RevertOutcomeReport {
+                        restored_paths: outcome.restored_paths.clone(),
+                        preserved_branch_session_id: outcome.preserved_branch_session_id.clone(),
+                        remaining_records: outcome.remaining_records,
+                    };
+                    pending_revert_reply(&self.revert_replies, &token, Ok(report));
+                }
                 if matches!(
                     scope,
                     RevertScope::ConversationOnly | RevertScope::ConversationAndFiles
@@ -2002,10 +2104,14 @@ impl SessionActor {
                 self.sync_shared_state();
             }
             Err(err) => {
-                let _ = self.event_tx.send(SessionEvent::ConfigWarning {
-                    summary: format!("Revert failed: {err}"),
-                    details: None,
-                });
+                if let Some(token) = reply_token {
+                    pending_revert_reply(&self.revert_replies, &token, Err(err.to_string()));
+                } else {
+                    let _ = self.event_tx.send(SessionEvent::ConfigWarning {
+                        summary: format!("Revert failed: {err}"),
+                        details: None,
+                    });
+                }
             }
         }
     }

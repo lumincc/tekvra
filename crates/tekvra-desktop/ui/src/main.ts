@@ -4,6 +4,7 @@
 // later `connection` frame updates the indicator, the composer gate, and the
 // transcript's disconnected marker.
 
+import { ChangesPane } from "./changes";
 import { Composer } from "./composer";
 import { Dialogs } from "./dialogs";
 import { el } from "./dom";
@@ -30,7 +31,10 @@ const overlay = el("div", { class: "dialog-overlay hidden", id: "dialog-overlay"
 // so opening one never clobbers a pending approval or question.
 const clientOverlay = el("div", { class: "dialog-overlay hidden", id: "client-overlay" });
 const main = el("main", { class: "main" }, transcriptEl, statusEl, composerEl);
-app.replaceChildren(sidebarEl, main, overlay, clientOverlay);
+// Phase 4 review column: the changes view, the side-by-side diff reader, and the per-turn
+// revert action for the open session. It toggles beside the transcript, never over it.
+const changesEl = el("aside", { class: "changes hidden", id: "changes" });
+app.replaceChildren(sidebarEl, main, changesEl, overlay, clientOverlay);
 
 const rpc = new RpcClient();
 const transcript = new Transcript(transcriptEl);
@@ -105,6 +109,8 @@ const sidebar = new Sidebar(sidebarEl, rpc, clientOverlay, {
   onThreadResumed: (thread, result) => {
     activeThreadId = thread.id;
     transcript.restoreThread(thread);
+    // A resumed session rebuilds its changes view from the snapshot manifests.
+    changes.setThread(thread.id);
     showWorkspace(result.cwd);
     threadModel = { model: result.model, provider: result.modelProvider };
     threadApprovalPolicy = result.approvalPolicy;
@@ -117,6 +123,7 @@ const sidebar = new Sidebar(sidebarEl, rpc, clientOverlay, {
     // A fresh thread starts with a clean transcript; the old thread's items
     // must not bleed into the next send.
     transcript.reset();
+    changes.setThread(null);
     threadApprovalPolicy = null;
     threadModel = null;
     status.setModel("—", "—");
@@ -129,6 +136,17 @@ const sidebar = new Sidebar(sidebarEl, rpc, clientOverlay, {
 const composer = new Composer(composerEl, rpc, {
   activeThreadId: () => activeThreadId,
   onSend: (text) => void send(text),
+  onError: showError,
+});
+
+// Changes pane (phase 4): live file-change items, a store-driven rebuild on turn completion
+// and resume, and the revert preview/confirmation over `thread/revert`.
+const changes = new ChangesPane(changesEl, {
+  rpc,
+  overlay: clientOverlay,
+  activeThreadId: () => activeThreadId,
+  isRunning: () => composer.isRunning,
+  onRevertBoundary: (note) => transcript.boundaryNote(note),
   onError: showError,
 });
 
@@ -184,6 +202,12 @@ const settings = new Settings(
 );
 status.setWorkspaceClickHandler(() => workspace.open(workspaceCwd));
 status.setSettingsClickHandler(() => void settings.open());
+// The review column toggles beside the transcript; the status cell carries the live count.
+status.setChangesClickHandler(() => {
+  const open = changesEl.classList.toggle("hidden");
+  app.classList.toggle("changes-open", !open);
+  if (!open) changes.setThread(activeThreadId);
+});
 
 async function send(text: string): Promise<void> {
   if (!status.canSend()) {
@@ -197,6 +221,7 @@ async function send(text: string): Promise<void> {
       if (workspaceCwd) params.cwd = workspaceCwd;
       const start = (await rpc.request("thread/start", params)) as ThreadStartResult;
       activeThreadId = start.thread.id;
+      changes.setThread(start.thread.id);
       sidebar.setActiveThread(start.thread);
       showWorkspace(start.cwd);
       threadModel = { model: start.model, provider: start.modelProvider };
@@ -231,8 +256,9 @@ rpc.addListener((msg: InboundMsg) => {
   }
 
   // Notification frame: the transcript renders protocol order; the status bar
-  // consumes usage separately.
+  // consumes usage separately and the changes pane watches file-change items.
   transcript.handle(msg);
+  changes.applyNotification(msg);
   if (msg.method === "thread/tokenUsage/updated") {
     const params = (msg.params ?? {}) as { tokenUsage?: Parameters<StatusBar["setUsage"]>[0] };
     if (params.tokenUsage) status.setUsage(params.tokenUsage);
@@ -258,5 +284,6 @@ void (async () => {
   // Headless checklist hook: the windowed-rendering scenario drives the same
   // notification path the backend uses.
   (window as unknown as Record<string, unknown>).__transcript = transcript;
+  (window as unknown as Record<string, unknown>).__changes = changes;
   (window as unknown as Record<string, unknown>).__booted = true;
 })();

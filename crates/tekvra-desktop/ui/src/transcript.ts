@@ -420,6 +420,15 @@ export class Transcript {
     }
   }
 
+  /**
+   * Renders a client-side boundary note: the phase-4 revert outcome (which turn the
+   * conversation rewound to, how many paths were restored). It is not a protocol frame,
+   * so it never replays from the rollout.
+   */
+  boundaryNote(text: string): void {
+    this.note(text);
+  }
+
   private note(text: string): void {
     const view = this.currentTurn;
     if (!view) return;

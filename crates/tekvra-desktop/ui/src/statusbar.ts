@@ -23,6 +23,7 @@ export class StatusBar {
   private readonly gear: HTMLButtonElement;
   private readonly queueButton: HTMLButtonElement;
   private readonly inspectButton: HTMLButtonElement;
+  private readonly changesButton: HTMLButtonElement;
   private state: ConnectionEvent["state"] = "connecting";
   private modelProvider = "";
   private modelOverride: string | null = null;
@@ -30,6 +31,7 @@ export class StatusBar {
   private onSettingsClick: () => void = () => undefined;
   private onQueueClick: () => void = () => undefined;
   private onInspectClick: () => void = () => undefined;
+  private onChangesClick: () => void = () => undefined;
 
   constructor(root: HTMLElement, rpc: RpcClient) {
     this.connText = el("span", { class: "conn-text" }, "connecting");
@@ -67,6 +69,13 @@ export class StatusBar {
       "aria-label": "Queue",
       onclick: () => this.onQueueClick(),
     }, "queue 0") as HTMLButtonElement;
+    this.changesButton = el("button", {
+      class: "changes-button",
+      type: "button",
+      title: "Changes: every file this session mutated, its diff, and per-turn rewind",
+      "aria-label": "Changes",
+      onclick: () => this.onChangesClick(),
+    }, "changes") as HTMLButtonElement;
     this.inspectButton = el("button", {
       class: "inspect-button",
       type: "button",
@@ -74,7 +83,7 @@ export class StatusBar {
       "aria-label": "Inspectors",
       onclick: () => this.onInspectClick(),
     }, "inspect") as HTMLButtonElement;
-    root.replaceChildren(this.conn, this.workspace, this.model, this.mode, this.usage, this.queueButton, this.inspectButton, this.gear);
+    root.replaceChildren(this.conn, this.workspace, this.model, this.mode, this.usage, this.queueButton, this.changesButton, this.inspectButton, this.gear);
   }
 
   /** Reflects the live queue size from `turn/queue/updated` snapshots. */
@@ -90,6 +99,11 @@ export class StatusBar {
   /** Registers the handler that opens the inspectors dialog (set by main once built). */
   setInspectClickHandler(handler: () => void): void {
     this.onInspectClick = handler;
+  }
+
+  /** Registers the handler that toggles the phase-4 changes column (set by main once built). */
+  setChangesClickHandler(handler: () => void): void {
+    this.onChangesClick = handler;
   }
 
   /** The composer may send only while a backend is connected. */

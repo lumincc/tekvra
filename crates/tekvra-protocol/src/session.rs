@@ -33,6 +33,17 @@ pub enum RevertScope {
     ConversationAndFiles,
 }
 
+/// Outcome a session actor reports back to a caller that asked for a synchronous revert.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertOutcomeReport {
+    /// Restored (or deleted) workspace-relative paths.
+    pub restored_paths: Vec<String>,
+    /// Archived session holding the abandoned conversation branch, when the conversation rewound.
+    pub preserved_branch_session_id: Option<String>,
+    /// Records left in the active rollout log after the revert.
+    pub remaining_records: usize,
+}
+
 /// Multimodal image attachment supplied on the wire by CLI/TUI frontends and converted into
 /// provider `MessagePart::Image` blocks by the session runner (never stored in rollouts directly).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +216,18 @@ pub enum SessionCommand {
         target_id: String,
         /// Revert mode (`ConversationOnly`, `FilesOnly`, `ConversationAndFiles`).
         scope: RevertScope,
+    },
+    /// Revert session state to a target turn and report the executed outcome to the caller.
+    ///
+    /// `reply_token` names the pending reply channel registered on the sending handle
+    /// (`SessionHandle::revert`); fire-and-forget hosts keep using `RevertTo`.
+    RevertToWithReport {
+        /// Target turn/message id.
+        target_id: String,
+        /// Revert mode (`ConversationOnly`, `FilesOnly`, `ConversationAndFiles`).
+        scope: RevertScope,
+        /// Correlation token for the reply channel registered on the handle.
+        reply_token: String,
     },
     /// Manually compact the context into a fresh frame generation, reporting token deltas
     /// via [`SessionEvent::CompactionCompleted`].

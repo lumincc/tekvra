@@ -38,8 +38,8 @@ use tekvra_providers::{
     ToolDefinition, build_oauth_http_client, exchange_oauth_token, generate_pkce_pair,
 };
 use tekvra_storage::{
-    RolloutLog, RolloutRecord, SessionSummary, StateIndex, StorageError, WorkspaceSnapshotStore,
-    snapshots::resolve_turn_id,
+    FilePreImage, RolloutLog, RolloutRecord, SessionSummary, StateIndex, StorageError,
+    WorkspaceSnapshotStore, snapshots::resolve_turn_id,
 };
 use tekvra_tools::{
     McpAuthStatus, McpGateway, MemoryStore, PtyCommandRequest, PtySessionManager, ToolsError,
@@ -308,6 +308,9 @@ impl JsonRpcConnection {
             "thread/archive" => self.rpc_thread_archive(params, true),
             "thread/unarchive" => self.rpc_thread_archive(params, false),
             "thread/rollback" => self.rpc_thread_rollback(params).await,
+            "thread/snapshot/list" => self.rpc_thread_snapshot_list(params),
+            "thread/snapshot/read" => self.rpc_thread_snapshot_read(params),
+            "thread/revert" => self.rpc_thread_revert(params).await,
             "thread/compact/start" => self.rpc_thread_compact_start(params).await,
             "thread/context/read" => self.rpc_thread_context_read(params),
             "thread/goal/set" => self.rpc_thread_goal_set(params).await,
@@ -823,6 +826,143 @@ impl JsonRpcConnection {
                 .map_err(|e| (-32603, e.to_string()))?;
         }
         Ok(json!({ "thread": thread_val }))
+    }
+
+    /// `thread/snapshot/list`: the loaded thread's pre-mutation snapshot manifests, newest first.
+    ///
+    /// The manifests are the changes view's source of truth (design D3): each one carries the
+    /// owning turn id, its monotonic sequence, and per-path pre-image summaries describing the
+    /// state captured before that turn's mutations.
+    fn rpc_thread_snapshot_list(&self, params: Value) -> Result<Value, (i64, String)> {
+        let thread_id = req_str(&params, "threadId")?;
+        let handle = self.lookup_handle(&thread_id)?;
+        let mut manifests = self
+            .state
+            .snapshots
+            .list_manifests(handle.session_id())
+            .map_err(storage_error_rpc)?;
+        manifests.reverse();
+        let data: Vec<Value> = manifests.iter().map(snapshot_manifest_wire).collect();
+        Ok(json!({ "data": data }))
+    }
+
+    /// `thread/snapshot/read`: the unified diff of one manifest path against its current
+    /// workspace content, with added/removed line counts.
+    ///
+    /// The diff is computed server side from the snapshot store's content-addressed blob and the
+    /// current file, so a deleted file renders as removed content and a file the turn created
+    /// renders as added content. A path outside the manifest's workspace root, or one the manifest
+    /// never captured, is refused with `-32602`.
+    fn rpc_thread_snapshot_read(&self, params: Value) -> Result<Value, (i64, String)> {
+        let thread_id = req_str(&params, "threadId")?;
+        let snapshot_id = req_str(&params, "snapshotId")?;
+        let rel = req_str(&params, "path")?;
+        let handle = self.lookup_handle(&thread_id)?;
+        let manifests = self
+            .state
+            .snapshots
+            .list_manifests(handle.session_id())
+            .map_err(storage_error_rpc)?;
+        let manifest = manifests
+            .iter()
+            .find(|m| m.snapshot_id == snapshot_id)
+            .ok_or_else(|| {
+                (
+                    -32602,
+                    format!("snapshot `{snapshot_id}` is unknown for thread `{thread_id}`"),
+                )
+            })?;
+        let entry = manifest.entries.get(&rel).ok_or_else(|| {
+            (
+                -32602,
+                format!("path `{rel}` is absent from snapshot `{snapshot_id}`"),
+            )
+        })?;
+        let (abs, workspace_rel) = resolve_snapshot_path(&manifest.workspace_root, &rel)?;
+
+        let (pre_image_bytes, existed_before) = match entry {
+            FilePreImage::Existed { sha256, .. } => (
+                Some(self.state.snapshots.read_blob(sha256).map_err(|e| {
+                    (
+                        -32603,
+                        format!("failed to read pre-image blob `{sha256}`: {e}"),
+                    )
+                })?),
+                true,
+            ),
+            FilePreImage::Absent => (None, false),
+        };
+        let pre_image_text = pre_image_bytes
+            .as_deref()
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            .unwrap_or_default();
+        let (current_text, current_exists) = match fs::read(&abs) {
+            Ok(bytes) => (String::from_utf8_lossy(&bytes).into_owned(), true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (String::new(), false),
+            Err(err) => {
+                return Err((-32603, format!("failed to read `{}`: {err}", abs.display())));
+            }
+        };
+
+        let (unified_diff, additions, deletions) =
+            tekvra_tools::build_unified_diff(&workspace_rel, None, &pre_image_text, &current_text);
+        let mut result = json!({
+            "threadId": thread_id,
+            "snapshotId": manifest.snapshot_id,
+            "turnId": manifest.turn_id,
+            "seq": manifest.seq,
+            "path": rel,
+            "existsInWorkspace": current_exists,
+            "existedBeforeTurn": existed_before,
+            "unifiedDiff": unified_diff,
+            "additions": additions,
+            "deletions": deletions,
+        });
+        if let FilePreImage::Existed { sha256, mode } = entry {
+            result["sha256"] = json!(sha256);
+            result["mode"] = json!(mode);
+        }
+        Ok(result)
+    }
+
+    /// `thread/revert`: rewinds the loaded thread to `turnId`, reporting the executed outcome.
+    ///
+    /// The selector is resolved against the session's rollout records exactly as the interactive
+    /// revert does (a 1-based turn index or an exact turn id), an unmatched selector is `-32602`,
+    /// and a storage failure during the revert is `-32603`. The thread stays loaded at its new
+    /// boundary, so a later `thread/snapshot/list` shows the same manifests.
+    async fn rpc_thread_revert(&self, params: Value) -> Result<Value, (i64, String)> {
+        let thread_id = req_str(&params, "threadId")?;
+        let selector = req_str(&params, "turnId")?;
+        let scope = match params.get("scope").and_then(Value::as_str) {
+            None | Some("conversationAndFiles") => RevertScope::ConversationAndFiles,
+            Some("conversation") => RevertScope::ConversationOnly,
+            Some(other) => {
+                return Err((
+                    -32602,
+                    format!(
+                        "Invalid params: `scope` must be `conversation` or `conversationAndFiles`, got `{other}`"
+                    ),
+                ));
+            }
+        };
+        let handle = self.lookup_handle(&thread_id)?;
+        let records =
+            RolloutLog::read_records_readonly(&self.config_paths().state_dir, handle.session_id())
+                .map_err(|e| (-32603, e.to_string()))?;
+        let turn_id = resolve_turn_id(&records, &selector).map_err(storage_error_rpc)?;
+        let outcome = handle
+            .revert(&turn_id, scope)
+            .await
+            .map_err(|e| (-32603, e.to_string()))?;
+        Ok(json!({
+            "threadId": thread_id,
+            "turnId": turn_id,
+            "scope": scope_wire_name(scope),
+            "restoredPaths": outcome.restored_paths,
+            "remainingRecords": outcome.remaining_records,
+            "preservedBranchSessionId": outcome.preserved_branch_session_id,
+        }))
     }
 
     /// `thread/compact/start`: queues `SessionCommand::Compact` on the loaded
@@ -2971,6 +3111,71 @@ fn req_str(params: &Value, key: &str) -> Result<String, (i64, String)> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| (-32602, format!("missing string parameter `{key}`")))
+}
+
+/// Renders one `SnapshotManifest` for `thread/snapshot/list`: newest-first manifests whose
+/// `files` array summarizes each captured pre-image.
+fn snapshot_manifest_wire(manifest: &tekvra_storage::SnapshotManifest) -> Value {
+    let files: Vec<Value> = manifest
+        .entries
+        .iter()
+        .map(|(path, entry)| match entry {
+            FilePreImage::Absent => json!({ "path": path, "existed": false }),
+            FilePreImage::Existed { sha256, mode } => {
+                json!({ "path": path, "existed": true, "sha256": sha256, "mode": mode })
+            }
+        })
+        .collect();
+    json!({
+        "snapshotId": manifest.snapshot_id,
+        "sessionId": manifest.session_id,
+        "turnId": manifest.turn_id,
+        "seq": manifest.seq,
+        "workspaceRoot": manifest.workspace_root,
+        "files": files,
+    })
+}
+
+/// Resolves a manifest's workspace-relative `rel` path inside the manifest's workspace root,
+/// refusing anything that escapes it lexically or through a symlink (`-32602`).
+fn resolve_snapshot_path(
+    workspace_root: &Path,
+    rel: &str,
+) -> Result<(PathBuf, PathBuf), (i64, String)> {
+    let candidate = Path::new(rel);
+    let violation = |message: String| (-32602_i64, message);
+    if candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(violation(format!(
+            "path `{rel}` is not a workspace-relative path inside `{}`",
+            workspace_root.display()
+        )));
+    }
+    let canonical_ws = fs::canonicalize(workspace_root).map_err(|e| {
+        (
+            -32603,
+            format!(
+                "failed to resolve workspace root `{}`: {e}",
+                workspace_root.display()
+            ),
+        )
+    })?;
+    tekvra_tools::resolve_inside_workspace(&canonical_ws, candidate).map_err(|err| match err {
+        ToolsError::PathViolation { message, .. } => violation(message),
+        other => (-32603, other.to_string()),
+    })
+}
+
+/// Wire name of a revert scope in `thread/revert` responses.
+fn scope_wire_name(scope: RevertScope) -> &'static str {
+    match scope {
+        RevertScope::ConversationOnly => "conversation",
+        RevertScope::FilesOnly => "files",
+        RevertScope::ConversationAndFiles => "conversationAndFiles",
+    }
 }
 
 /// Maps a storage failure to a JSON-RPC code: missing session/turn selectors are invalid params,

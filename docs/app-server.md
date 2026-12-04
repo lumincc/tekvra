@@ -21,7 +21,7 @@ When `--auth-token` is set on `ws://`, HTTP upgrade requests lacking `Authorizat
 
 Clients MUST send `initialize` (followed by `initialized`) before invoking domain methods:
 
-- **Lifecycle**: `thread/start`, `thread/resume`, `thread/fork`, `thread/list`, `thread/loaded/list`, `thread/read`, `thread/archive`, `thread/unarchive`, `thread/rollback`, `thread/compact/start` (queues `SessionCommand::Compact` on the loaded thread; forwarded compaction events report completion), `thread/name/set`, `thread/context/read` (the `/context` overlay's inputs), `thread/usage/read` (cumulative tokens and cost), `thread/approvalPolicy/set` (the thread's stored policy), `thread/goal/set`, `thread/goal/read` (the evidence-gated goal) — see [Live queue, context, memory, goal, skills reload](#live-queue-context-memory-goal-skills-reload) and [Thread usage, approval policy, folder trust](#thread-usage-approval-policy-folder-trust)
+- **Lifecycle**: `thread/start`, `thread/resume`, `thread/fork`, `thread/list`, `thread/loaded/list`, `thread/read`, `thread/archive`, `thread/unarchive`, `thread/rollback`, `thread/compact/start` (queues `SessionCommand::Compact` on the loaded thread; forwarded compaction events report completion), `thread/name/set`, `thread/context/read` (the `/context` overlay's inputs), `thread/usage/read` (cumulative tokens and cost), `thread/approvalPolicy/set` (the thread's stored policy), `thread/goal/set`, `thread/goal/read` (the evidence-gated goal) — see [Live queue, context, memory, goal, skills reload](#live-queue-context-memory-goal-skills-reload), [Thread usage, approval policy, folder trust](#thread-usage-approval-policy-folder-trust), and [Snapshot review](#snapshot-review-threadsnapshotlist-threadsnapshotread-threadrevert) (`thread/snapshot/list`, `thread/snapshot/read`, `thread/revert`)
 - **Forking at a turn**: `thread/fork { threadId, lastTurnId? }` copies the conversation through `lastTurnId` (a turn id or its 1-based number; omitted = the whole session) into a new parent-linked thread with the kept turns' snapshots; an unknown turn, an out-of-range number, or an unknown `threadId` is `-32602` with the cause in the message, never an empty thread.
 - **Turns & Review**: `turn/start`, `turn/steer` (mapped onto non-destructive `Guide` delivery), `turn/interrupt`, `turn/queue/list`, `turn/queue/edit` (the live message queue), `review/start`; a `turn/start` sent while a turn runs is queued (bounded 32 prompts × 16 KiB), runs one prompt per turn boundary after the current turn, and is held after `turn/interrupt` until the host sends it again
 - **Interactive PTY**: `command/exec`, `command/exec/write`, `command/exec/resize`, `command/exec/terminate`
@@ -131,6 +131,49 @@ A `turn/start` that does pass `approvalPolicy` (or `approvalsReviewer`/`sandboxP
 ```
 
 A directory is trusted when it or an ancestor is in the store, so revoking a nested directory whose ancestor is trusted answers `trusted: true`. The decision takes effect at the next configuration load: because the app-server loads configuration once at startup, a client that changes trust restarts the backend in that directory (as the desktop shell does) and then `thread/start` sees the project's `.tekvra/`, skills, and commands honoured or withheld. A missing `cwd` or a missing/non-boolean `trusted` is `-32602`; an unloadable or unwritable trust store is `-32603` and changes nothing on disk.
+
+## Snapshot review: `thread/snapshot/list`, `thread/snapshot/read`, `thread/revert`
+
+These three methods give a desktop or IDE client the review loop the TUI exposes through its revert overlay: which workspace files a session mutated, what a turn's mutation changed, and rewinding the loaded thread to a chosen turn. They read the same content-addressed snapshot store (`<state_dir>/snapshots/blobs/<sha256>`, manifests under `<state_dir>/snapshots/manifests/<session_id>`) and run the same revert pipeline; every `threadId` must name a loaded thread or the request fails with `-32602` (`thread `…` is not loaded`) and changes nothing.
+
+**Listing a thread's snapshots.** `thread/snapshot/list { threadId }` answers the loaded session's manifests, newest first:
+
+```json
+{ "data": [ {
+    "snapshotId": "snap_000002_0198…",
+    "sessionId": "thr_0198…",
+    "turnId": "turn_0198…",
+    "seq": 2,
+    "workspaceRoot": "/home/me/code/proj",
+    "files": [ { "path": "src/auth_handler.rs", "existed": true, "sha256": "9f2c…", "mode": 420 } ]
+} ] }
+```
+
+Each manifest describes the state captured *before* that turn's mutations: `seq` is the monotonic per-session sequence (`1` for the first mutating turn), and every `files[]` entry reports the workspace-relative `path`, whether the file `existed` before the turn, and, when it existed, its pre-image `sha256` digest and Unix `mode` (`null` on Windows). A session that has not mutated a file yet answers `{ "data": [] }`. A store read failure is `-32603`.
+
+**Reading one path's diff.** `thread/snapshot/read { threadId, snapshotId, path }` diffs the stored pre-image against the file's current workspace content and answers:
+
+```json
+{ "threadId": "thr_0198…", "snapshotId": "snap_000002_0198…", "turnId": "turn_0198…", "seq": 2,
+  "path": "src/auth_handler.rs", "existsInWorkspace": true, "existedBeforeTurn": true,
+  "sha256": "9f2c…", "mode": 420,
+  "unifiedDiff": "--- a/src/auth_handler.rs\n+++ b/src/auth_handler.rs\n@@ -1 +1 @@\n-pub fn verify() {}\n+pub fn verify() { /* trusted */ }\n",
+  "additions": 1, "deletions": 1 }
+```
+
+The diff is computed server side from the snapshot blob and the current file, in the same hunk format the transcript's `fileChange` cards use (`build_unified_diff`, `a/`/`b/` headers, `additions`/`deletions` counted per changed line), so a client renders both identically. A file the turn deleted after its snapshot answers `existsInWorkspace: false` with the pre-image content shown as removed lines; a file the turn created answers `existedBeforeTurn: false` with added lines. The read never touches anything outside the manifest's `workspaceRoot`: an absolute path, a `..` escape, a symlink out of the workspace, a path the manifest never captured, or an unknown `snapshotId` is `-32602` naming the problem; an unreadable blob or file is `-32603`.
+
+**Reverting to a turn.** `thread/revert { threadId, turnId, scope }` rewinds the loaded thread and reports the executed outcome:
+
+```json
+{ "threadId": "thr_0198…", "turnId": "turn_0198…", "scope": "conversationAndFiles",
+  "restoredPaths": [ "src/auth_handler.rs" ], "remainingRecords": 3,
+  "preservedBranchSessionId": "thr_abandoned_0199…" }
+```
+
+`turnId` is resolved exactly as the interactive clients resolve it: an ASCII-digit selector is the 1-based turn number, anything else must match a turn id, and an unmatched selector answers `-32602` before the revert is sent (nothing changes). `scope` is `"conversation"` (transcript rewinds, workspace files untouched, `restoredPaths` empty) or `"conversationAndFiles"` (both, with the pre-image files restored or deleted); any other value is `-32602`. The response reports the workspace-relative `restoredPaths` (`[]` for the conversation-only scope), the records `remainingRecords` left in the rollout, and the `preservedBranchSessionId` that archived the abandoned conversation branch (`null` only when the transcript did not rewind). A storage failure during the revert is `-32603`.
+
+The revert runs on the session actor at the next turn boundary, exactly as the TUI's overlay does: a `thread/revert` sent while a turn is running is answered after that turn finishes, and the thread stays loaded at its new boundary, so a following `thread/snapshot/list` still answers and a later `turn/start` continues on the rewound conversation. `thread/revert` supersedes the older fire-and-forget `thread/rollback { threadId, turnId? }`, which stays supported and applies the `conversationAndFiles` scope without reporting an outcome.
 
 ## Policy Mapping & `configWarning` Disclosure
 

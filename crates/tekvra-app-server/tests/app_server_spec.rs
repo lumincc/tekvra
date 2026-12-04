@@ -3888,3 +3888,338 @@ async fn skills_reload_makes_a_new_project_skill_visible() {
         .await;
     assert_eq!(code, -32602);
 }
+
+/// Builds a spec environment whose scripted driver mutates workspace files, plus the workspace
+/// root so tests can assert on disk after a revert.
+fn snapshot_review_env(scripted: Vec<CompletionResponse>) -> (TempDir, AppServerState, PathBuf) {
+    let tmp = TempDir::new().expect("tempdir");
+    let (state, workspace) = build_app_state(&tmp, scripted);
+    (tmp, state, workspace)
+}
+
+/// One `apply_patch` turn: the model patches `path`, then reports completion.
+fn patch_turn_responses(path: &str, patch_body: &str, call_id: &str) -> Vec<CompletionResponse> {
+    vec![
+        CompletionResponse {
+            assistant_message: ProviderMessage {
+                role: MessageRole::Assistant,
+                parts: vec![MessagePart::ToolCall {
+                    call_id: call_id.to_string(),
+                    name: "apply_patch".to_string(),
+                    arguments_json: json!({ "patch": patch_body }).to_string(),
+                }],
+            },
+            stream_deltas: Vec::new(),
+            usage: TokenUsage::default(),
+            served_by_account: "mock".to_string(),
+        },
+        CompletionResponse {
+            assistant_message: ProviderMessage {
+                role: MessageRole::Assistant,
+                parts: vec![MessagePart::Text {
+                    text: format!("Patched {path}."),
+                    cache_breakpoint: false,
+                }],
+            },
+            stream_deltas: vec![StreamDelta::TextDelta(format!("Patched {path}."))],
+            usage: TokenUsage::default(),
+            served_by_account: "mock".to_string(),
+        },
+    ]
+}
+
+/// Starts a thread and runs one mutating turn, returning the thread id and the completed turn id.
+async fn snapshot_turn(client: &mut AppClient, thread_id: &str, input: &str) -> String {
+    let (_, notes) = client
+        .result_drain(
+            "turn/start",
+            json!({ "threadId": thread_id, "input": [{ "type": "text", "text": input }] }),
+        )
+        .await;
+    let (completed, _) = client
+        .wait_notification(notes, "turn/completed", |_| true)
+        .await;
+    assert_eq!(
+        completed["turn"]["status"],
+        json!("completed"),
+        "{completed}"
+    );
+    completed["turn"]["id"]
+        .as_str()
+        .expect("turn id")
+        .to_string()
+}
+
+/// Task 1.1/1.2: `thread/snapshot/list` exposes the loaded thread's manifests and
+/// `thread/snapshot/read` renders one path's pre-image diff against the current workspace file.
+#[tokio::test]
+async fn thread_snapshot_list_and_read_report_pre_images_and_diffs() {
+    let update_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: src/auth_handler.rs\n",
+        "@@\n",
+        "-pub fn verify() {}\n",
+        "+pub fn verify() { /* patched */ }\n",
+        "*** End Patch\n"
+    );
+    let (_tmp, state, workspace) = snapshot_review_env(patch_turn_responses(
+        "src/auth_handler.rs",
+        update_patch,
+        "call_snap_1",
+    ));
+    let mut client = AppClient::connect(state).await;
+    let (thread, _) = client.result_drain("thread/start", json!({})).await;
+    let thread_id = thread["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    // An unmutated thread has no manifests.
+    let (empty, _) = client
+        .result_drain("thread/snapshot/list", json!({ "threadId": thread_id }))
+        .await;
+    assert_eq!(empty["data"], json!([]), "{empty}");
+
+    let turn_id = snapshot_turn(&mut client, &thread_id, "patch the handler").await;
+
+    let (listed, _) = client
+        .result_drain("thread/snapshot/list", json!({ "threadId": thread_id }))
+        .await;
+    let manifests = listed["data"].as_array().expect("manifests");
+    assert_eq!(manifests.len(), 1, "{listed}");
+    assert_eq!(manifests[0]["turnId"], json!(turn_id), "{listed}");
+    assert_eq!(manifests[0]["seq"], json!(1), "{listed}");
+    let files = manifests[0]["files"].as_array().expect("files");
+    assert_eq!(files.len(), 1, "{listed}");
+    assert_eq!(files[0]["path"], json!("src/auth_handler.rs"));
+    assert_eq!(files[0]["existed"], json!(true), "{listed}");
+    assert!(
+        files[0]["sha256"].as_str().is_some_and(|s| s.len() == 64),
+        "{listed}"
+    );
+
+    // The pre-image diff: the stored blob against the patched file on disk.
+    let (read, _) = client
+        .result_drain(
+            "thread/snapshot/read",
+            json!({ "threadId": thread_id, "snapshotId": manifests[0]["snapshotId"], "path": "src/auth_handler.rs" }),
+        )
+        .await;
+    assert_eq!(read["turnId"], json!(turn_id), "{read}");
+    assert_eq!(read["existedBeforeTurn"], json!(true), "{read}");
+    assert_eq!(read["existsInWorkspace"], json!(true), "{read}");
+    assert_eq!(read["additions"], json!(1), "{read}");
+    assert_eq!(read["deletions"], json!(1), "{read}");
+    let diff = read["unifiedDiff"].as_str().expect("diff");
+    assert!(diff.contains("a/src/auth_handler.rs"), "{diff}");
+    assert!(diff.contains("-pub fn verify() {}"), "{diff}");
+    assert!(
+        diff.contains("+pub fn verify() { /* patched */ }"),
+        "{diff}"
+    );
+
+    // A path the turn deleted after its snapshot renders as removed content.
+    std::fs::remove_file(workspace.join("src/auth_handler.rs")).expect("remove file");
+    let (deleted, _) = client
+        .result_drain(
+            "thread/snapshot/read",
+            json!({ "threadId": thread_id, "snapshotId": manifests[0]["snapshotId"], "path": "src/auth_handler.rs" }),
+        )
+        .await;
+    assert_eq!(deleted["existsInWorkspace"], json!(false), "{deleted}");
+    assert_eq!(deleted["deletions"], json!(1), "{deleted}");
+    assert_eq!(deleted["additions"], json!(0), "{deleted}");
+    assert!(
+        deleted["unifiedDiff"]
+            .as_str()
+            .expect("diff")
+            .contains("-pub fn verify() {}"),
+        "{deleted}"
+    );
+
+    // Escaping and absent paths are refused with `-32602`.
+    for bad in ["../../etc/passwd", "src/nope.rs", "/etc/passwd"] {
+        let (code, message) = client
+            .error(
+                "thread/snapshot/read",
+                json!({ "threadId": thread_id, "snapshotId": manifests[0]["snapshotId"], "path": bad }),
+            )
+            .await;
+        assert_eq!(code, -32602, "{message}");
+    }
+    let (code, message) = client
+        .error(
+            "thread/snapshot/read",
+            json!({ "threadId": thread_id, "snapshotId": "snap_missing", "path": "src/auth_handler.rs" }),
+        )
+        .await;
+    assert_eq!(code, -32602, "{message}");
+
+    // Unknown or unloaded threads are `-32602` on all three methods.
+    let (code, message) = client
+        .error("thread/snapshot/list", json!({ "threadId": "thr_missing" }))
+        .await;
+    assert_eq!(code, -32602, "{message}");
+    let (code, message) = client
+        .error(
+            "thread/snapshot/read",
+            json!({ "threadId": "thr_missing", "snapshotId": "snap_x", "path": "src/auth_handler.rs" }),
+        )
+        .await;
+    assert_eq!(code, -32602, "{message}");
+    let (code, message) = client
+        .error(
+            "thread/revert",
+            json!({ "threadId": "thr_missing", "turnId": "1" }),
+        )
+        .await;
+    assert_eq!(code, -32602, "{message}");
+}
+
+/// Task 1.3: `thread/revert` runs both scopes through the snapshot pipeline and reports the
+/// outcome, leaving the thread loaded at its new boundary.
+#[tokio::test]
+async fn thread_revert_reports_restored_paths_and_both_scopes() {
+    let update_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Update File: src/auth_handler.rs\n",
+        "@@\n",
+        "-pub fn verify() {}\n",
+        "+pub fn verify() { /* patched */ }\n",
+        "*** End Patch\n"
+    );
+    let add_patch = concat!(
+        "*** Begin Patch\n",
+        "*** Add File: src/added_by_turn_two.rs\n",
+        "+pub fn created() {}\n",
+        "*** End Patch\n"
+    );
+    let mut scripted = patch_turn_responses("src/auth_handler.rs", update_patch, "call_rv_1");
+    scripted.extend(patch_turn_responses(
+        "src/added_by_turn_two.rs",
+        add_patch,
+        "call_rv_2",
+    ));
+    let (_tmp, state, workspace) = snapshot_review_env(scripted);
+    let mut client = AppClient::connect(state).await;
+    let (thread, _) = client.result_drain("thread/start", json!({})).await;
+    let thread_id = thread["thread"]["id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    let first_turn = snapshot_turn(&mut client, &thread_id, "patch the handler").await;
+    let second_turn = snapshot_turn(&mut client, &thread_id, "add a file").await;
+    assert!(
+        workspace.join("src/added_by_turn_two.rs").is_file(),
+        "the scripted add-file patch landed on disk"
+    );
+
+    let (listed, _) = client
+        .result_drain("thread/snapshot/list", json!({ "threadId": thread_id }))
+        .await;
+    let manifests = listed["data"].as_array().expect("manifests");
+    assert_eq!(manifests.len(), 2, "{listed}");
+    // Newest first.
+    assert_eq!(manifests[0]["turnId"], json!(second_turn), "{listed}");
+    assert_eq!(manifests[0]["seq"], json!(2), "{listed}");
+    assert_eq!(manifests[1]["turnId"], json!(first_turn), "{listed}");
+
+    let records_before = RolloutLog::read_records_readonly(&_tmp.path().join("state"), &thread_id)
+        .expect("records before revert");
+
+    // An unmatched selector refuses the revert without touching anything.
+    let (code, message) = client
+        .error(
+            "thread/revert",
+            json!({ "threadId": thread_id, "turnId": "turn_nope" }),
+        )
+        .await;
+    assert_eq!(code, -32602, "{message}");
+    let records_after_refusal =
+        RolloutLog::read_records_readonly(&_tmp.path().join("state"), &thread_id)
+            .expect("records after refusal");
+    assert_eq!(
+        records_after_refusal.len(),
+        records_before.len(),
+        "a rejected selector performs no revert"
+    );
+
+    // Conversation-only: the transcript rewinds, workspace files stay as they are.
+    let (conversation, _) = client
+        .result_drain(
+            "thread/revert",
+            json!({ "threadId": thread_id, "turnId": second_turn, "scope": "conversation" }),
+        )
+        .await;
+    assert_eq!(conversation["turnId"], json!(second_turn), "{conversation}");
+    assert_eq!(
+        conversation["scope"],
+        json!("conversation"),
+        "{conversation}"
+    );
+    assert_eq!(conversation["restoredPaths"], json!([]), "{conversation}");
+    assert!(
+        conversation["preservedBranchSessionId"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("thr_abandoned_")),
+        "{conversation}"
+    );
+    assert!(
+        conversation["remainingRecords"]
+            .as_u64()
+            .expect("remaining")
+            < records_before.len() as u64,
+        "{conversation}"
+    );
+    assert!(
+        workspace.join("src/added_by_turn_two.rs").is_file(),
+        "conversation-only revert leaves workspace files untouched"
+    );
+
+    // Conversation and files: the first turn's update is undone on disk as well.
+    let (files, _) = client
+        .result_drain(
+            "thread/revert",
+            json!({ "threadId": thread_id, "turnId": first_turn, "scope": "conversationAndFiles" }),
+        )
+        .await;
+    assert_eq!(files["scope"], json!("conversationAndFiles"), "{files}");
+    assert_eq!(
+        files["restoredPaths"],
+        json!(["src/auth_handler.rs"]),
+        "{files}"
+    );
+    let restored = std::fs::read_to_string(workspace.join("src/auth_handler.rs"))
+        .expect("restored file readable");
+    assert_eq!(restored, "pub fn verify() {}\n", "{files}");
+    assert!(
+        workspace.join("src/added_by_turn_two.rs").is_file(),
+        "a file added after the reverted turn stays on disk"
+    );
+
+    // The thread stays loaded at its new boundary: a third turn still runs against it and the
+    // manifests recorded before the reverts are still listed.
+    let (listed_after, _) = client
+        .result_drain("thread/snapshot/list", json!({ "threadId": thread_id }))
+        .await;
+    assert_eq!(
+        listed_after["data"].as_array().expect("manifests").len(),
+        2,
+        "{listed_after}"
+    );
+    let (_, notes) = client
+        .result_drain(
+            "turn/start",
+            json!({ "threadId": thread_id, "input": [{ "type": "text", "text": "final" }] }),
+        )
+        .await;
+    let (completed, _) = client
+        .wait_notification(notes, "turn/completed", |_| true)
+        .await;
+    assert_eq!(
+        completed["turn"]["status"],
+        json!("completed"),
+        "{completed}"
+    );
+}
