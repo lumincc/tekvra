@@ -12,7 +12,11 @@ pub struct TestClient {
     child: std::process::Child,
     stdin: std::process::ChildStdin,
     events: mpsc::Receiver<Value>,
-    log: Arc<Mutex<Vec<Value>>>,
+    /// Every frame the backend has emitted, in arrival order, with the flag that marks
+    /// a frame as consumed by a `wait_until`. A loaded backend can write a later step's
+    /// frame before the response to the request that started it, so each wait claims
+    /// only its own frame instead of discarding the frames it walked past.
+    log: Arc<Mutex<Vec<(Value, bool)>>>,
     next_id: u64,
 }
 
@@ -45,7 +49,7 @@ impl TestClient {
                     continue;
                 };
                 eprintln!("[test-client] <- {value}");
-                log_tx.lock().unwrap().push(value.clone());
+                log_tx.lock().unwrap().push((value.clone(), false));
                 if tx.send(value).is_err() {
                     break;
                 }
@@ -63,7 +67,12 @@ impl TestClient {
 
     /// Snapshot of every frame the backend has emitted so far, in order.
     pub fn frames(&self) -> Vec<Value> {
-        self.log.lock().unwrap().clone()
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(frame, _)| frame.clone())
+            .collect()
     }
 
     /// Sends a request and returns its id.
@@ -100,29 +109,34 @@ impl TestClient {
         self.notify("initialized");
     }
 
-    /// Collects events until a frame matching `pred` arrives; returns the collected frames
-    /// including the match. Panics after `timeout` with everything collected so far.
+    /// Returns the frames up to and including the first unconsumed frame that `pred`
+    /// matches, claiming that frame. Frames that arrived before this call started stay
+    /// eligible, so a backend that emits a later step's frame ahead of an earlier
+    /// response still satisfies both waits. Panics after `timeout` with every frame
+    /// the backend has emitted so far.
     pub fn wait_until(&self, pred: &dyn Fn(&Value) -> bool, timeout: Duration) -> Vec<Value> {
         let deadline = std::time::Instant::now() + timeout;
-        let mut collected = Vec::new();
         loop {
-            let remaining = deadline.checked_duration_since(std::time::Instant::now());
-            let Some(remaining) = remaining else {
-                panic!("timed out; collected: {collected:#?}");
+            {
+                let mut log = self.log.lock().unwrap();
+                if let Some(pos) = log
+                    .iter()
+                    .position(|(frame, consumed)| !consumed && pred(frame))
+                {
+                    log[pos].1 = true;
+                    return log[..=pos].iter().map(|(frame, _)| frame.clone()).collect();
+                }
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                panic!("timed out; collected: {:#?}", self.frames());
             };
             match self.events.recv_timeout(remaining) {
-                Ok(frame) => {
-                    let matched = pred(&frame);
-                    collected.push(frame);
-                    if matched {
-                        return collected;
-                    }
-                }
+                Ok(_frame) => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    panic!("timed out; collected: {collected:#?}");
+                    panic!("timed out; collected: {:#?}", self.frames());
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    panic!("backend exited; collected: {collected:#?}");
+                    panic!("backend exited; collected: {:#?}", self.frames());
                 }
             }
         }
