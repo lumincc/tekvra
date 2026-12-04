@@ -27,8 +27,13 @@ if [[ "$platform" == linux ]]; then
   deb="$(find "$bundle_dir" -maxdepth 1 -name '*.deb' | head -n 1)"
   [[ -n "$deb" ]] || fail "no .deb under $bundle_dir"
   package="$(dpkg-deb -f "$deb" Package)"
+  # The installer file names carry spaces (`Tekvra Desktop_...deb`); apt splits its
+  # arguments on whitespace and cannot take the file as one selector, so install a
+  # space-free copy from an absolute path.
+  staged="/tmp/tekvra-desktop-smoke.deb"
+  cp "$deb" "$staged"
   echo "installing $deb ($package)"
-  sudo apt-get install -y --no-install-recommends "$deb" >/dev/null
+  sudo apt-get install -y --no-install-recommends "$staged" >/dev/null
   app="$(dpkg -L "$package" | grep -E '/tekvra-desktop$' | head -n 1)"
   [[ -n "$app" ]] || fail "installed shell not found in package $package"
   sidecar_path="$(dpkg -L "$package" | grep -E '/tekvra$' | head -n 1)"

@@ -92,9 +92,11 @@ jobs:
         run: scripts/desktop_stage_sidecar.sh "${{ matrix.target }}"
 
       # The headless suite (replay backend, host layer) plus the shell-feature checks
-      # (the window's explicit theme).
+      # (the window's explicit theme). Pinned to the matrix target: macOS jobs run on
+      # arm64 runners for both darwin triples, and tauri-build then looks for the
+      # sidecar of the host triple unless the target is named.
       - name: Tests with the shell feature
-        run: cargo test --locked -p tekvra-desktop --features shell
+        run: cargo test --locked -p tekvra-desktop --features shell --target "${{ matrix.target }}"
 
       - name: Install tauri-cli
         run: cargo install tauri-cli --version 2.13.0 --locked
