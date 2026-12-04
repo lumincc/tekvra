@@ -33,7 +33,7 @@ CHECKLIST_BODY = """## 2b. Cutting a Release
 2. Run `python3 scripts/ci_verify_packaging.py --verify-tag vX.Y.Z`.
 3. Run `python3 scripts/ci_gate.py local`.
 4. `git push origin main`, then `git push origin vX.Y.Z`.
-5. Watch `validate`, `verify-ci`, `build`, `build-native`, `publish`.
+5. Watch `validate`, `verify-ci`, `build`, `build-native`, `desktop`, `publish`.
 6. Verify `SHA256SUMS.txt`, then set the body with `--release-notes`.
 """
 
@@ -270,6 +270,18 @@ class ReleaseDocsTests(unittest.TestCase):
         message = stderr.getvalue()
         self.assertIn("docs/ci-cd.md", message)
         self.assertIn("publish", message)
+
+    def test_missing_desktop_job_in_checklist_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            checklist = _full_checklist().replace("`desktop`", "")
+            root = _write_root(Path(tmp), _full_readme(), checklist, CHANGELOG_FULL)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+                verifier.verify_release_docs(root)
+        self.assertEqual(ctx.exception.code, 1)
+        message = stderr.getvalue()
+        self.assertIn("docs/ci-cd.md", message)
+        self.assertIn("desktop", message)
 
     def test_missing_native_build_job_in_checklist_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
