@@ -219,11 +219,16 @@ mod tests {
     fn configured_window_carries_an_explicit_theme() {
         // tao 0.38 asks the freedesktop portal for the system theme synchronously (a 25 s
         // D-Bus timeout on sessions without a responding portal) whenever a window is
-        // built without one; the UI is dark-only, so the window pins `dark`.
-        let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
-        let window = &context.config().app.windows[0];
-        assert_eq!(window.theme, Some(tauri::Theme::Dark));
-        assert_eq!(window.title, "Tekvra");
+        // built without one; the UI is dark-only, so the window pins `Dark`.
+        // Asserts the raw config instead of a second `generate_context!`: the macro
+        // re-embeds the info plist, and two expansions in one crate fail to link on
+        // macOS with a duplicate `_EMBED_INFO_PLIST` symbol. The tauri build steps
+        // still schema-validate this file.
+        let raw = include_str!("../tauri.conf.json");
+        let config: serde_json::Value = serde_json::from_str(raw).expect("tauri.conf.json parses");
+        let window = &config["app"]["windows"][0];
+        assert_eq!(window["theme"], serde_json::json!("Dark"));
+        assert_eq!(window["title"], serde_json::json!("Tekvra"));
     }
 
     #[test]

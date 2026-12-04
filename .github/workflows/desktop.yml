@@ -112,19 +112,19 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           xvfb-run -a -s "-screen 0 1280x800x24" scripts/desktop_smoke_unix.sh linux \
-            "crates/tekvra-desktop/target/${{ matrix.target }}/release/bundle/deb" "Tekvra Desktop"
+            "target/${{ matrix.target }}/release/bundle/deb" "Tekvra Desktop"
 
       - name: "Smoke (macOS: launch the installed .app)"
         if: matrix.platform == 'macos'
         run: |
           scripts/desktop_smoke_unix.sh macos \
-            "crates/tekvra-desktop/target/${{ matrix.target }}/release/bundle/macos" "Tekvra Desktop"
+            "target/${{ matrix.target }}/release/bundle/macos" "Tekvra Desktop"
 
       - name: "Smoke (Windows: silent NSIS install, launch the installed app)"
         if: matrix.platform == 'windows'
         shell: pwsh
         run: |
-          scripts/desktop_smoke_windows.ps1 -BundleDir "crates/tekvra-desktop/target/${{ matrix.target }}/release/bundle/nsis"
+          scripts/desktop_smoke_windows.ps1 -BundleDir "target/${{ matrix.target }}/release/bundle/nsis"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -132,7 +132,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           path: |
-            crates/tekvra-desktop/target/${{ matrix.target }}/release/bundle/deb/*
-            crates/tekvra-desktop/target/${{ matrix.target }}/release/bundle/macos/*.dmg
-            crates/tekvra-desktop/target/${{ matrix.target }}/release/bundle/nsis/*
-            crates/tekvra-desktop/target/${{ matrix.target }}/release/bundle/msi/*
+            target/${{ matrix.target }}/release/bundle/deb/*
+            target/${{ matrix.target }}/release/bundle/macos/*.dmg
+            target/${{ matrix.target }}/release/bundle/nsis/*
+            target/${{ matrix.target }}/release/bundle/msi/*
