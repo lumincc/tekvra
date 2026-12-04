@@ -42,8 +42,14 @@ if [[ "$platform" == linux ]]; then
   # Headless Xvfb has no GPU: keep WebKitGTK on its software compositor.
   export WEBKIT_DISABLE_COMPOSITING_MODE=1
 elif [[ "$platform" == macos ]]; then
-  app_bundle="$(find "$bundle_dir" -maxdepth 1 -name '*.app' | head -n 1)"
-  [[ -n "$app_bundle" ]] || fail "no .app under $bundle_dir"
+  # The macOS bundler ships only the dmg (the intermediate .app is cleaned after the dmg
+  # is written), so attach the image and run the app from the mounted volume.
+  dmg="$(find "$bundle_dir" -maxdepth 1 -name '*.dmg' | head -n 1)"
+  [[ -n "$dmg" ]] || fail "no .dmg under $bundle_dir"
+  mount_dir="$(mktemp -d)"
+  hdiutil attach "$dmg" -mountpoint "$mount_dir" -nobrowse -quiet
+  app_bundle="$(find "$mount_dir" -maxdepth 1 -name '*.app' | head -n 1)"
+  [[ -n "$app_bundle" ]] || fail "no .app inside $dmg"
   app="$app_bundle/Contents/MacOS/tekvra-desktop"
   sidecar_path="$app_bundle/Contents/MacOS/tekvra"
   [[ -x "$app" ]] || fail "installed shell missing: $app"
@@ -74,6 +80,10 @@ elapsed=$(( $(date +%s) - start ))
 echo "sidecar appeared after ${elapsed}s (pid ${sidecar_pid:-none})"
 
 cleanup() {
+  if [[ -n "${mount_dir:-}" ]]; then
+    hdiutil detach "$mount_dir" -force -quiet || true
+    rmdir "$mount_dir" 2>/dev/null || true
+  fi
   kill "$shell" 2>/dev/null || true
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     kill -0 "$shell" 2>/dev/null || break
