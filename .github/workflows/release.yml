@@ -243,6 +243,99 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  desktop:
+    name: Desktop (${{ matrix.target }})
+    needs:
+      - validate
+      - verify-ci
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+            platform: linux
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            platform: linux
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            platform: windows
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+            platform: windows
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+            platform: macos
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            platform: macos
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.99.0"
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: desktop-${{ matrix.target }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/tekvra-desktop/ui/package-lock.json
+      - name: Install Linux webview build dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      # Same-commit backend in the release profile, staged as the sidecar (design D3).
+      - name: Build the backend sidecar (root workspace, release-lto)
+        run: cargo build --locked --profile release-lto --bin tekvra --target "${{ matrix.target }}"
+      - name: Stage the sidecar
+        run: scripts/desktop_stage_sidecar.sh "${{ matrix.target }}"
+      - name: Install tauri-cli
+        run: cargo install tauri-cli --version 2.13.0 --locked
+      - name: Install frontend dependencies
+        working-directory: crates/tekvra-desktop/ui
+        run: npm ci
+      - name: Build installers
+        working-directory: crates/tekvra-desktop
+        run: cargo tauri build --ci --target "${{ matrix.target }}" -- --features shell --locked
+      # Directory installers and the sidecar binary per target, then the release
+      # manifest (`tekvra-desktop-<tag>-<target>` names plus `.sha256` sidecars).
+      - name: Package desktop assets
+        run: |
+          PYTHON_BIN=""
+          for candidate in python3 python; do
+            if command -v "${candidate}" >/dev/null 2>&1 && "${candidate}" --version >/dev/null 2>&1; then
+              PYTHON_BIN="$(command -v "${candidate}")"
+              break
+            fi
+          done
+          if [ -z "${PYTHON_BIN}" ]; then
+            echo "no working Python 3 interpreter found (python3 or python)" >&2
+            exit 1
+          fi
+          "${PYTHON_BIN}" scripts/ci_verify_packaging.py \
+            --package-desktop \
+            --version "${{ needs.validate.outputs.tag }}" \
+            --target "${{ matrix.target }}" \
+            --bundle-dir "crates/tekvra-desktop/target/${{ matrix.target }}/release/bundle" \
+            --out-dir dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: desktop-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
@@ -250,6 +343,7 @@ jobs:
       - validate
       - build
       - build-native
+      - desktop
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -275,5 +369,9 @@ jobs:
           files: |
             artifacts/*.tar.gz
             artifacts/*.zip
+            artifacts/*.deb
+            artifacts/*.dmg
+            artifacts/*.exe
+            artifacts/*.msi
             artifacts/*.sha256
             artifacts/SHA256SUMS.txt

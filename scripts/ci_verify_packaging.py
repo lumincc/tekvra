@@ -23,7 +23,7 @@ REQUIRED_TARGETS = (
 )
 
 REQUIRED_CI_JOBS = ("fmt:", "lint:", "test:", "windows:", "deny:", "ci-gate:")
-REQUIRED_RELEASE_JOBS = ("validate:", "verify-ci:", "build:", "build-native:", "publish:")
+REQUIRED_RELEASE_JOBS = ("validate:", "verify-ci:", "build:", "build-native:", "desktop:", "publish:")
 REQUIRED_CHECKLIST_ITEMS = (
     "CHANGELOG.md",
     "--verify-tag",
@@ -311,6 +311,30 @@ def verify_workflows(root: Path) -> None:
     if "uses: ./.github/workflows/ci.yml" not in rel_text:
         fail("release.yml must gate releases on `./.github/workflows/ci.yml`")
 
+    # Desktop assets (task 7.1): the release matrix, the sidecar staging, and the
+    # desktop packaging step; desktop.yml keeps the same matrix plus the installed-app smoke.
+    desktop_yml = workflows["desktop.yml"]
+    desktop_text = desktop_yml.read_text(encoding="utf-8")
+    desktop_release = rel_text.split("\n  desktop:", 1)
+    if len(desktop_release) != 2:
+        fail("release.yml missing the `desktop` job")
+    desktop_release_text = desktop_release[1].split("\n  publish:", 1)[0]
+    for target in REQUIRED_TARGETS:
+        if target not in desktop_release_text:
+            fail(f"release.yml desktop job missing target `{target}`")
+    if "cargo tauri build" not in desktop_release_text:
+        fail("release.yml desktop job must run `cargo tauri build`")
+    if "--package-desktop" not in desktop_release_text:
+        fail("release.yml desktop job must package through `--package-desktop`")
+    if "desktop_stage_sidecar.sh" not in desktop_release_text:
+        fail("release.yml desktop job must stage the backend sidecar")
+    for target in REQUIRED_TARGETS:
+        if target not in desktop_text:
+            fail(f"desktop.yml matrix missing target `{target}`")
+    for smoke in ("desktop_smoke_unix.sh", "desktop_smoke_windows.ps1"):
+        if smoke not in desktop_text:
+            fail(f"desktop.yml must run the installed-app smoke via `{smoke}`")
+
     channel_match = re.search(
         r'^channel\s*=\s*"([^"]+)"',
         (root / "rust-toolchain.toml").read_text(encoding="utf-8"),
@@ -450,6 +474,52 @@ def package_release(
     return archive_path
 
 
+def package_desktop(
+    root: Path,
+    version_tag: str,
+    target: str,
+    bundle_dir: Path,
+    out_dir: Path,
+) -> list[Path]:
+    """Names the desktop installers `tekvra-desktop-<tag>-<target>.<ext>` per target.
+
+    The bundle directory is a `cargo tauri build` output: `deb/` on Linux, `dmg/`-less
+    `macos/` on macOS, `msi/` and `nsis/` on Windows. Only the artifacts that exist are
+    packaged, so the same helper serves all six targets.
+    """
+    if not version_tag.startswith("v"):
+        fail(f"--version must start with 'v' (got {version_tag!r})")
+    if not bundle_dir.is_dir():
+        fail(f"bundle directory does not exist: {bundle_dir}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"tekvra-desktop-{version_tag}-{target}"
+    packaged: list[Path] = []
+    candidates = [
+        (bundle_dir / "deb", "*.deb"),
+        (bundle_dir / "macos", "*.dmg"),
+        (bundle_dir / "msi", "*.msi"),
+        (bundle_dir / "nsis", "*.exe"),
+    ]
+    found = 0
+    for directory, pattern in candidates:
+        if not directory.is_dir():
+            continue
+        for artifact in sorted(directory.glob(pattern)):
+            suffix = artifact.suffix
+            destination = out_dir / f"{stem}{suffix}"
+            shutil.copy2(artifact, destination)
+            digest = sha256_file(destination)
+            checksum = out_dir / f"{destination.name}.sha256"
+            checksum.write_bytes(f"{digest}  {destination.name}\n".encode("utf-8"))
+            print(f"packaged {destination} (sha256={digest})")
+            packaged.append(destination)
+            found += 1
+    if found == 0:
+        fail(f"no desktop installers found under {bundle_dir}")
+    return packaged
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -481,6 +551,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--version", help="Release tag (e.g. v0.1.0) for --package-release")
     parser.add_argument("--target", help="Rust target triple for --package-release")
     parser.add_argument("--binary", type=Path, help="Compiled binary path for --package-release")
+    parser.add_argument(
+        "--package-desktop",
+        action="store_true",
+        help="Bundle the desktop installers for a target as tekvra-desktop-<tag>-<triple>",
+    )
+    parser.add_argument(
+        "--bundle-dir",
+        type=Path,
+        help="`cargo tauri build` bundle directory for --package-desktop",
+    )
     parser.add_argument("--out-dir", type=Path, default=Path("dist"), help="Output directory")
 
     args = parser.parse_args(argv)
@@ -514,7 +594,19 @@ def main(argv: list[str] | None = None) -> None:
         verify_workspace_and_attribution(root)
         package_release(root, args.version, args.target, args.binary, args.out_dir)
 
-    if not (args.check_workflows or args.verify_tag or args.release_notes or args.package_release):
+    if args.package_desktop:
+        if not (args.version and args.target and args.bundle_dir):
+            fail("--package-desktop requires --version, --target, and --bundle-dir")
+        verify_workspace_and_attribution(root)
+        package_desktop(root, args.version, args.target, args.bundle_dir, args.out_dir)
+
+    if not (
+        args.check_workflows
+        or args.verify_tag
+        or args.release_notes
+        or args.package_release
+        or args.package_desktop
+    ):
         parser.print_help()
         raise SystemExit(2)
 
