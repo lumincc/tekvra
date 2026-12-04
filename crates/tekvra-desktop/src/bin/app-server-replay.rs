@@ -722,6 +722,9 @@ fn interrupted(state: &Arc<ReplayState>, turn_id: &str) -> bool {
 }
 
 /// Sends a server-initiated request and blocks until the client's correlated response.
+/// An interrupt aborts a pending gate the way the real backend does: a slow client that
+/// only sends `turn/interrupt` while the approval is outstanding still completes the
+/// turn `interrupted` instead of hanging until the client's timeout.
 fn ask_client(state: &Arc<ReplayState>, method: &str, params: Value) -> Value {
     let n = state.srv_req_counter.fetch_add(1, Ordering::SeqCst) + 1;
     let id = format!("srv_req_{n}");
@@ -731,7 +734,18 @@ fn ask_client(state: &Arc<ReplayState>, method: &str, params: Value) -> Value {
         &state.out,
         json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
     );
-    rx.recv().unwrap_or(Value::Null)
+    loop {
+        match rx.recv_timeout(Duration::from_millis(5)) {
+            Ok(value) => return value,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if state.interrupt.load(Ordering::SeqCst) {
+                    state.pending.lock().unwrap().remove(&id);
+                    return Value::Null;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Value::Null,
+        }
+    }
 }
 
 fn usage_breakdown(n: u64) -> Value {
