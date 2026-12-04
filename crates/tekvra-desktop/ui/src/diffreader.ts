@@ -23,18 +23,6 @@ export interface ParsedDiff {
   files: Array<{ header: string; hunks: DiffHunk[] }>;
 }
 
-/** Counts the added and removed lines of a unified diff the way the transcript card does. */
-export function countDiffLines(diff: string): { additions: number; deletions: number } {
-  let additions = 0;
-  let deletions = 0;
-  for (const line of diff.split("\n")) {
-    if (line.startsWith("+++") || line.startsWith("---")) continue;
-    if (line.startsWith("+")) additions += 1;
-    else if (line.startsWith("-")) deletions += 1;
-  }
-  return { additions, deletions };
-}
-
 /**
  * Parses a unified diff into per-file hunks of side-by-side rows.
  *
@@ -94,10 +82,7 @@ export function parseUnifiedDiff(diff: string): ParsedDiff {
 }
 
 /** Renders the side-by-side reader for one path's unified diff. */
-export function renderSideBySideDiff(
-  diff: string,
-  counts: { additions: number; deletions: number },
-): HTMLElement {
+export function renderSideBySideDiff(diff: string, counts: { additions: number; deletions: number }): HTMLElement {
   const parsed = parseUnifiedDiff(diff);
   const body = el("div", { class: "side-diff" });
   for (const file of parsed.files) {
@@ -126,20 +111,23 @@ export function renderSideBySideDiff(
   );
 }
 
+/** One row of the reader: the pre-image cell beside the current cell. */
+function diffRow(row: DiffRow): HTMLElement {
+  return el(
+    "div",
+    { class: `side-row ${row.kind}` },
+    el("span", { class: "side-cell" }, row.left ?? ""),
+    el("span", { class: "side-cell" }, row.right ?? ""),
+  );
+}
+
 /** One hunk: long unchanged runs collapse behind a toggle. */
 function renderHunk(hunk: DiffHunk): HTMLElement {
   const rows = el("div", { class: "side-hunk-rows" });
   const wrapper = el("div", { class: "side-hunk" }, el("div", { class: "diff-hunk" }, hunk.header), rows);
 
   const pushRow = (row: DiffRow): void => {
-    rows.append(
-      el(
-        "div",
-        { class: `side-row ${row.kind}` },
-        el("span", { class: "side-cell" }, row.left ?? ""),
-        el("span", { class: "side-cell" }, row.right ?? ""),
-      ),
-    );
+    rows.append(diffRow(row));
   };
 
   let index = 0;
@@ -153,7 +141,7 @@ function renderHunk(hunk: DiffHunk): HTMLElement {
       if (collapsible) {
         const hidden: DiffRow[] = run.slice(1, run.length - 1);
         const hiddenRows = el("div", { class: "side-collapsed hidden" });
-        for (const row of hidden) pushRowInto(hiddenRows, row);
+        for (const row of hidden) hiddenRows.append(diffRow(row));
         const reveal = el("button", {
           class: "side-reveal",
           type: "button",
@@ -178,15 +166,4 @@ function renderHunk(hunk: DiffHunk): HTMLElement {
     index += 1;
   }
   return wrapper;
-}
-
-function pushRowInto(parent: HTMLElement, row: DiffRow): void {
-  parent.append(
-    el(
-      "div",
-      { class: `side-row ${row.kind}` },
-      el("span", { class: "side-cell" }, row.left ?? ""),
-      el("span", { class: "side-cell" }, row.right ?? ""),
-    ),
-  );
 }
