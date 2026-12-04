@@ -6845,6 +6845,16 @@ for raw in sys.stdin:
         "the unsolicited list_changed must have refreshed the catalog"
     );
 
+    // The connection task writes the ping response asynchronously, so on a loaded runner
+    // it can land after the `tools/call` result already resolved this assertion's snapshot.
+    wait_until(|| {
+        log_unsol
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|r| r.method.is_empty() && r.raw_body.contains("srv_ping_1"))
+    })
+    .await;
     // Never a reply to a notification (`"id": null` frames), and never a non-object frame.
     let requests = log_unsol.lock().expect("lock").clone();
     for req in &requests {
