@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Tekvra Desktop, a native client (`crates/tekvra-desktop`): a Tauri window driving the agent through the Codex v2 `app-server` protocol over stdio, with the real backend shipped as a bundled sidecar so the app launches with no environment setup. The window pairs a streamed Markdown transcript (syntax-highlighted code, `dynamicToolCall` todo cards, plan updates, windowed rendering) with a composer, a thread sidebar (list, resume, rename, archive), a queue panel for mid-turn submissions, context/usage/goal/memory/skills inspectors, and a settings surface for accounts, OAuth sign-in, provider API keys, and per-thread model and approval policy. A folder picker with recent workspaces feeds `thread/start { cwd }`, and untrusted projects raise the same trust prompt as the CLI. The release pipeline publishes `tekvra-desktop-v<version>-<target>.{deb,dmg,msi,exe}` installers with `.sha256` sidecars for all six release targets, each building the sidecar from the tagged commit; `TEKVRA_BIN` overrides the backend. See `docs/desktop.md`.
+- `cargo tauri build --ci --target <triple> -- --features shell --locked` builds every installer for its host platform after `scripts/desktop_stage_sidecar.sh <triple>` stages the bundled backend; the installed-app smoke (`.github/workflows/desktop.yml`) installs each installer silently and asserts the window, the webview processes, and the sidecar child with no `TEKVRA_BIN` set.
+- The scripted `app-server-replay` backend (`REPLAY_ELICIT=1`, `REPLAY_DELAY_DELAY_MS=60`) replays one fixed session over the same protocol for shell demos and checklists, and `tekvra-desktop --bridge` runs the protocol layer headless behind a loopback WebSocket with a per-launch token.
+
 ## [0.1.1] - 2026-11-30
 
 Patch release: the Linux archives now run on glibc 2.28 and newer, and the checksum files verify with every `sha256sum`.
