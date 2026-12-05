@@ -5,11 +5,16 @@ Tekvra Desktop is a native client for the tekvra agent. It is a Tauri shell
 Codex v2 JSON-RPC protocol that `docs/app-server.md` documents, with the real agent
 shipped as a bundled sidecar so the app works without any environment setup.
 
-The shell speaks to exactly one backend process per window:
+The shell speaks to exactly one backend process per window, and that window holds
+many sessions at once:
 
-- A native window (dark theme) with a transcript, a composer, a thread sidebar, a
+- A native window (dark theme) with a session list, a transcript, a composer, a
   status bar, and dialogs for the workspace picker, settings, the queue, and the
   inspectors.
+- Each session owns its thread, its workspace, its transcript, its composer draft,
+  its queued prompts, its review column, and its inspectors; the status bar,
+  composer, and queue panel render whichever session is active. Sessions run
+  concurrently: a turn streaming in one folder never blocks a turn in another.
 - The backend is started by the shell on launch. The sidecar `tekvra` binary beside
   the shell is the default (`bundle.externalBin` in `tauri.conf.json`); the working
   directory of the shell process is the workspace, so launching the app from a
@@ -84,20 +89,35 @@ directory.
 
 ## 3. Workspaces and trust
 
-- The workspace picker (native folder dialog, or a recent-folder list persisted
-  through the backend's `config/value/write`) sets the working directory of new
-  threads. The active workspace shows in the title bar and the status bar.
-- A folder you have never trusted shows a trust prompt; the shell applies trust
-  through `project/trust/set`, matching the CLI's `tekvra trust` rules. An
-  untrusted project withholds its `.tekvra/` configuration exactly as the CLI does.
+- Choosing a workspace starts a new session in that folder (native folder dialog, or
+  a recent-folder list persisted through the backend's `config/value/write`). The
+  sessions already open keep running: the picker never restarts the backend, so a
+  turn streaming in one folder is untouched by a session opening in another.
+- Each session carries its own workspace. Its rules, skills, instructions, and
+  commands come from that folder's `.tekvra/` configuration, read when the session
+  starts; the mode and model you choose in Settings still apply to that session's
+  next turn.
+- The active session's workspace shows in the title bar and the status bar. Closing
+  a session shows the next open session's workspace; closing the last one clears the
+  workspace cell.
+- A folder you have never trusted shows a trust prompt; the shell reads
+  `project/trust/read` and applies trust through `project/trust/set`, matching the
+  CLI's `tekvra trust` rules. Running untrusted proceeds anyway, and the backend's
+  withheld-project warning arrives as a `configWarning` notification in the new
+  session's transcript.
+- Respawning the backend is an explicit action: the status bar's **Reconnect**
+  button on a failed connection, and **Reload backend here** in the workspace
+  dialog when new startup configuration should apply process-wide. A respawn
+  unloads every thread, so the open sessions close and their history stays
+  resumable in the session list.
 
 ## 4. The window
 
 | Surface | What it does |
 | --- | --- |
-| Sidebar | Thread list, new thread, resume (`thread/resume` restores history before new turns), rename (`thread/name/set`), archive (`thread/archive`). |
+| Sidebar | The session list plus the stored threads: one row per open session with its turn status, workspace, model, and queue depth (click to switch, ✕ to close), and below it every stored thread with resume (`thread/resume` restores its history), rename (`thread/name/set`), and archive (`thread/archive`). **+ New** returns to the empty state, where the composer starts a fresh thread. |
 | Transcript | Streamed Markdown with syntax-highlighted code blocks, todo cards for `dynamicToolCall`, plan updates, and a windowed view that caps mounted turns (60) while keeping the composer responsive on long streams. |
-| Composer | Send prompts and queue them mid-turn; the queue panel edits, reorders, holds, releases, and drains queued prompts at the turn boundary, mirroring the TUI's `/queue`. |
+| Composer | Send prompts and queue them mid-turn; the queue panel edits, reorders, holds, releases, and drains queued prompts at the turn boundary, mirroring the TUI's `/queue`. Each session keeps its own unsent draft, so switching sessions and switching back shows the text you left behind. |
 | Status bar | Connection state, active model and approval policy, live queue count, token/cost telemetry from `thread/usage/read`, and a Changes toggle that opens the review column. |
 | Changes column | Every file the open session's turns mutated, with added/removed line counts and the turn that last changed it (`thread/snapshot/list`, rebuilt whenever a turn completes or a thread resumes), a side-by-side diff reader for the selected path (pre-image vs current content, `thread/snapshot/read`), and a per-turn rewind action with a preview of the affected paths and a scope choice (`thread/revert`). |
 | Inspectors | Context frame, usage ledger, goal, memory, and skills overlays (`thread/context/read` and friends); thread-bound views prompt you to open a thread first. |
@@ -105,6 +125,25 @@ directory.
 
 Approvals appear in the transcript as cards; the legacy-elicit surfaces behave like
 the TUI's modals.
+
+### Sessions, and how the surfaces belong to them
+
+Every session owns its transcript, its approval and question dialogs, its review
+column, its queued prompts, and its inspector view, while the status bar, composer,
+and queue panel render the active session. Inbound frames route by the `threadId`
+they carry, so an approval in one session never renders over another session's
+transcript; session-scoped frames (startup notices, `configWarning`) land in the
+session you can see. A frame naming a thread this window no longer holds is dropped
+with one warning, and a server request whose session is gone is declined so the
+backend's suspended tool call is released instead of waiting on a client that no
+longer listens.
+
+Closing a session confirms first, interrupts a running turn, releases the session
+through `thread/loaded/unload`, and keeps the stored history resumable below in the
+sidebar. Closing the last session returns the window to the empty state, where the
+composer starts a new thread. The review column and the inspectors travel with
+their session: switching sessions restores the column and inspector that session
+had open.
 
 ### The changes column and its store
 
@@ -121,8 +160,9 @@ dialog surfaces a refused revert (an unmatched selector, a storage failure) as e
 text that changes nothing.
 
 The UI's pure state keeps `npm run test:unit` (`node --test tests/*.test.ts` in
-`crates/tekvra-desktop/ui`) covering those rules, and `tekvra-desktop --bridge`
-runs the same surface headless for the checklists.
+`crates/tekvra-desktop/ui`) covering those rules together with the session store's
+frame routing and the workspace picker's restart rule, and
+`tekvra-desktop --bridge` runs the same surface headless for the checklists.
 
 ## 5. Settings, accounts, and providers
 
@@ -162,9 +202,11 @@ The staged sidecar is required before any `--features shell` build or test;
 `nsis`, and `msi`, so `cargo tauri build` produces every installer its host
 platform supports.
 
-The crate also builds `app-server-replay`, a scripted backend that replays one
-fixed session over the same protocol (documented in `docs/desktop-poc.md` §2). It
-is the demo partner for shell builds without a provider:
+The crate also builds `app-server-replay`, a scripted backend that replays the
+recorded session over the same protocol (documented in `docs/desktop-poc.md` §2) and
+serves several concurrent sessions, so the checklists exercise the multi-session
+shell without a provider. It is the demo partner for shell builds without a
+provider:
 
 ```bash
 REPLAY_ELICIT=1 REPLAY_DELTA_DELAY_MS=60 \
@@ -181,7 +223,7 @@ checklists exercise the shell without a display server.
   are expected on first launch.
 - On Linux the app depends on a WebKitGTK 4.1 runtime from your distribution; it
   runs software-rendered when no GPU is present.
-- The window is single-instance by convention; the Rust side tolerates many
-  backends but the UI drives one per window.
+- The window is single-instance by convention; the UI drives one backend per window,
+  with many sessions running on it.
 - macOS `.dmg` bundles carry no notarization ticket, so updates require the
   same first-launch exception as the initial install.
