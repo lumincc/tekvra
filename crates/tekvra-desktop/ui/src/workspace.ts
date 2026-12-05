@@ -1,12 +1,15 @@
 // Workspace selection (design D5): a native folder pick plus a recent list persisted in
-// the backend config (`desktop.recent_workspaces`). Choosing a folder restarts the
-// backend in it — configuration, trust, and project instructions load once at startup —
-// and new threads then run there. Trust is granted through `project/trust/set` before
-// the backend starts in an untrusted folder; declining proceeds untrusted, and the
+// the backend config (`desktop.recent_workspaces`). Choosing a folder starts a NEW session
+// in it — each session carries its own workspace (phase 5), so no restart is involved and
+// the running sessions keep streaming. Trust is granted through `project/trust/set` before
+// the session opens in an untrusted folder; declining proceeds untrusted, and the
 // backend's withheld-project warning shows up as a `configWarning` notification.
+// Respawning the backend is a separate, explicit action: the status bar's reconnect button
+// covers the failed-connection case, and the dialog's reload button covers the case where
+// new startup configuration should apply process-wide.
 
-import { el } from "./dom";
-import { openModal } from "./ui";
+import { el } from "./dom.ts";
+import { openModal } from "./ui.ts";
 import type { RpcClient } from "./rpc";
 import type { TrustStatus } from "./types";
 
@@ -18,12 +21,16 @@ interface Modal {
 export interface WorkspaceDeps {
   rpc: RpcClient;
   /**
-   * Runs right before the backend respawns: the transcript resets here so the new
-   * backend's startup notices (withheld untrusted-project assets) land in a clean
-   * transcript and survive the switch.
+   * Starts a session in the chosen folder. The picker never restarts the backend, so the
+   * sessions already open keep their threads and their turns.
+   */
+  onSessionStarted: (cwd: string) => void;
+  /**
+   * Runs right before the backend respawns (the explicit reload): the shell drops its
+   * open sessions here, because a respawn unloads every thread the backend held.
    */
   onRestartStarted: () => void;
-  /** Runs after the backend is connected in the chosen folder. */
+  /** Runs after the respawn connected again. */
   onWorkspaceActive: (cwd: string) => void;
   /** Resolves once a `connected` frame arrives; `false` on `disconnected` or timeout. */
   waitConnected: () => Promise<boolean>;
@@ -34,11 +41,13 @@ const MAX_RECENT = 8;
 
 export class Workspace {
   private recent: string[] = [];
+  private readonly deps: WorkspaceDeps;
+  private readonly overlay: HTMLElement;
 
-  constructor(
-    private readonly deps: WorkspaceDeps,
-    private readonly overlay: HTMLElement,
-  ) {}
+  constructor(deps: WorkspaceDeps, overlay: HTMLElement) {
+    this.deps = deps;
+    this.overlay = overlay;
+  }
 
   /** Reloads the recent list from the backend config (`config/read`). */
   async refresh(): Promise<void> {
@@ -68,7 +77,7 @@ export class Workspace {
     const input = typedRow.querySelector("input") as HTMLInputElement;
 
     const choose = (folder: string): void => {
-      void this.choose(modal, () => this.renderPicker(modal, folder, ""), folder.trim());
+      void this.choose(modal, () => this.renderPicker(modal, folder.trim(), ""), folder.trim());
     };
 
     const pickButton = el(
@@ -94,7 +103,7 @@ export class Workspace {
     const typedButton = el(
       "button",
       { type: "button", onclick: () => choose(input.value) },
-      "Use this folder",
+      "Start a session here",
     );
     input.addEventListener("keydown", (event) => {
       if ((event as KeyboardEvent).key === "Enter") {
@@ -117,17 +126,31 @@ export class Workspace {
     }
 
     modal.body.replaceChildren(
-      el("p", { class: "modal-status" }, current ? `Current: ${current}` : "No workspace chosen yet."),
+      el(
+        "p",
+        { class: "modal-status" },
+        current ? `Current session folder: ${current}` : "No workspace chosen yet.",
+      ),
       pickButton,
       typedRow,
       typedButton,
       recentBlock,
+      el(
+        "button",
+        {
+          class: "workspace-reload",
+          type: "button",
+          title: "Respawn the backend in its current folder, applying its startup configuration again",
+          onclick: () => void this.reload(modal, current),
+        },
+        "Reload backend here",
+      ),
       el("p", { class: "modal-status" }, error),
     );
     if (error) typedRow.classList.remove("hidden");
   }
 
-  /** Trust check, in-place restart, recent-list persistence; the dialog shows progress. */
+  /** Trust check, then a new session in the folder; the dialog shows progress. */
   private async choose(modal: Modal, reopen: () => void, folder: string): Promise<void> {
     if (!folder) return;
     const showStatus = (text: string): void => {
@@ -142,20 +165,12 @@ export class Workspace {
           showStatus("Granting trust…");
           await this.deps.rpc.request("project/trust/set", { cwd: trust.cwd, trusted: true });
         }
-        // Declined: proceed untrusted; the backend's withheld-project warning arrives
-        // as a `configWarning` notification and the transcript renders it.
+        // Declined: proceed untrusted; the session's `configWarning` notification carries
+        // the backend's withheld-project warning into that session's transcript.
       }
-      showStatus(`Restarting the backend in ${trust.cwd}…`);
-      this.deps.onRestartStarted();
-      // Register the waiter before the restart fires so the fresh `connected` frame
-      // cannot slip by (a restart from a connected backend changes nothing visible).
-      const connected = this.deps.waitConnected();
-      await this.deps.rpc.restart(trust.cwd);
-      const ok = await connected;
-      if (!ok) throw new Error("the backend did not connect in the chosen folder");
       await this.persistRecent(trust.cwd);
       modal.close();
-      this.deps.onWorkspaceActive(trust.cwd);
+      this.deps.onSessionStarted(trust.cwd);
     } catch (err) {
       const message = String(err);
       reopen();
@@ -197,6 +212,32 @@ export class Workspace {
     });
   }
 
+  /**
+   * The explicit respawn: the shell drops its open sessions first (a respawn unloads every
+   * thread), the reconnect is awaited before the dialog closes, and the caller re-seeds the
+   * lists from the fresh backend.
+   */
+  private async reload(modal: Modal, current: string | null): Promise<void> {
+    const folder = current ?? undefined;
+    modal.body.replaceChildren(
+      el("p", { class: "modal-status" }, `Reloading the backend in ${folder ?? "its startup folder"}…`),
+    );
+    try {
+      this.deps.onRestartStarted();
+      // Register the waiter before the respawn fires so the fresh `connected` frame cannot
+      // slip by (a respawn from a connected backend changes nothing visible).
+      const connected = this.deps.waitConnected();
+      await this.deps.rpc.restart(folder);
+      const ok = await connected;
+      if (!ok) throw new Error("the backend did not connect again");
+      modal.close();
+      if (folder) this.deps.onWorkspaceActive(folder);
+    } catch (err) {
+      modal.close();
+      this.deps.onError(String(err));
+    }
+  }
+
   /** Persists the recents through the protocol; the client keeps no state of its own. */
   private async persistRecent(cwd: string): Promise<void> {
     const next = [cwd, ...this.recent.filter((p) => p !== cwd)].slice(0, MAX_RECENT);
@@ -208,7 +249,7 @@ export class Workspace {
       });
       this.recent = next;
     } catch {
-      // Recents are a nicety; a failed write must not block the workspace switch.
+      // Recents are a nicety; a failed write must not block the session switch.
     }
   }
 }

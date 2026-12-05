@@ -95,6 +95,96 @@ body {
   margin-top: 2px;
 }
 
+/* Phase 5: per-session hosts. `.session-hosts` holds a session's dialog overlays and its
+   changes column; `display: contents` puts them straight into `#app`'s grid, so the
+   active session's column takes the third slot beside its transcript. A session whose
+   column is closed carries `.hidden` (`display: none !important`), which keeps it out of
+   the grid and leaves the slot to nobody. */
+.session-hosts {
+  display: contents;
+}
+.sidebar-empty {
+  font-size: 11px;
+  color: var(--text-dim);
+  padding: 2px 10px 8px;
+  margin: 0;
+}
+.session-item {
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  margin-bottom: 4px;
+  border: 1px solid transparent;
+}
+.session-item:hover {
+  background: var(--bg-card);
+}
+.session-item.active {
+  background: var(--bg-card);
+  border-color: var(--accent-dim);
+}
+.session-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.session-status {
+  font-size: 10px;
+  color: var(--text-dim);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 1px 6px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.session-status.running {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+.session-title {
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 1;
+}
+.session-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.session-queue {
+  font-size: 10px;
+  color: var(--warn);
+  white-space: nowrap;
+}
+.session-meta {
+  font-size: 11px;
+  color: var(--text-dim);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.threads-head {
+  margin-top: 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.workspace-reload {
+  margin-top: 8px;
+  background: none;
+  color: var(--text-dim);
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  padding: 6px 10px;
+  cursor: pointer;
+}
+.workspace-reload:hover {
+  color: var(--text);
+  border-color: var(--text-dim);
+}
+
 /* Main column */
 .main {
   display: grid;

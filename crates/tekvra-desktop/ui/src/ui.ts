@@ -2,7 +2,7 @@
 // Server-initiated requests keep their own queue in dialogs.ts so a turn never waits
 // behind a client dialog.
 
-import { el } from "./dom";
+import { el } from "./dom.ts";
 
 export interface Modal {
   root: HTMLElement;

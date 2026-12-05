@@ -16,9 +16,14 @@ interface Modal {
 export interface InspectorDeps {
   rpc: RpcClient;
   activeThreadId: () => string | null;
+  /** Reports the tab an `open` call selected, so the session can restore it on a switch. */
+  onOpen?: (kind: string) => void;
 }
 
 type TabId = "context" | "usage" | "goal" | "memory" | "skills";
+
+/** The tab ids `open` accepts; anything else falls back to the last one shown. */
+const TAB_IDS = new Set<string>(["context", "usage", "goal", "memory", "skills"]);
 
 const TABS: Array<{ id: TabId; label: string }> = [
   { id: "context", label: "Context" },
@@ -47,7 +52,10 @@ export class Inspectors {
     this.view = el("div", { class: "inspector-view" });
   }
 
-  open(): void {
+  /** Opens the dialog on `kind` (defaults to the tab last shown). */
+  open(kind?: string): void {
+    if (kind && TAB_IDS.has(kind)) this.active = kind as TabId;
+    this.deps.onOpen?.(this.active);
     this.modal = openModal(this.overlay, "Inspectors", { class: "inspector-dialog" });
     const bar = el("div", { class: "inspector-tabs", role: "tablist" });
     for (const tab of TABS) {

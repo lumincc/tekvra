@@ -29,8 +29,11 @@ export function el<K extends keyof HTMLElementTagNameMap>(
 export class TextSink {
   private queued = "";
   private scheduled = false;
+  private readonly target: Text;
 
-  constructor(private readonly target: Text) {}
+  constructor(target: Text) {
+    this.target = target;
+  }
 
   push(text: string): void {
     this.queued += text;

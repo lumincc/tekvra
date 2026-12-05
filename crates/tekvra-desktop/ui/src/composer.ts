@@ -18,6 +18,8 @@ export class Composer {
       activeThreadId: () => string | null;
       onSend: (text: string) => void;
       onError: (message: string) => void;
+      /** Fires on every edit so the owning session keeps its draft across a switch. */
+      onDraftChanged?: (text: string) => void;
     },
   ) {
     this.textarea = el("textarea", {
@@ -43,6 +45,11 @@ export class Composer {
         keyEvent.preventDefault();
         this.submit();
       }
+    });
+    // The draft belongs to the session the composer is showing, so every keystroke is
+    // mirrored into that session's record while a switch can still swap the text.
+    this.textarea.addEventListener("input", () => {
+      this.deps.onDraftChanged?.(this.textarea.value);
     });
 
     root.replaceChildren(
@@ -83,10 +90,23 @@ export class Composer {
     this.textarea.focus();
   }
 
+  /** Adopts a session's stored draft when that session becomes active. */
+  setDraft(draft: string): void {
+    if (this.textarea.value === draft) return;
+    this.textarea.value = draft;
+    this.deps.onDraftChanged?.(draft);
+  }
+
+  /** The draft the active session would keep. */
+  draft(): string {
+    return this.textarea.value;
+  }
+
   private submit(): void {
     const text = this.textarea.value.trim();
     if (!text) return;
     this.textarea.value = "";
+    this.deps.onDraftChanged?.("");
     this.deps.onSend(text);
   }
 

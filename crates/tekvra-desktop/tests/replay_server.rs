@@ -615,3 +615,240 @@ fn snapshot_list_read_and_revert_cover_the_review_loop() {
         "the snapshot store keeps the manifests it recorded"
     );
 }
+
+/// Phase 5: two sessions run concurrently. Two threads start in two different workspaces,
+/// both turns stream at once, `thread/loaded/read` reports each session's own state, and
+/// interrupting one leaves the other running until it finishes on its own.
+#[test]
+fn two_sessions_run_concurrently_and_stay_isolated() {
+    let mut client = TestClient::spawn(&[]);
+    client.handshake();
+
+    // Session A in one workspace, session B in another: each gets its own thread id.
+    let start_a = client.request(
+        "thread/start",
+        json!({ "sandbox": "danger-full-access", "cwd": "/ws/alpha" }),
+    );
+    let result_a = client.wait_result(start_a, "thread/start alpha");
+    let thread_a = result_a["thread"]["id"]
+        .as_str()
+        .expect("thread a id")
+        .to_owned();
+    let start_b = client.request(
+        "thread/start",
+        json!({ "sandbox": "danger-full-access", "cwd": "/ws/beta" }),
+    );
+    let result_b = client.wait_result(start_b, "thread/start beta");
+    let thread_b = result_b["thread"]["id"]
+        .as_str()
+        .expect("thread b id")
+        .to_owned();
+    assert_ne!(thread_a, thread_b, "each session names its own thread");
+
+    // Both turns run at once: each suspends on its own command-approval gate.
+    client.request(
+        "turn/start",
+        json!({ "threadId": thread_a, "input": [{ "type": "text", "text": "alpha turn" }] }),
+    );
+    wait_turn_started(&client, &thread_a);
+    client.request(
+        "turn/start",
+        json!({ "threadId": thread_b, "input": [{ "type": "text", "text": "beta turn" }] }),
+    );
+    wait_turn_started(&client, &thread_b);
+    let gate_a = client.wait_until(
+        &|f: &Value| {
+            is_server_request("item/commandExecution/requestApproval")(f)
+                && f["params"]["threadId"].as_str() == Some(thread_a.as_str())
+        },
+        TURN_TIMEOUT,
+    );
+    let gate_b = client.wait_until(
+        &|f: &Value| {
+            is_server_request("item/commandExecution/requestApproval")(f)
+                && f["params"]["threadId"].as_str() == Some(thread_b.as_str())
+        },
+        TURN_TIMEOUT,
+    );
+    // A's gate is left unanswered until the interrupt; B's is answered from its captured id.
+    let _ = gate_a;
+    let gate_b_id = gate_b.last().unwrap()["id"].clone();
+
+    // Each loaded session reports its own workspace, its own turn, and its own queue depth.
+    let loaded_a = client.request("thread/loaded/read", json!({ "threadId": thread_a }));
+    let loaded_b = client.request("thread/loaded/read", json!({ "threadId": thread_b }));
+    let read_a = client.wait_result(loaded_a, "thread/loaded/read alpha");
+    let read_b = client.wait_result(loaded_b, "thread/loaded/read beta");
+    assert_eq!(read_a["workspaceRoot"], "/ws/alpha");
+    assert_eq!(read_a["status"], "running");
+    assert_eq!(read_a["turnInProgress"], true);
+    assert_eq!(read_a["queuedPromptCount"], 0);
+    assert_eq!(read_b["workspaceRoot"], "/ws/beta");
+    assert_eq!(read_b["status"], "running");
+
+    // A mid-turn submission queues inside its own session, not the other one's.
+    client.request(
+        "turn/start",
+        json!({ "threadId": thread_b, "input": [{ "type": "text", "text": "queued beta" }] }),
+    );
+    client.wait_until(
+        &|f: &Value| {
+            f.get("method").and_then(Value::as_str) == Some("turn/queue/updated")
+                && f["params"]["threadId"].as_str() == Some(thread_b.as_str())
+                && f["params"]["items"][0]["text"] == "queued beta"
+        },
+        TURN_TIMEOUT,
+    );
+    let read_b_queued = client.request("thread/loaded/read", json!({ "threadId": thread_b }));
+    let state_b = client.wait_result(read_b_queued, "thread/loaded/read beta queued");
+    assert_eq!(state_b["queuedPromptCount"], 1);
+
+    // Interrupting A stops only A: B keeps streaming until its own turn completes.
+    client.request("turn/interrupt", json!({ "threadId": thread_a }));
+    client.wait_until(
+        &|f: &Value| {
+            f.get("method").and_then(Value::as_str) == Some("turn/completed")
+                && f["params"]["threadId"].as_str() == Some(thread_a.as_str())
+                && f["params"]["turn"]["status"] == "interrupted"
+        },
+        TURN_TIMEOUT,
+    );
+    let read_a_idle = client.request("thread/loaded/read", json!({ "threadId": thread_a }));
+    let state_a = client.wait_result(read_a_idle, "thread/loaded/read alpha idle");
+    assert_eq!(state_a["status"], "idle");
+    assert_eq!(state_a["turnInProgress"], false);
+
+    // Unloading one session leaves the other one loaded, and the unloaded thread stays
+    // resumable in its stored workspace.
+    let unload_a = client.request("thread/loaded/unload", json!({ "threadId": thread_a }));
+    let unloaded = client.wait_result(unload_a, "thread/loaded/unload alpha");
+    assert_eq!(unloaded["unloaded"], true);
+    let reload_a = client.request("thread/loaded/read", json!({ "threadId": thread_a }));
+    let error = client.wait_until(
+        &|f: &Value| f.get("id").and_then(Value::as_u64) == Some(reload_a),
+        TURN_TIMEOUT,
+    );
+    assert_eq!(
+        error.last().unwrap()["error"]["code"],
+        -32602,
+        "an unloaded thread is no longer loaded"
+    );
+    let resume_a = client.request("thread/resume", json!({ "threadId": thread_a }));
+    let resumed = client.wait_result(resume_a, "thread/resume alpha");
+    assert_eq!(resumed["cwd"], "/ws/alpha");
+
+    // B runs to completion on its own terms, then drains its queued prompt at the boundary.
+    // Its command gate was captured before A was interrupted, so that gate is answered from
+    // the captured id; every later gate arrives fresh and is answered as it shows up.
+    client.respond(&gate_b_id, json!({ "decision": "accept" }));
+    let file_b = client.wait_until(
+        &|f: &Value| {
+            is_server_request("item/fileChange/requestApproval")(f)
+                && f["params"]["threadId"].as_str() == Some(thread_b.as_str())
+        },
+        TURN_TIMEOUT,
+    );
+    client.respond(
+        &file_b.last().unwrap()["id"],
+        json!({ "decision": "accept" }),
+    );
+    let input_b = client.wait_until(
+        &|f: &Value| {
+            is_server_request("item/tool/requestUserInput")(f)
+                && f["params"]["threadId"].as_str() == Some(thread_b.as_str())
+        },
+        TURN_TIMEOUT,
+    );
+    let question_b = input_b.last().unwrap()["params"]["questions"][0]["id"]
+        .as_str()
+        .expect("question id")
+        .to_owned();
+    client.respond(
+        &input_b.last().unwrap()["id"],
+        json!({ "answers": { question_b: { "answers": ["beta"] } } }),
+    );
+    client.wait_until(
+        &|f: &Value| {
+            f.get("method").and_then(Value::as_str) == Some("turn/completed")
+                && f["params"]["threadId"].as_str() == Some(thread_b.as_str())
+                && f["params"]["turn"]["status"] == "completed"
+        },
+        TURN_TIMEOUT,
+    );
+    // The queued prompt drained into a second turn on the same thread: answer it too.
+    answer_turn_gates(&mut client, &thread_b);
+    client.wait_until(
+        &|f: &Value| {
+            f.get("method").and_then(Value::as_str) == Some("turn/completed")
+                && f["params"]["threadId"].as_str() == Some(thread_b.as_str())
+                && f["params"]["turn"]["status"] == "completed"
+        },
+        TURN_TIMEOUT,
+    );
+    let read_b_final = client.request("thread/loaded/read", json!({ "threadId": thread_b }));
+    let final_b = client.wait_result(read_b_final, "thread/loaded/read beta final");
+    assert_eq!(final_b["status"], "idle");
+    assert_eq!(final_b["queuedPromptCount"], 0);
+
+    // Every event frame names one of the two threads: nothing crossed between sessions.
+    let frames = client.frames();
+    for frame in &frames {
+        if let Some(thread_id) = frame
+            .get("params")
+            .and_then(|p| p.get("threadId"))
+            .and_then(Value::as_str)
+        {
+            assert!(
+                thread_id == thread_a || thread_id == thread_b,
+                "frame names a foreign thread: {frame}"
+            );
+        }
+    }
+}
+
+/// Waits until the turn on `thread` has started streaming.
+fn wait_turn_started(client: &TestClient, thread: &str) {
+    client.wait_until(
+        &|f: &Value| {
+            f.get("method").and_then(Value::as_str) == Some("turn/started")
+                && f["params"]["threadId"].as_str() == Some(thread)
+        },
+        TURN_TIMEOUT,
+    );
+}
+
+/// Answers one turn's gates (command approval, file-change approval, user input) so the turn
+/// on `thread` runs to completion.
+fn answer_turn_gates(client: &mut TestClient, thread: &str) {
+    let gate = client.wait_until(
+        &|f: &Value| {
+            is_server_request("item/commandExecution/requestApproval")(f)
+                && f["params"]["threadId"].as_str() == Some(thread)
+        },
+        TURN_TIMEOUT,
+    );
+    client.respond(&gate.last().unwrap()["id"], json!({ "decision": "accept" }));
+    let file = client.wait_until(
+        &|f: &Value| {
+            is_server_request("item/fileChange/requestApproval")(f)
+                && f["params"]["threadId"].as_str() == Some(thread)
+        },
+        TURN_TIMEOUT,
+    );
+    client.respond(&file.last().unwrap()["id"], json!({ "decision": "accept" }));
+    let input = client.wait_until(
+        &|f: &Value| {
+            is_server_request("item/tool/requestUserInput")(f)
+                && f["params"]["threadId"].as_str() == Some(thread)
+        },
+        TURN_TIMEOUT,
+    );
+    let question = input.last().unwrap()["params"]["questions"][0]["id"]
+        .as_str()
+        .expect("question id")
+        .to_owned();
+    client.respond(
+        &input.last().unwrap()["id"],
+        json!({ "answers": { question: { "answers": ["replay"] } } }),
+    );
+}
