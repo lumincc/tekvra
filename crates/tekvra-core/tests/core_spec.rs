@@ -3823,7 +3823,10 @@ async fn session_takes_the_project_config_of_its_own_workspace() {
     )
     .expect("load baseline config");
     assert_eq!(baseline.settings.agent.default_mode, PermissionMode::Build);
-    assert_eq!(baseline.project_root, startup);
+    // The loader resolves the project root through the canonical workspace (macOS maps
+    // `/var` to `/private/var`, Windows prefixes `\\?\`), so the expectation matches.
+    let canonical_startup = std::fs::canonicalize(&startup).expect("canonical startup");
+    assert_eq!(baseline.project_root, canonical_startup);
 
     // A session in the second workspace: the folder's own `default_mode` wins (no override
     // was bootstrapped), and its skill is the one the roster publishes.

@@ -4187,6 +4187,9 @@ async fn thread_loaded_read_reports_per_thread_metadata() {
         .as_str()
         .expect("thread id")
         .to_string();
+    // The server stores the canonical workspace root (macOS resolves `/var` to
+    // `/private/var`, Windows adds the `\\?\` prefix), so the expectation canonicalizes.
+    let canonical = std::fs::canonicalize(&ws).expect("canonical ws");
     let (read_a, _) = client
         .result_drain("thread/loaded/read", json!({ "threadId": thread_a }))
         .await;
@@ -4194,7 +4197,7 @@ async fn thread_loaded_read_reports_per_thread_metadata() {
     assert_eq!(read_a["sessionId"], json!(thread_a), "{read_a}");
     assert_eq!(
         read_a["workspaceRoot"],
-        json!(ws.to_string_lossy()),
+        json!(canonical.to_string_lossy()),
         "{read_a}"
     );
     assert_eq!(read_a["status"], json!("idle"), "{read_a}");
@@ -4207,6 +4210,7 @@ async fn thread_loaded_read_reports_per_thread_metadata() {
 
     // A second thread in a second workspace: each reports its own root.
     let ws2 = second_workspace(&tmp);
+    let canonical2 = std::fs::canonicalize(&ws2).expect("canonical ws2");
     let (started_b, _) = client
         .result_drain("thread/start", json!({ "cwd": ws2.to_string_lossy() }))
         .await;
@@ -4219,7 +4223,7 @@ async fn thread_loaded_read_reports_per_thread_metadata() {
         .await;
     assert_eq!(
         read_b["workspaceRoot"],
-        json!(ws2.to_string_lossy()),
+        json!(canonical2.to_string_lossy()),
         "{read_b}"
     );
     assert_eq!(read_b["status"], json!("idle"), "{read_b}");
@@ -4330,14 +4334,18 @@ async fn concurrent_turns_across_loaded_threads_stay_isolated() {
         .await;
     assert_eq!(read_a["status"], json!("running"), "{read_a}");
     assert_eq!(read_b["status"], json!("running"), "{read_b}");
+    // The server stores the canonical workspace root (macOS resolves `/var` to
+    // `/private/var`, Windows adds the `\\?\` prefix), so the expectation canonicalizes.
+    let canonical = std::fs::canonicalize(&ws).expect("canonical ws");
+    let canonical2 = std::fs::canonicalize(&ws2).expect("canonical ws2");
     assert_eq!(
         read_a["workspaceRoot"],
-        json!(ws.to_string_lossy()),
+        json!(canonical.to_string_lossy()),
         "{read_a}"
     );
     assert_eq!(
         read_b["workspaceRoot"],
-        json!(ws2.to_string_lossy()),
+        json!(canonical2.to_string_lossy()),
         "{read_b}"
     );
 
@@ -4447,9 +4455,11 @@ async fn thread_loaded_unload_releases_the_session_and_keeps_history() {
         .result_drain("thread/resume", json!({ "threadId": thread_id }))
         .await;
     assert_eq!(resumed["thread"]["id"], json!(thread_id), "{resumed}");
+    // The stored thread keeps the canonical workspace root, so the resume answer does too.
+    let canonical = std::fs::canonicalize(&ws).expect("canonical ws");
     assert_eq!(
         resumed["thread"]["cwd"],
-        json!(ws.to_string_lossy()),
+        json!(canonical.to_string_lossy()),
         "{resumed}"
     );
     let (after_resume, _) = client
