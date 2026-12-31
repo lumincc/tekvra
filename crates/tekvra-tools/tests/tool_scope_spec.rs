@@ -137,6 +137,7 @@ fn make_ctx(
         todos: Arc::new(Mutex::new(Vec::new())),
         tool_scope: scope,
         read_stamps: tekvra_tools::ReadStamps::default(),
+        aimachip_proxy: None,
     };
     (ctx, approval)
 }

@@ -13,6 +13,7 @@ use tekvra_providers::{ModelCapabilities, ToolDefinition};
 use tekvra_storage::{StateIndex, WorkspaceSnapshotStore};
 
 use crate::ToolsError;
+use crate::aimachip::AimachipError;
 use crate::firmware::{
     FirmwareError, FlashRequest, PtyCommandRunner, TestRequest, binary_on_path, check_spend_cap,
     flash_argv, flash_firmware, shell_join, test_argv, test_firmware,
@@ -170,6 +171,9 @@ pub struct ToolExecutionContext {
     /// Session-owned read stamps for `file_read`/mutation stale-read protection, shared with
     /// every subagent session.
     pub read_stamps: ReadStamps,
+    /// Read-only Aimachip platform proxy (`aimachip_products`,
+    /// `aimachip_firmware`); `None` when no proxy is configured.
+    pub aimachip_proxy: Option<Arc<crate::aimachip::AimachipProxy>>,
 }
 
 impl ToolExecutionContext {
@@ -538,6 +542,28 @@ pub fn build_tool_definitions_for_model(model: &ModelCapabilities) -> Vec<ToolDe
                     "timeout_ms": { "type": "integer" }
                 },
                 "required": ["driver"]
+            }),
+        ),
+        (
+            "aimachip_products",
+            "List Aimachip platform products synced through the local proxy cache. Read-only; returns structured JSON with `cached` and `fetched_at`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "force_refresh": { "type": "boolean", "description": "Fetch from the platform even when a fresh cache entry exists." }
+                }
+            }),
+        ),
+        (
+            "aimachip_firmware",
+            "Read firmware metadata for one Aimachip product from the local proxy cache. Read-only; returns structured JSON with `cached` and `fetched_at`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "product_id": { "type": "string", "description": "Aimachip product id." },
+                    "force_refresh": { "type": "boolean", "description": "Fetch from the platform even when a fresh cache entry exists." }
+                },
+                "required": ["product_id"]
             }),
         ),
         (
@@ -1177,6 +1203,52 @@ impl NativeToolRegistry {
                     Err(err) => Ok(firmware_error_output(&err)),
                 }
             }
+            "aimachip_products" => {
+                let Some(proxy) = &ctx.aimachip_proxy else {
+                    return Ok(aimachip_error_output(&AimachipError::ProxyUnavailable));
+                };
+                let force_refresh = args
+                    .get("force_refresh")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                match proxy.products(force_refresh).await {
+                    Ok(result) => Ok(ToolOutput::Text {
+                        text: serde_json::to_string_pretty(&json!({
+                            "tool": "aimachip_products",
+                            "status": "ok",
+                            "cached": result.cached,
+                            "fetched_at": result.fetched_at,
+                            "data": result.payload,
+                        }))
+                        .unwrap_or_else(|_| format!("{result:?}")),
+                    }),
+                    Err(err) => Ok(aimachip_error_output(&err)),
+                }
+            }
+            "aimachip_firmware" => {
+                let Some(proxy) = &ctx.aimachip_proxy else {
+                    return Ok(aimachip_error_output(&AimachipError::ProxyUnavailable));
+                };
+                let product_id = req_str(args, "product_id")?.to_owned();
+                let force_refresh = args
+                    .get("force_refresh")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                match proxy.firmware_metadata(&product_id, force_refresh).await {
+                    Ok(result) => Ok(ToolOutput::Text {
+                        text: serde_json::to_string_pretty(&json!({
+                            "tool": "aimachip_firmware",
+                            "status": "ok",
+                            "product_id": product_id,
+                            "cached": result.cached,
+                            "fetched_at": result.fetched_at,
+                            "data": result.payload,
+                        }))
+                        .unwrap_or_else(|_| format!("{result:?}")),
+                    }),
+                    Err(err) => Ok(aimachip_error_output(&err)),
+                }
+            }
             "batch" => {
                 let arr = args
                     .get("calls")
@@ -1353,6 +1425,20 @@ impl McpCallAuthorizer for SessionMcpAuthorizer {
 /// Renders a structured firmware error as tool text so the model sees the
 /// `kind` and message instead of a bare exception string.
 fn firmware_error_output(err: &FirmwareError) -> ToolOutput {
+    ToolOutput::Text {
+        text: serde_json::to_string_pretty(&err.to_json()).unwrap_or_else(|_| {
+            format!(
+                "{{\"status\":\"error\",\"error\":{{\"kind\":\"{}\",\"message\":\"{}\"}}}}",
+                err.kind(),
+                err
+            )
+        }),
+    }
+}
+
+/// Renders a structured Aimachip proxy error as tool text, matching the
+/// `firmware_*` error document shape.
+fn aimachip_error_output(err: &AimachipError) -> ToolOutput {
     ToolOutput::Text {
         text: serde_json::to_string_pretty(&err.to_json()).unwrap_or_else(|_| {
             format!(
