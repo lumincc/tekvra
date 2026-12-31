@@ -7,14 +7,14 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tekvra_config::{AgentSettings, PermissionRule};
+use tekvra_config::AgentSettings;
 use tekvra_protocol::{PermissionMode, ToolOutput};
 use tekvra_providers::ModelCapabilities;
 use tekvra_storage::{StateIndex, WorkspaceSnapshotStore};
 use tekvra_tools::{
     AimachipError, AimachipProxy, FileCache, MontyCodeSandbox, NativeToolRegistry,
     PermissionEvaluator, PlatformClient, PtySessionManager, ReadStamps, SafeWebFetcher,
-    StaticTokenSource, Token, TokenResolver, TokenSource, ToolExecutionContext, WorkspacePathLocks,
+    StaticTokenSource, Token, TokenResolver, ToolExecutionContext, WorkspacePathLocks,
     build_tool_definitions_for_model,
 };
 use tempfile::TempDir;

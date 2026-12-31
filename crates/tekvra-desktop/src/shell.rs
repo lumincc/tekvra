@@ -107,7 +107,8 @@ pub fn run() {
             app_server_shutdown,
             pick_folder,
             set_title,
-            open_aimachip
+            open_aimachip,
+            aimachip_sync
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -250,6 +251,160 @@ fn app_server_shutdown(state: State<'_, AppState>) -> Result<(), String> {
 #[tauri::command]
 async fn open_aimachip(app: AppHandle) -> Result<(), String> {
     open_aimachip_window(app).await
+}
+
+/// JavaScript evaluated in the Aimachip window to read the platform token
+/// from `localStorage["token"]` (the key the platform client uses).
+const AIMACHIP_TOKEN_SCRIPT: &str = "localStorage.getItem(\"token\")";
+
+/// Cache TTL for synced Aimachip payloads, matching `DEFAULT_CACHE_TTL`
+/// in `tekvra-tools` so the desktop writer and the agent's proxy reader
+/// agree on freshness.
+const AIMACHIP_CACHE_TTL_SECS: u64 = 300;
+
+/// Syncs platform info into the local proxy cache: reads the token from
+/// the Aimachip webview's `localStorage` (falling back to the
+/// `TEKVRA_AIMACHIP_API_KEY` environment variable), then fetches
+/// `GET /api/products` and each product's firmware metadata server-side
+/// with the `x-auth-token` header and writes them under the app data
+/// dir's `aimachip/cache`. Read-only: nothing is uploaded. The cache
+/// files use the same `{fetched_at, expires_at, payload}` shape as the
+/// agent's `FileCache`, so `aimachip_products` / `aimachip_firmware`
+/// serve the synced data without a token or a network call.
+#[tauri::command]
+async fn aimachip_sync(app: AppHandle) -> Result<Value, String> {
+    let token = read_aimachip_token(&app)
+        .or_else(|| {
+            std::env::var("TEKVRA_AIMACHIP_API_KEY")
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        })
+        .ok_or_else(|| {
+            "no_token: sign in in the Aimachip window or set TEKVRA_AIMACHIP_API_KEY".to_owned()
+        })?;
+    let base_url = std::env::var("TEKVRA_AIMACHIP_BASE_URL")
+        .unwrap_or_else(|_| AIMACHIP_URL.trim_end_matches('/').to_owned());
+    let root = std::env::var("TEKVRA_AIMACHIP_CACHE_DIR")
+        .map(PathBuf::from)
+        .or_else(|_| app.path().app_data_dir().map_err(|e| e.to_string()))
+        .map_err(|e| format!("app data dir unavailable: {e}"))?;
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("http client failed: {e}"))?;
+    let products = fetch_aimachip_json(&http, &base_url, "/api/products", &token).await?;
+    write_aimachip_cache(&root, "products", &products)?;
+    let mut firmware_synced = 0usize;
+    let mut failures = Vec::new();
+    if let Some(items) = products.as_array() {
+        for item in items {
+            let Some(id) = item.get("id") else { continue };
+            let id_text = match id {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            if id_text.is_empty() || id_text.contains(['/', '\\']) {
+                continue;
+            }
+            let path = format!("/api/products/{id_text}/sf-artifacts");
+            match fetch_aimachip_json(&http, &base_url, &path, &token).await {
+                Ok(payload) => {
+                    write_aimachip_cache(&root, &format!("firmware-{id_text}"), &payload)?;
+                    firmware_synced += 1;
+                }
+                Err(err) => failures.push(format!("{id_text}: {err}")),
+            }
+        }
+    }
+    Ok(json!({
+        "status": "ok",
+        "products": products.as_array().map_or(0, Vec::len),
+        "firmware": firmware_synced,
+        "failures": failures,
+    }))
+}
+
+/// Reads the platform token from the Aimachip window's `localStorage`
+/// through `eval_with_callback`; `None` when the window is closed, the
+/// page has no token, or the evaluation does not answer within 5 s. The
+/// token is never logged.
+fn read_aimachip_token(app: &AppHandle) -> Option<String> {
+    let window = app.get_webview_window(AIMACHIP_LABEL)?;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    window
+        .eval_with_callback(AIMACHIP_TOKEN_SCRIPT, move |result| {
+            let _ = tx.send(result);
+        })
+        .ok()?;
+    let raw = rx.recv_timeout(std::time::Duration::from_secs(5)).ok()?;
+    parse_webview_token(&raw)
+}
+
+/// Parses an `eval_with_callback` result: a JSON string holding the
+/// `localStorage` value, or `null` when absent.
+fn parse_webview_token(raw: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+/// Fetches one platform JSON document with the `x-auth-token` header,
+/// mapping failures to distinct error strings (`auth_required`,
+/// `upstream_error`, `network`, `invalid_response`).
+async fn fetch_aimachip_json(
+    http: &reqwest::Client,
+    base_url: &str,
+    path: &str,
+    token: &str,
+) -> Result<Value, String> {
+    let response = http
+        .get(format!("{base_url}{path}"))
+        .header("x-auth-token", token)
+        .send()
+        .await
+        .map_err(|e| format!("network: GET {path}: {e}"))?;
+    let status = response.status();
+    if status.as_u16() == 401 {
+        return Err("auth_required: sign in again in the Aimachip window".to_owned());
+    }
+    if !status.is_success() {
+        return Err(format!(
+            "upstream_error: HTTP {} for {path}",
+            status.as_u16()
+        ));
+    }
+    response
+        .json::<Value>()
+        .await
+        .map_err(|_| format!("invalid_response: GET {path}"))
+}
+
+/// Writes one cache entry under `<root>/aimachip/cache/<key>.json` in
+/// the `{fetched_at, expires_at, payload}` shape the agent reads.
+fn write_aimachip_cache(root: &Path, key: &str, payload: &Value) -> Result<(), String> {
+    let dir = root.join("aimachip").join("cache");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cache dir `{}`: {e}", dir.display()))?;
+    let fetched_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let entry = json!({
+        "fetched_at": fetched_at,
+        "expires_at": fetched_at + AIMACHIP_CACHE_TTL_SECS,
+        "payload": payload,
+    });
+    let path = dir.join(format!("{key}.json"));
+    let tmp = dir.join(format!(".{key}.tmp"));
+    std::fs::write(
+        &tmp,
+        serde_json::to_string(&entry).expect("cache entry serializes"),
+    )
+    .map_err(|e| format!("cache write `{}`: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("cache write `{}`: {e}", path.display()))
 }
 
 /// Opens (or focuses) the remote Aimachip window.
@@ -639,6 +794,42 @@ mod tests {
                 "path": serde_json::Value::Null,
                 "success": false
             })
+        );
+    }
+
+    #[test]
+    fn webview_token_script_reads_local_storage_token() {
+        assert_eq!(
+            super::AIMACHIP_TOKEN_SCRIPT,
+            "localStorage.getItem(\"token\")"
+        );
+    }
+
+    #[test]
+    fn parse_webview_token_accepts_json_string_and_rejects_null() {
+        assert_eq!(
+            super::parse_webview_token(r#""abc123""#),
+            Some("abc123".to_owned())
+        );
+        assert_eq!(super::parse_webview_token("null"), None);
+        assert_eq!(super::parse_webview_token(r#""""#), None);
+        assert_eq!(super::parse_webview_token("not json"), None);
+    }
+
+    #[test]
+    fn write_aimachip_cache_uses_the_agent_cache_shape() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        super::write_aimachip_cache(dir.path(), "products", &serde_json::json!([{ "id": 92 }]))
+            .expect("cache write");
+        let entry: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("aimachip/cache/products.json"))
+                .expect("cache file"),
+        )
+        .expect("cache json");
+        assert_eq!(entry["payload"], serde_json::json!([{ "id": 92 }]));
+        assert!(
+            entry["expires_at"].as_u64().expect("expires")
+                > entry["fetched_at"].as_u64().expect("fetched")
         );
     }
 
