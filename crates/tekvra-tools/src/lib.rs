@@ -3,6 +3,8 @@
 //! SSRF-safe `webfetch`, and isolated Monty Python `code` + MCP gateway.
 
 pub mod elicit_form;
+pub mod firmware;
+pub mod firmware_workflow;
 pub mod fs_tools;
 pub mod lsp_client;
 pub mod mcp_client;
@@ -22,6 +24,12 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+pub use firmware::{
+    CommandOutcome, CommandRunner, FirmwareError, FlashDriver, FlashRequest, FlashResult,
+    PtyCommandRunner, TestRequest, TestResult, binary_on_path, check_spend_cap, flash_argv,
+    flash_firmware, shell_join, test_argv, test_firmware,
+};
+pub use firmware_workflow::{FirmwareWorkflow, WorkflowReport, WorkflowRequest, WorkflowStep};
 pub use fs_tools::{
     FileEditSpec, FileStamp, ReadStamps, WorkspacePathLocks, extract_file_outline, file_edit,
     file_glob, file_grep, file_read, file_write, is_sensitive_credential_path, view_image,
