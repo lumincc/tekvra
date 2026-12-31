@@ -24,6 +24,8 @@ export class StatusBar {
   private readonly queueButton: HTMLButtonElement;
   private readonly inspectButton: HTMLButtonElement;
   private readonly changesButton: HTMLButtonElement;
+  private readonly aimachipButton: HTMLButtonElement;
+  private readonly aimachipStatus: HTMLElement;
   private state: ConnectionEvent["state"] = "connecting";
   private modelProvider = "";
   private modelOverride: string | null = null;
@@ -32,6 +34,7 @@ export class StatusBar {
   private onQueueClick: () => void = () => undefined;
   private onInspectClick: () => void = () => undefined;
   private onChangesClick: () => void = () => undefined;
+  private onAimachipClick: () => void = () => undefined;
 
   constructor(root: HTMLElement, rpc: RpcClient) {
     this.connText = el("span", { class: "conn-text" }, "connecting");
@@ -83,7 +86,15 @@ export class StatusBar {
       "aria-label": "Inspectors",
       onclick: () => this.onInspectClick(),
     }, "inspect") as HTMLButtonElement;
-    root.replaceChildren(this.conn, this.workspace, this.model, this.mode, this.usage, this.queueButton, this.changesButton, this.inspectButton, this.gear);
+    this.aimachipButton = el("button", {
+      class: "aimachip-button",
+      type: "button",
+      title: "Open the Aimachip platform in its own window",
+      "aria-label": "Aimachip",
+      onclick: () => this.onAimachipClick(),
+    }, "aimachip") as HTMLButtonElement;
+    this.aimachipStatus = el("span", { class: "status-cell aimachip-status" }, "aimachip —");
+    root.replaceChildren(this.conn, this.workspace, this.model, this.mode, this.usage, this.queueButton, this.changesButton, this.inspectButton, this.aimachipButton, this.aimachipStatus, this.gear);
   }
 
   /** Reflects the live queue size from `turn/queue/updated` snapshots. */
@@ -104,6 +115,16 @@ export class StatusBar {
   /** Registers the handler that toggles the phase-4 changes column (set by main once built). */
   setChangesClickHandler(handler: () => void): void {
     this.onChangesClick = handler;
+  }
+
+  /** Registers the handler that opens the remote Aimachip window (set by main once built). */
+  setAimachipClickHandler(handler: () => void): void {
+    this.onAimachipClick = handler;
+  }
+
+  /** Shows the latest Aimachip download outcome (Phase 3 handoff prep). */
+  setAimachipDownload(text: string): void {
+    this.aimachipStatus.textContent = text;
   }
 
   /** The composer may send only while a backend is connected. */

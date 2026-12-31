@@ -5,6 +5,9 @@
 // `connection` frame updates the indicator, the composer gate, and the active
 // transcript's disconnected marker.
 
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { aimachipDownloadStatus, type AimachipDownloadPayload } from "./aimachip_download";
 import { ChangesPane } from "./changes";
 import { Composer } from "./composer";
 import { Dialogs } from "./dialogs";
@@ -355,6 +358,18 @@ status.setChangesClickHandler(() => {
   const session = sessions.active();
   if (!session) return;
   setChangesOpen(session, !session.changesOpen);
+});
+
+status.setAimachipClickHandler(() => {
+  void invoke("open_aimachip").catch((err: unknown) => showError(String(err)));
+});
+
+// Aimachip download handoff (Phase 3 prep): the host emits one event per finished
+// download; the status bar carries the outcome and failures also surface as errors.
+void listen<AimachipDownloadPayload>("aimachip-download", (event) => {
+  const { status: text, error } = aimachipDownloadStatus(event.payload);
+  status.setAimachipDownload(text);
+  if (error) showError(error);
 });
 
 /** Starts a session in `cwd` with a fresh thread (the workspace picker's action). */
