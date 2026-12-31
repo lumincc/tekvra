@@ -499,7 +499,7 @@ pub fn test_argv(req: &TestRequest) -> Result<Vec<String>, FirmwareError> {
 /// failure. A non-zero exit is a `failed` result, not an error.
 pub async fn flash_firmware<R: CommandRunner + ?Sized>(
     runner: &R,
-    binary_present: &dyn Fn(&str) -> bool,
+    binary_present: &(dyn Fn(&str) -> bool + Send + Sync),
     req: &FlashRequest,
 ) -> Result<FlashResult, FirmwareError> {
     let argv = flash_argv(req)?;
@@ -555,7 +555,7 @@ pub async fn flash_firmware<R: CommandRunner + ?Sized>(
 /// result, not an error.
 pub async fn test_firmware<R: CommandRunner + ?Sized>(
     runner: &R,
-    binary_present: &dyn Fn(&str) -> bool,
+    binary_present: &(dyn Fn(&str) -> bool + Send + Sync),
     req: &TestRequest,
 ) -> Result<TestResult, FirmwareError> {
     let argv = test_argv(req)?;
