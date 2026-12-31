@@ -13,6 +13,10 @@ use tekvra_providers::{ModelCapabilities, ToolDefinition};
 use tekvra_storage::{StateIndex, WorkspaceSnapshotStore};
 
 use crate::ToolsError;
+use crate::firmware::{
+    FirmwareError, FlashRequest, PtyCommandRunner, TestRequest, binary_on_path, check_spend_cap,
+    flash_argv, flash_firmware, shell_join, test_argv, test_firmware,
+};
 use crate::fs_tools::{
     FileEditSpec, ReadStamps, WorkspacePathLocks, extract_file_outline, file_edit, file_glob,
     file_grep, file_read, file_write, view_image,
@@ -494,6 +498,46 @@ pub fn build_tool_definitions_for_model(model: &ModelCapabilities) -> Vec<ToolDe
                     }
                 },
                 "required": ["calls"]
+            }),
+        ),
+        (
+            "firmware_flash",
+            "Flash a firmware image with esptool, openocd, or dfu-util through a PTY. Destructive: requires the permission ladder and respects the spend cap. `dry_run` returns the planned command and runs nothing. Returns structured JSON.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "driver": { "type": "string", "enum": ["esptool", "openocd", "dfu-util"] },
+                    "firmware_path": { "type": "string", "description": "Firmware image; relative paths resolve against the workspace root." },
+                    "port": { "type": "string", "description": "Device port (esptool, required)." },
+                    "address": { "type": "string", "description": "Flash address (esptool, default 0x10000)." },
+                    "chip": { "type": "string", "description": "Chip name (esptool, default esp32)." },
+                    "config": { "type": "string", "description": "Board config file (openocd, required)." },
+                    "device": { "type": "string", "description": "DFU device selector VID:PID (dfu-util)." },
+                    "dry_run": { "type": "boolean", "description": "Plan only; run no command." },
+                    "timeout_ms": { "type": "integer" }
+                },
+                "required": ["driver", "firmware_path"]
+            }),
+        ),
+        (
+            "firmware_test",
+            "Probe a flashed device with esptool, openocd, or dfu-util and check the captured serial log against `expected_pattern`. `dry_run` returns the planned command and runs nothing. Returns structured JSON.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "driver": { "type": "string", "enum": ["esptool", "openocd", "dfu-util"] },
+                    "firmware_path": { "type": "string", "description": "Firmware image to verify (openocd)." },
+                    "port": { "type": "string", "description": "Device port (esptool); falls back to serial_port." },
+                    "address": { "type": "string", "description": "Flash address (esptool)." },
+                    "chip": { "type": "string", "description": "Chip name (esptool, default esp32)." },
+                    "config": { "type": "string", "description": "Board config file (openocd, required)." },
+                    "device": { "type": "string", "description": "DFU device selector VID:PID (dfu-util)." },
+                    "serial_port": { "type": "string", "description": "Serial capture port; used as port when port is unset." },
+                    "expected_pattern": { "type": "string", "description": "Substring the serial log must contain." },
+                    "dry_run": { "type": "boolean", "description": "Plan only; run no command." },
+                    "timeout_ms": { "type": "integer" }
+                },
+                "required": ["driver"]
             }),
         ),
         (
@@ -1056,6 +1100,83 @@ impl NativeToolRegistry {
                     .execute(snippet, ctx.mcp_gateway.clone(), Arc::new(authorizer))
                     .await
             }
+            "firmware_flash" => {
+                let req = match FlashRequest::from_args(args, &ctx.workspace_root) {
+                    Ok(req) => req,
+                    Err(err) => return Ok(firmware_error_output(&err)),
+                };
+                if !req.dry_run {
+                    // Destructive flash: spend cap first, then the existing
+                    // permission ladder over the exact shell command, then run.
+                    if let Err(err) =
+                        check_spend_cap(&ctx.settings, ctx.state_index.as_ref(), &ctx.session_id)
+                    {
+                        return Ok(firmware_error_output(&err));
+                    }
+                    let argv = match flash_argv(&req) {
+                        Ok(argv) => argv,
+                        Err(err) => return Ok(firmware_error_output(&err)),
+                    };
+                    self.authorize(
+                        ctx,
+                        call_id,
+                        ToolAction::Shell {
+                            command: shell_join(&argv),
+                            cwd: ctx.workspace_root.clone(),
+                        },
+                    )
+                    .await?;
+                }
+                let runner = PtyCommandRunner::new(
+                    ctx.pty_manager.clone(),
+                    ctx.settings.clone(),
+                    ctx.workspace_root.clone(),
+                    ctx.session_id.clone(),
+                    req.timeout_ms,
+                );
+                match flash_firmware(&runner, &binary_on_path, &req).await {
+                    Ok(result) => Ok(ToolOutput::Text {
+                        text: serde_json::to_string_pretty(&result)
+                            .unwrap_or_else(|_| format!("{result:?}")),
+                    }),
+                    Err(err) => Ok(firmware_error_output(&err)),
+                }
+            }
+            "firmware_test" => {
+                let req = match TestRequest::from_args(args, &ctx.workspace_root) {
+                    Ok(req) => req,
+                    Err(err) => return Ok(firmware_error_output(&err)),
+                };
+                if !req.dry_run {
+                    let argv = match test_argv(&req) {
+                        Ok(argv) => argv,
+                        Err(err) => return Ok(firmware_error_output(&err)),
+                    };
+                    self.authorize(
+                        ctx,
+                        call_id,
+                        ToolAction::Shell {
+                            command: shell_join(&argv),
+                            cwd: ctx.workspace_root.clone(),
+                        },
+                    )
+                    .await?;
+                }
+                let runner = PtyCommandRunner::new(
+                    ctx.pty_manager.clone(),
+                    ctx.settings.clone(),
+                    ctx.workspace_root.clone(),
+                    ctx.session_id.clone(),
+                    req.timeout_ms,
+                );
+                match test_firmware(&runner, &binary_on_path, &req).await {
+                    Ok(result) => Ok(ToolOutput::Text {
+                        text: serde_json::to_string_pretty(&result)
+                            .unwrap_or_else(|_| format!("{result:?}")),
+                    }),
+                    Err(err) => Ok(firmware_error_output(&err)),
+                }
+            }
             "batch" => {
                 let arr = args
                     .get("calls")
@@ -1226,6 +1347,20 @@ impl McpCallAuthorizer for SessionMcpAuthorizer {
             },
         )
         .await
+    }
+}
+
+/// Renders a structured firmware error as tool text so the model sees the
+/// `kind` and message instead of a bare exception string.
+fn firmware_error_output(err: &FirmwareError) -> ToolOutput {
+    ToolOutput::Text {
+        text: serde_json::to_string_pretty(&err.to_json()).unwrap_or_else(|_| {
+            format!(
+                "{{\"status\":\"error\",\"error\":{{\"kind\":\"{}\",\"message\":\"{}\"}}}}",
+                err.kind(),
+                err
+            )
+        }),
     }
 }
 
