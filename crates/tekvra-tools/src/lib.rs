@@ -2,6 +2,7 @@
 //! RTK-inspired output filtering, tree-sitter Bash AST permission decomposition,
 //! SSRF-safe `webfetch`, and isolated Monty Python `code` + MCP gateway.
 
+pub mod aimachip;
 pub mod elicit_form;
 pub mod firmware;
 pub mod firmware_workflow;
@@ -24,6 +25,10 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+pub use aimachip::{
+    AimachipError, AimachipProxy, EnvTokenSource, FileCache, PlatformClient, ProxyResult,
+    ReqwestPlatformClient, StaticTokenSource, Token, TokenResolver, TokenSource,
+};
 pub use firmware::{
     CommandOutcome, CommandRunner, FirmwareError, FlashDriver, FlashRequest, FlashResult,
     PtyCommandRunner, TestRequest, TestResult, binary_on_path, check_spend_cap, flash_argv,

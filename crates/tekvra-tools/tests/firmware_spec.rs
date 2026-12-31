@@ -52,6 +52,7 @@ fn make_ctx(
         todos: Arc::new(Mutex::new(Vec::new())),
         tool_scope: tekvra_tools::ToolScope::default(),
         read_stamps: ReadStamps::default(),
+        aimachip_proxy: None,
     }
 }
 

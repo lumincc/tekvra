@@ -6137,6 +6137,7 @@ dependencies = [
 name = "tekvra-desktop"
 version = "0.1.1"
 dependencies = [
+ "reqwest",
  "rfd",
  "serde",
  "serde_json",

@@ -3536,6 +3536,9 @@ impl SessionActor {
             todos: Arc::clone(&self.todos),
             tool_scope: self.tool_scope.clone(),
             read_stamps: Arc::clone(&self.read_stamps),
+            aimachip_proxy: Some(Arc::new(tekvra_tools::AimachipProxy::configured(
+                tekvra_tools::AimachipProxy::resolve_cache_dir(&self.config.paths.state_dir),
+            ))),
         };
 
         let span = tekvra_tools::telemetry::trace_span(
