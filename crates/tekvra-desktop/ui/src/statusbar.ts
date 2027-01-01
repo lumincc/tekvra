@@ -26,6 +26,7 @@ export class StatusBar {
   private readonly changesButton: HTMLButtonElement;
   private readonly aimachipButton: HTMLButtonElement;
   private readonly aimachipStatus: HTMLElement;
+  private readonly testStatus: HTMLElement;
   private state: ConnectionEvent["state"] = "connecting";
   private modelProvider = "";
   private modelOverride: string | null = null;
@@ -94,7 +95,8 @@ export class StatusBar {
       onclick: () => this.onAimachipClick(),
     }, "aimachip") as HTMLButtonElement;
     this.aimachipStatus = el("span", { class: "status-cell aimachip-status" }, "aimachip —");
-    root.replaceChildren(this.conn, this.workspace, this.model, this.mode, this.usage, this.queueButton, this.changesButton, this.inspectButton, this.aimachipButton, this.aimachipStatus, this.gear);
+    this.testStatus = el("span", { class: "status-cell test-status hidden" }, "Running test");
+    root.replaceChildren(this.conn, this.workspace, this.model, this.mode, this.usage, this.queueButton, this.changesButton, this.inspectButton, this.aimachipButton, this.aimachipStatus, this.testStatus, this.gear);
   }
 
   /** Reflects the live queue size from `turn/queue/updated` snapshots. */
@@ -125,6 +127,11 @@ export class StatusBar {
   /** Shows the latest Aimachip download outcome (Phase 3 handoff prep). */
   setAimachipDownload(text: string): void {
     this.aimachipStatus.textContent = text;
+  }
+
+  /** Shows `Running test` while a firmware flash or check is active. */
+  setRunningTest(running: boolean): void {
+    this.testStatus.classList.toggle("hidden", !running);
   }
 
   /** The composer may send only while a backend is connected. */
