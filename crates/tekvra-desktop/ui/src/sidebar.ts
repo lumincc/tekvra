@@ -18,6 +18,9 @@ export interface SidebarDeps {
   /** Closes one of the open sessions (interrupt, unload, keep history). */
   onSessionClosed: (threadId: string) => void;
   onError: (message: string) => void;
+  /** Chat is the primary entry; Tests is the record. */
+  onShowChat: () => void;
+  onShowTests: () => void;
   /** The sessions the shell currently holds, in open order. */
   sessions: () => Array<SessionSurfaces>;
 }
@@ -95,6 +98,12 @@ export class Sidebar {
     this.rows.clear();
     const sessions = this.deps.sessions();
     this.root.replaceChildren(
+      el(
+        "nav",
+        { class: "sidebar-nav", "aria-label": "Views" },
+        el("button", { class: "nav-button", type: "button", onclick: () => this.deps.onShowChat() }, "Chat"),
+        el("button", { class: "nav-button", type: "button", onclick: () => this.deps.onShowTests() }, "Tests"),
+      ),
       el(
         "div",
         { class: "sidebar-head" },

@@ -1334,3 +1334,206 @@ button {
   font-size: 11px;
   color: var(--text-dim);
 }
+
+/* Conversational firmware agent: confirmation and run cards, Tests record. */
+.sidebar-nav {
+  display: flex;
+  gap: 6px;
+  padding: 8px;
+}
+.nav-button {
+  flex: 1;
+  background: var(--bg-card);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 10px;
+  cursor: pointer;
+}
+#app.tests-open .transcript {
+  display: none;
+}
+#app.tests-detail-open {
+  grid-template-columns: 240px 1fr 340px;
+}
+#app.tests-detail-open .tests-detail-host {
+  display: flex;
+}
+.tests-host {
+  height: 100%;
+  overflow-y: auto;
+  padding: 12px;
+}
+.tests-view {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.tests-head {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+.tests-head h2 {
+  margin: 0;
+  font-size: 16px;
+}
+.tests-state {
+  color: var(--text-dim);
+}
+.tests-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.tests-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+}
+.tests-row.selected {
+  border-color: var(--accent);
+}
+.tests-detail {
+  width: 340px;
+  overflow-y: auto;
+  background: var(--bg-panel);
+  border-left: 1px solid var(--border);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.tests-detail-host {
+  display: contents;
+}
+.fw-confirm,
+.fw-run,
+.fw-question,
+.fw-edit {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.fw-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.fw-card-title {
+  font-weight: 600;
+}
+.fw-row {
+  display: flex;
+  gap: 10px;
+  font-size: 13px;
+}
+.fw-row-label {
+  color: var(--text-dim);
+  min-width: 64px;
+}
+.fw-command {
+  word-break: break-all;
+  color: var(--accent);
+}
+.fw-warning,
+.fw-blocked {
+  margin: 0;
+  color: var(--warn);
+}
+.fw-blocked {
+  color: var(--danger);
+}
+.fw-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.fw-btn {
+  background: var(--bg-panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 12px;
+  cursor: pointer;
+}
+.fw-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fw-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.fw-step-detail {
+  color: var(--text-dim);
+}
+.fw-log {
+  max-height: 180px;
+  overflow-y: auto;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+  margin: 0;
+  white-space: pre-wrap;
+}
+.fw-failure {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+.fw-cause {
+  margin: 0;
+  color: var(--danger);
+}
+.fw-slot-input {
+  background: var(--bg-panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+button:focus-visible,
+input:focus-visible,
+.fw-log:focus-visible,
+.tests-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* Minimum window 720x520: sidebar keeps 240px, the detail column stacks
+   below the main area so actions never clip. */
+@media (max-width: 860px) {
+  #app,
+  #app.changes-open,
+  #app.tests-detail-open {
+    grid-template-columns: 240px 1fr;
+    grid-template-rows: 1fr auto;
+  }
+  .tests-detail,
+  .changes {
+    grid-column: 2;
+    width: auto;
+    border-left: none;
+    border-top: 1px solid var(--border);
+    max-height: 40vh;
+  }
+}

@@ -67,6 +67,13 @@ export class Transcript {
     this.root.addEventListener("scroll", () => this.onScroll());
   }
 
+  /** Appends a client-side card (firmware confirmation/run cards) to the current turn. */
+  appendNode(node: HTMLElement): void {
+    this.ensureTurn("");
+    this.currentTurn?.body.append(node);
+    this.autoscroll();
+  }
+
   /** Adds the locally composed user message (the turn/start result is not re-rendered). */
   addUserMessage(text: string): void {
     this.ensureTurn("pending");

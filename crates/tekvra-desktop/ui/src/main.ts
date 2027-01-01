@@ -12,6 +12,8 @@ import { ChangesPane } from "./changes";
 import { Composer } from "./composer";
 import { Dialogs } from "./dialogs";
 import { el } from "./dom";
+import { FirmwareController } from "./firmware_controller";
+import { loadDraft, saveDraft } from "./firmware_agent";
 import { Inspectors } from "./inspectors";
 import { QueuePanel } from "./queue";
 import { RpcClient } from "./rpc";
@@ -42,7 +44,20 @@ const clientOverlay = el("div", { class: "dialog-overlay hidden", id: "client-ov
 // The empty "new session" transcript: the state between closing the last session and the
 // next send, so the composer always has somewhere to speak.
 const emptyTranscriptHost = el("div", { class: "transcript", id: "transcript" });
-mainEl.replaceChildren(emptyTranscriptHost);
+// Tests is the record: one panel beside the transcripts, rendered from the
+// same run store chat drives. `tests-open` on #app swaps the transcript
+// area for it; `tests-detail-open` adds the 340px detail slot.
+const testsHost = el("div", { class: "tests-host hidden", id: "tests" });
+const testsDetailHost = el("aside", { class: "tests-detail-host hidden", id: "tests-detail" });
+mainEl.replaceChildren(emptyTranscriptHost, testsHost);
+sessionHosts.append(testsDetailHost);
+let testsViewActive = false;
+function showView(view: "chat" | "tests"): void {
+  testsViewActive = view === "tests";
+  app.classList.toggle("tests-open", testsViewActive);
+  testsHost.classList.toggle("hidden", !testsViewActive);
+  if (testsViewActive) firmware?.renderTests();
+}
 app.replaceChildren(sidebarEl, mainColumn, sessionHosts, clientOverlay);
 
 const rpc = new RpcClient();
@@ -55,7 +70,14 @@ const composer = new Composer(composerEl, rpc, {
   onDraftChanged: (text) => {
     // The composer shows the active session, so every keystroke is that session's draft.
     const session = sessions.active();
-    if (session) session.draft = text;
+    if (session) {
+      session.draft = text;
+      try {
+        saveDraft(localStorage, session.threadId as string, text);
+      } catch {
+        // Storage unavailable: the in-memory draft still survives session switches.
+      }
+    }
   },
 });
 
@@ -246,6 +268,12 @@ function createSession(
     onRevertBoundary: (note) => transcript.boundaryNote(note),
     onError: (message) => showError(message),
   });
+  // A stored draft from before a restart returns above the composer.
+  try {
+    surfaces.draft = loadDraft(localStorage, threadId);
+  } catch {
+    surfaces.draft = "";
+  }
   parts.set(threadId, { surfaces, transcript, dialogs, changes });
   sessions.add(surfaces);
   void changes.setThread(threadId);
@@ -294,10 +322,13 @@ const sidebar = new Sidebar(sidebarEl, rpc, clientOverlay, {
   },
   onSessionActivated: (session) => {
     // Switching is a pointer move: the store swaps the hosts, this restores the row.
+    showView("chat");
     sessions.activate(session.threadId as string);
     sidebar.setActiveSession(session.threadId as string);
   },
   onSessionClosed: (threadId) => void closeSession(threadId),
+  onShowChat: () => showView("chat"),
+  onShowTests: () => showView("tests"),
   onError: (message) => showError(message),
 });
 
@@ -364,11 +395,42 @@ status.setAimachipClickHandler(() => {
   void invoke("open_aimachip").catch((err: unknown) => showError(String(err)));
 });
 
+// Conversational firmware agent: chat intents open confirmation cards, the
+// Tests view records the same runs. The controller owns the shared store.
+let firmware: FirmwareController | null = null;
+firmware = new FirmwareController(
+  {
+    transcript: () => activeTranscript(),
+    approvalPolicy: () => {
+      const policy = sessions.active()?.approvalPolicy;
+      return typeof policy === "string" ? policy : "build";
+    },
+    testsOpen: () => testsViewActive,
+    onTestsChange: () => firmware?.renderTests(),
+    setRunningTest: (running) => status.setRunningTest(running),
+    openSettings: () => void settings.open(),
+    openPlatform: () => void invoke("open_aimachip").catch((err: unknown) => showError(String(err))),
+    openTests: (run) => {
+      showView("tests");
+      firmware?.openDetail(run);
+      testsDetailHost.classList.remove("hidden");
+      app.classList.add("tests-detail-open");
+    },
+    onDetailClosed: () => {
+      testsDetailHost.classList.add("hidden");
+      app.classList.remove("tests-detail-open");
+    },
+  },
+  testsHost,
+  testsDetailHost,
+);
+
 // Aimachip download handoff (Phase 3 prep): the host emits one event per finished
 // download; the status bar carries the outcome and failures also surface as errors.
 void listen<AimachipDownloadPayload>("aimachip-download", (event) => {
   const { status: text, error } = aimachipDownloadStatus(event.payload);
   status.setAimachipDownload(text);
+  firmware?.handleDownload(event.payload);
   if (error) showError(error);
 });
 
@@ -393,6 +455,13 @@ async function startSessionInFolder(cwd: string): Promise<void> {
 }
 
 async function send(text: string): Promise<void> {
+  // Chat is the entry: firmware intents are answered by the local agent
+  // (confirmation card, dry run, run card) without a backend turn.
+  if (firmware?.isFirmwareText(text)) {
+    activeTranscript().addUserMessage(text);
+    firmware.handleText(text);
+    return;
+  }
   if (!status.canSend()) {
     showError("backend is not connected; reconnect to send");
     return;
@@ -496,4 +565,6 @@ void (async () => {
   (window as unknown as Record<string, unknown>).__changes = (threadId: string) =>
     parts.get(threadId)?.changes;
   (window as unknown as Record<string, unknown>).__booted = true;
+  // Firmware walkthrough hooks: the same store and controller the UI drives.
+  (window as unknown as Record<string, unknown>).__firmware = firmware;
 })();
