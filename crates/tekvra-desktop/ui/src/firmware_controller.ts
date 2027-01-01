@@ -49,6 +49,8 @@ export interface FirmwareControllerDeps {
   openTests: (run: FirmwareRun) => void;
   /** The detail column closed; the shell drops its grid slot. */
   onDetailClosed: () => void;
+  /** The detail column opened; the shell adds its grid slot. */
+  onDetailOpened: () => void;
 }
 
 function storageOrNull(): StorageLike | null {
@@ -85,6 +87,7 @@ export class FirmwareController {
     this.runner = new SimulatedFirmwareRunner({
       probeLog: params.get("fw-probe") === "missing" ? "Chip id read\n" : undefined,
       flashExit: Number(params.get("fw-flash-exit") ?? 0) || 0,
+      delayMs: Number(params.get("fw-delay") ?? 0) || 0,
     });
     this.store = new FirmwareRunStore({
       onChange: (run) => {
@@ -119,7 +122,7 @@ export class FirmwareController {
         downloadFailed: this.downloadFailed,
         savedSetup: this.storage ? loadSetup(this.storage) : this.setup,
       }),
-      { ...actions, onPrimary: () => undefined, onCloseDetail: () => this.deps.onDetailClosed() },
+      { ...actions, onPrimary: () => undefined, onCloseDetail: () => this.deps.onDetailClosed(), onDetailOpened: () => this.deps.onDetailOpened() },
     );
     testsRoot.append(this.tests.element());
     detailRoot.append(this.tests.detailElement());
@@ -232,11 +235,13 @@ export class FirmwareController {
       this.renderRunCard(run);
       return;
     }
+    // The run card renders from the start so Flashing..., Pause log, and
+    // Stop test are visible while the runner streams.
+    this.renderRunCard(run);
     await executeRun(this.store, run, this.runner, {
       reportPath: `reports/${run.id}.json`,
       checkPattern: run.setup.expectedPattern,
     });
-    this.renderRunCard(run);
     if (this.deps.testsOpen()) this.deps.onTestsChange();
   }
 

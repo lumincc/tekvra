@@ -331,6 +331,9 @@ const sidebar = new Sidebar(sidebarEl, rpc, clientOverlay, {
   onShowTests: () => showView("tests"),
   onError: (message) => showError(message),
 });
+// Initial sidebar state (nav, empty lists) before the backend answers, so
+// the Chat/Tests entry points exist even while connecting.
+sidebar.renderSessions();
 
 // Settings (design D5): every field writes through the protocol; per-thread overrides
 // go straight to the composer (`turn/start { model }`) and the loaded thread.
@@ -420,10 +423,15 @@ firmware = new FirmwareController(
       testsDetailHost.classList.add("hidden");
       app.classList.remove("tests-detail-open");
     },
+    onDetailOpened: () => {
+      testsDetailHost.classList.remove("hidden");
+      app.classList.add("tests-detail-open");
+    },
   },
   testsHost,
   testsDetailHost,
 );
+(window as unknown as Record<string, unknown>).__firmware = firmware;
 
 // Aimachip download handoff (Phase 3 prep): the host emits one event per finished
 // download; the status bar carries the outcome and failures also surface as errors.
@@ -565,6 +573,4 @@ void (async () => {
   (window as unknown as Record<string, unknown>).__changes = (threadId: string) =>
     parts.get(threadId)?.changes;
   (window as unknown as Record<string, unknown>).__booted = true;
-  // Firmware walkthrough hooks: the same store and controller the UI drives.
-  (window as unknown as Record<string, unknown>).__firmware = firmware;
 })();

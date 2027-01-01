@@ -230,6 +230,7 @@ export class TestsView {
   private readonly actions: FirmwareCardActions & {
     onPrimary: (state: string) => void;
     onCloseDetail: () => void;
+    onDetailOpened: () => void;
   };
 
   constructor(
@@ -238,6 +239,7 @@ export class TestsView {
     actions: FirmwareCardActions & {
       onPrimary: (state: string) => void;
       onCloseDetail: () => void;
+      onDetailOpened: () => void;
     },
   ) {
     this.store = store;
@@ -297,6 +299,7 @@ export class TestsView {
     this.selected = run;
     this.renderDetail(run);
     this.detailRoot.classList.remove("hidden");
+    this.actions.onDetailOpened();
     this.render();
   }
 

@@ -29,13 +29,16 @@ body {
 
 #app {
   display: grid;
-  grid-template-columns: 240px 1fr;
+  grid-template-columns: 240px minmax(0, 1fr);
   height: 100vh;
 }
 
 /* Phase 4: the review column opens beside the transcript, never above it. */
 #app.changes-open {
-  grid-template-columns: 240px 1fr 340px;
+  grid-template-columns: 240px minmax(0, 1fr) 340px;
+}
+.main-column {
+  min-width: 0;
 }
 #app.changes-open .changes {
   display: flex;
@@ -1354,10 +1357,7 @@ button {
   display: none;
 }
 #app.tests-detail-open {
-  grid-template-columns: 240px 1fr 340px;
-}
-#app.tests-detail-open .tests-detail-host {
-  display: flex;
+  grid-template-columns: 240px minmax(0, 1fr) 340px;
 }
 .tests-host {
   height: 100%;
@@ -1427,6 +1427,13 @@ button {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.fw-row-value,
+.fw-command {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .fw-card-head {
   display: flex;
@@ -1525,7 +1532,7 @@ input:focus-visible,
   #app,
   #app.changes-open,
   #app.tests-detail-open {
-    grid-template-columns: 240px 1fr;
+    grid-template-columns: 240px minmax(0, 1fr);
     grid-template-rows: 1fr auto;
   }
   .tests-detail,
@@ -1534,6 +1541,7 @@ input:focus-visible,
     width: auto;
     border-left: none;
     border-top: 1px solid var(--border);
+    height: 240px;
     max-height: 40vh;
   }
 }

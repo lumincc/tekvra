@@ -119,7 +119,7 @@ export function parseRequest(
   if (intent !== "none" && intent !== "status" && intent !== "troubleshoot") {
     if (needsFirmware && !slots.firmwareName) missing = "firmware";
     else if (slots.driver === "openocd" && !slots.config) missing = "config";
-    else if (needsPort && !slots.port && intent !== "dry_run") missing = "port";
+    else if (needsPort && !slots.port) missing = "port";
   }
   return { intent, slots, missing };
 }
@@ -450,7 +450,8 @@ export class FirmwareRunStore {
 
   failWith(run: FirmwareRun, kind: FailureKind, stepName: RunStep["name"]): void {
     const step = run.steps.find((s) => s.name === stepName);
-    if (step && step.status !== "passed") {
+    if (step) {
+      // A pattern miss still exits zero; the check itself failed.
       step.status = "failed";
       step.detail = failureInfo(kind).cause;
     }

@@ -100,7 +100,7 @@ test("Tests view lists runs from the same store and opens the detail column", ()
   const view = new TestsView(
     store,
     () => ({ offline: false, webAppLoading: false, authRequired: false, binaryPresent: true, downloadFailed: false, savedSetup: null }),
-    { ...actions, onPrimary: () => undefined, onCloseDetail: () => undefined },
+    { ...actions, onPrimary: () => undefined, onCloseDetail: () => undefined, onDetailOpened: () => undefined },
   );
   view.render();
   const text = view.element().textContent ?? "";
